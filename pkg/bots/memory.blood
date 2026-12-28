@@ -134,6 +134,15 @@ priv fn better_match(a: MemoryMatch, b: MemoryMatch) -> bool {
 }
 
 pub fn memory_context(w: Workspace, index: u64, text: str) -> str {
+    context(w,index,text,"")
+}
+
+/// The input for a turn that starts because side threads ended, not because the user wrote.
+pub fn wake_context(w: Workspace, index: u64) -> str {
+    context(w,index,"","Side threads you started have ended. The user has not written anything new. Tell the user what sideThreadResults means for their request.")
+}
+
+priv fn context(w: Workspace, index: u64, text: str, event: str) -> str {
     let owner = owner_index(w,index) ?? { return text.clone() }
     let entries = w.threads[owner].memory
     let selected: Vec<str> = []
@@ -159,5 +168,6 @@ pub fn memory_context(w: Workspace, index: u64, text: str) -> str {
     }
     let shared = w.threads[index].shared
     if selected.is_empty() && shared.is_empty() { return text.clone() }
-    "{\"privateMemory\":${std.json.encode(selected)},\"sideThreadResults\":${std.json.encode(shared)},\"userMessage\":${std.json.encode(text)}}"
+    let notice = if event.is_empty() { "" } else { ",\"event\":${std.json.encode(event)}" }
+    "{\"privateMemory\":${std.json.encode(selected)},\"sideThreadResults\":${std.json.encode(shared)},\"userMessage\":${std.json.encode(text)}$notice}"
 }

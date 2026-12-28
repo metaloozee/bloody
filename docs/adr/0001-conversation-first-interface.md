@@ -18,7 +18,7 @@ The first interface listed side threads in the sidebar and asked the user to cre
 ## Consequences
 
 - Starting a thread depends on the model choosing the `start_thread` tool, which uses an experimental Codex field. A bot whose session predates the tool needs a fresh session. [Codex provider](../specs/03-providers.md#side-threads)
-- A thread’s result reaches the bot with the user’s next message. The bot does not yet post a conclusion by itself.
+- A thread’s result has to reach the bot that started it. [ADR 0002](0002-bots-report-back.md) decides how the bot reports it.
 - Side threads from earlier versions have no recorded starting point, so their cards appear at the top of the parent conversation.
 - Usage describes Codex, the only provider. Adding another provider means choosing which one the sheet shows.
 

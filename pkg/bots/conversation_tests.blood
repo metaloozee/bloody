@@ -123,3 +123,39 @@ test "a side thread leaves a card in its parent and shares the owner's settings"
     let older = std.json.decode<Message>("{\"mine\":true,\"text\":\"Hi\"}")?
     assert older.thread == 0
 }
+
+test "an ended side thread reaches its bot once and only wakes it for news" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Scout", instructions: "Research" })
+    let side = open_side(mut w,1,"Vendors")
+    w.threads[side].history.push(Message { mine: false, text: "Compare vendors" })
+    assert on_task(w.threads[side]) && !on_task(w.threads[1])
+    assert started_since_user(w.threads[1]) == 1
+    w.threads[side].report = .Due
+    w.threads[side].busy = true
+    deliver(mut w,side)
+    assert w.threads[1].shared.is_empty()
+    w.threads[side].busy = false
+    w.threads[side].state = "failed"
+    w.threads[side].status = "The source is offline"
+    let w = std.json.decode<Workspace>(std.json.encode(w))?
+    deliver(mut w,side)
+    deliver(mut w,side)
+    assert w.threads[1].shared == "\nVendors · failed\nThe source is offline"
+    assert w.threads[1].wake && !w.threads[0].wake
+    let package = std.json.Cursor.new(wake_context(w,1))
+    assert package.field("userMessage")?.as_str()? == ""
+    assert !package.field("event")?.as_str()?.is_empty()
+    assert !memory_context(w,1,"Hello").contains("\"event\"")
+    w.threads[1].wake = false
+    w.threads[side].report = .Quiet
+    w.threads[side].state = "interrupted"
+    deliver(mut w,side)
+    assert !w.threads[1].wake && w.threads[1].shared.contains("The user stopped this work")
+    w.threads[side].history.push(Message { mine: true, text: "Try again" })
+    assert on_task(w.threads[side])
+    w.threads[side].history.push(Message { mine: false, text: "Atlas is cheaper" })
+    assert !on_task(w.threads[side])
+    w.threads[1].history.push(Message { mine: true, text: "Thanks" })
+    assert started_since_user(w.threads[1]) == 0
+}

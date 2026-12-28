@@ -169,6 +169,11 @@ def provider(root):
         if full is not None:
             item_event("completed", session, turn_id, item=dict(item, text=full), completedAtMs=1001)
 
+    def fail(session, turn_id, message, info=None):
+        turn = {"id": turn_id, "items": [], "status": "failed",
+                "error": {"message": message, "codexErrorInfo": info}}
+        emit(method="turn/completed", params={"threadId": session, "turn": turn})
+
     def finish(session, turn_id, reply):
         item = {"type": "agentMessage", "id": f"final_answer-{turn_id}",
                 "text": reply, "phase": "final_answer"}
@@ -220,6 +225,7 @@ def provider(root):
             result(req, data=models, nextCursor=None)
         elif method in ("thread/start", "thread/resume"):
             session = params.get("threadId") or str(uuid.uuid4())
+            wait_for("a released binding", lambda: not (root / "hold-binding").exists())
             if method == "thread/resume" and (root / "expired-session").exists():
                 if (root / "expired-session").read_text() == session:
                     emit(id=req["id"], error={"code": -32600,
@@ -254,7 +260,9 @@ def provider(root):
             turn_event(session, turn_id, "inProgress")
             message = params["input"][0]["text"]
             if message.startswith('{"privateMemory"') or message.startswith('{"sideThreadResults"'):
-                message = json.loads(message)["userMessage"]
+                package = json.loads(message)
+                assert bool(package.get("event")) != bool(package["userMessage"])
+                message = package["userMessage"] or "event"
             ongoing[turn_id] = message
             if message == "disconnect":
                 return
@@ -264,6 +272,18 @@ def provider(root):
                 continue
             message_item(session, turn_id, "commentary", "Checking", "Checking elsewhere")
             message_item(session, turn_id, "final_answer", "Draft")
+            if message == "event" and (root / "hit-limit").exists():
+                fail(session, turn_id, "Usage limit reached", "usageLimitExceeded")
+                continue
+            if message == "fail task":
+                fail(session, turn_id, "The source is offline")
+                continue
+            if message.startswith("gate "):
+                def release(session=session, turn_id=turn_id, message=message):
+                    wait_for(f"release {message}", (root / f"release {message}").exists, 20)
+                    finish(session, turn_id, f"Reply to {message}")
+                threading.Thread(target=release, daemon=True).start()
+                continue
             if message in ("wait chief", "wait side", "hold approval", "wait restart", "hold normal"):
                 if message == "hold approval":
                     approval_id = "cmd:reusable"
@@ -273,6 +293,10 @@ def provider(root):
                                  "startedAtMs": 1000, "command": "echo simulated", "cwd": os.getcwd(),
                                  "availableDecisions": ["accept", "decline", "cancel"]})
                 continue
+            chained = message == "event" and (root / "chain").exists()
+            if message == "chain" or chained:
+                (root / "chain").touch()
+                message = delegate("Link", "quick task")
             if message.startswith("delegate "):
                 assert [t["name"] for t in bind["dynamicTools"]] == ["start_thread"]
                 call_id = f"call-{turn_id}"
@@ -297,6 +321,8 @@ def provider(root):
             approvals.pop(req["id"])
         elif method is None and req["id"] in calls:
             session, turn_id, message = calls.pop(req["id"])
+            if not req["result"]["success"]:
+                (root / "chain").unlink(missing_ok=True)
             assert req["result"]["contentItems"][0]["type"] == "inputText"
             finish(session, turn_id, f"Reply to {message}")
         else:
@@ -393,53 +419,183 @@ def isolation(root, env):
         assert added["memory"][-1]["id"] > saved[-1]["id"]
 
 
+def delegate(title, task):
+    return "delegate " + json.dumps({"title": title, "task": task})
+
+
+def tool_answers(root):
+    return [r["result"]["success"] for r in requests(root)
+            if str(r.get("id", "")).startswith("call-")]
+
+
+def turn_inputs(root):
+    return [r["params"]["input"][0]["text"] for r in requests(root) if r.get("method") == "turn/start"]
+
+
+def reports(root):
+    packages = [json.loads(text) for text in turn_inputs(root) if text.startswith("{")]
+    return [p["sideThreadResults"].strip() for p in packages if p.get("event")]
+
+
+def reported(client, count, index=0):
+    """Wait until a bot has posted this many conclusions by itself."""
+    return client.thread(index, f"{count} conclusions", lambda t: not t["busy"] and not t["wake"] and
+                         original_texts(t).count("Reply to event") == count)
+
+
+def settle(client, root, op="inspect"):
+    """Give the service a chance to start an unwanted turn, then return the number of turns."""
+    for _ in range(2):
+        client.command(op)
+        client.wait("a published state", lambda w: True)
+        time.sleep(0.1)
+    return len(turn_inputs(root))
+
+
 def bot_threads(root, env):
-    def delegate(title, task):
-        return "delegate " + json.dumps({"title": title, "task": task})
-
-    def tool_answers():
-        return [r["result"]["success"] for r in requests(root)
-                if str(r.get("id", "")).startswith("call-")]
-
     with Service(root, env) as service, service.connect() as client:
         connected(client)
         onboard(client)
         configure(client, 0, "AskMe")
         client.command("send", delegate("Vendors", "compare vendors"))
-        done = client.wait("both conversations", lambda w: len(w["threads"]) == 2
-                           and all(t["state"] == "completed" for t in w["threads"]))
-        main, side = done["threads"]
+        main = reported(client, 1)
+        side = client.last["threads"][1]
         assert side["name"] == "Vendors" and side["parent"] == 1
         assert side["permission"] == "AskMe" and side["model"] == MODELS[0]
         assert original_texts(side) == ["compare vendors", "Reply to compare vendors"]
         assert not side["history"][0]["mine"]
-        card = main["history"][-2]
-        assert card == {"mine": False, "text": "Vendors", "thread": 2}
+        card = {"mine": False, "text": "Vendors", "thread": 2}
+        assert card in main["history"] and main["history"][-1]["text"] == "Reply to event"
+        assert not any(m["mine"] for m in main["history"][-2:])
+        assert reports(root) == ["Vendors · completed\nReply to compare vendors"]
         binds = [r["params"] for r in requests(root) if r.get("method") == "thread/start"]
         assert "dynamicTools" in binds[0] and "dynamicTools" not in binds[1]
 
         reply(client, "what did it find")
-        turns = [r["params"] for r in requests(root) if r.get("method") == "turn/start"]
-        context = json.loads(turns[-1]["input"][0]["text"])
-        assert context["sideThreadResults"].strip() == "Vendors\nReply to compare vendors"
-        reply(client, "and again")
-        last = [r["params"] for r in requests(root) if r.get("method") == "turn/start"][-1]
-        assert not json.loads(last["input"][0]["text"])["sideThreadResults"]
+        assert not json.loads(turn_inputs(root)[-1])["sideThreadResults"]
+        reply(client, "a follow-up in the thread", 1)
+        assert len(reports(root)) == 1, "A user's own exchange in a thread woke the bot"
 
         client.command("send", delegate("", "no title"))
         client.thread(0, "a refused thread", lambda t: not t["busy"] and "no title" in t["history"][-1]["text"]
                       and not t["history"][-1]["mine"])
         assert len(client.last["threads"]) == 2
-        assert tool_answers() == [True, False]
+        assert tool_answers(root) == [True, False]
 
         for i in range(5):
             text = delegate(f"Slow {i}", "wait side")
             client.command("send", text)
             client.thread(0, f"slow thread {i}", lambda t: not t["busy"] and t["history"][-1]["text"] == f"Reply to {text}")
         assert len(client.last["threads"]) == 6
-        assert tool_answers()[-5:] == [True] * 4 + [False]
+        assert tool_answers(root)[-5:] == [True] * 4 + [False]
     with Service(root, env) as service, service.connect() as client:
         assert card in connected(client)["threads"][0]["history"]
+        reported(client, 2)
+        interrupted = reports(root)[-1]
+        assert interrupted.count("· interrupted\nInterrupted.") == 4, "Threads lost in a restart went unreported"
+
+
+def conclusions(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        client.command("send", delegate("Outage", "fail task"))
+        reported(client, 1)
+        assert client.last["threads"][1]["state"] == "failed"
+        assert reports(root) == ["Outage · failed\nThe source is offline"]
+
+        # The user's retry inside the thread still answers the bot's task.
+        reply(client, "try again", 1)
+        reported(client, 2)
+        assert reports(root)[-1] == "Outage · completed\nReply to try again"
+
+        # Outcomes that arrive during a turn share one report, and the user's turn comes first.
+        for name in ("one", "two"):
+            client.command("send", delegate(name, f"gate {name}"))
+            client.thread(0, f"thread {name}", lambda t: not t["busy"] and name in t["history"][-1]["text"])
+        client.command("send", "gate chief")
+        client.thread(0, "a busy bot", lambda t: t["busy"] and t["draft"] == "Draft")
+        for name in ("one", "two"):
+            (root / f"release gate {name}").touch()
+        client.wait("two finished threads", lambda w: w["threads"][0]["busy"] and
+                    all(t["state"] == "completed" for t in w["threads"][2:]))
+        assert len(reports(root)) == 2
+        (root / "release gate chief").touch()
+        texts = original_texts(reported(client, 3))
+        assert texts[-2:] == ["Reply to gate chief", "Reply to event"]
+        assert reports(root)[-1].count("· completed") == 2
+
+        # Stopping a thread is the user's own news. It costs no turn and travels with the next message.
+        client.command("send", delegate("Halted", "wait side"))
+        client.wait("a thread to stop", lambda w: len(w["threads"]) == 5 and w["threads"][4]["draft"] == "Draft"
+                    and not w["threads"][0]["busy"])
+        turns = len(turn_inputs(root))
+        client.command("stop", index=4)
+        (root / "release wait side").touch()
+        client.thread(4, "a stopped thread", lambda t: t["state"] == "interrupted" and not t["busy"])
+        assert settle(client, root) == turns
+        reply(client, "carry on")
+        assert json.loads(turn_inputs(root)[-1])["sideThreadResults"].strip().startswith("Halted · interrupted\nThe user stopped")
+
+        # A report that hits the allowance shows the blocker once and doesn't keep trying.
+        (root / "hit-limit").touch()
+        client.command("send", delegate("Limited", "quick task"))
+        blocked = client.thread(0, "a blocked report", lambda t: t["state"] == "waiting" and not t["busy"])
+        assert "usage limit" in blocked["status"]
+        turns = len(turn_inputs(root))
+        assert settle(client, root) == turns
+        (root / "hit-limit").unlink()
+
+        # Each report could start more threads, so one message allows only so many.
+        reply(client, "reset")
+        client.command("send", "chain")
+        client.wait("a refused ninth thread", lambda w: tool_answers(root)[-1:] == [False] and
+                    not any(t["busy"] or t["wake"] for t in w["threads"]), 15)
+        assert tool_answers(root)[-9:] == [True] * 8 + [False]
+        turns = len(turn_inputs(root))
+        assert settle(client, root) == turns
+
+
+def report_recovery(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        client.command("send", delegate("Slow", "wait side"))
+        main = client.thread(0, "a handed-off task", lambda t: not t["busy"] and t["session"] and "wait side" in t["history"][-1]["text"]
+                             and not t["history"][-1]["mine"])
+        client.thread(1, "running work", lambda t: t["draft"] == "Draft")
+    (root / "expired-session").write_text(main["session"])
+    with Service(root, env) as service, service.connect() as client:
+        fault = client.thread(0, "a report that needs a fresh session", lambda t: t["fresh_required"])
+        assert fault["wake"] and not fault["retry_pending"]
+        assert not reports(root)
+        assert len(turn_inputs(root)) == settle(client, root)
+        client.command("fresh")
+        reported(client, 1)
+        assert reports(root)[0].startswith("Slow · interrupted\nInterrupted.")
+        assert sum("wait side" in t for t in turn_inputs(root)) == 2, "The report resent the user's message"
+
+
+def stopped_report(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        client.command("send", delegate("Slow", "wait side"))
+        client.wait("running work", lambda w: len(w["threads"]) == 2 and w["threads"][1]["draft"] == "Draft"
+                    and not w["threads"][0]["busy"])
+    (root / "hold-binding").touch()
+    with Service(root, env) as service, service.connect() as client:
+        client.thread(0, "a report opening its session", lambda t: t["busy"])
+        client.command("stop")
+        client.thread(0, "a stopped report", lambda t: not t["busy"] and not t["wake"])
+        (root / "hold-binding").unlink()
+        turns = settle(client, root)
+        assert settle(client, root) == turns and not reports(root), "A stopped report started again"
+        reply(client, "carry on")
+        assert "Slow · interrupted" in json.loads(turn_inputs(root)[-1])["sideThreadResults"]
 
 
 def usage(root, env):
@@ -667,7 +823,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        for exercise in (isolation, bot_threads, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration):
+        for exercise in (isolation, bot_threads, conclusions, report_recovery, stopped_report, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:
                 root = Path(folder)
                 exercise(root, fake_env(root))

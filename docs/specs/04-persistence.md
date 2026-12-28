@@ -11,6 +11,8 @@ The background service is the sole writer. SQLite is the source of truth, and th
 | `messages`, `memories`, `decisions` | Messages and approval decisions are ordered within a thread. Decisions retain the tool kind and outcome. Memory is keyed by bot and a stable memory ID. |
 | `sessions` | At most one current Codex session per thread. Retired references remain associated with their thread. |
 
+A thread also records whether its outcome still has to reach its bot, and a main thread records the outcomes waiting for it and whether it owes the user a report. These survive a restart. Workspaces from before they existed start with nothing owed.
+
 The service commits each durable update before dispatching its provider request. SQLite uses write-ahead logging and foreign keys. Streamed reply fragments are provisional. The serialized workspace view has a 16 MiB service buffer.
 
 ## Upgrade from the preview

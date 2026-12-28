@@ -26,6 +26,7 @@ priv struct Run {
     early: Vec<str> = []
     early_bytes: u64 = 0
     shared_bytes: u64 = 0
+    wake: bool = false
 }
 
 priv fn request_id(mut runtime: Runtime) -> u64 {
@@ -82,8 +83,9 @@ priv fn can_dispatch(w: bots.Workspace, i: u64) -> bool {
     !t.busy && !w.threads[owner_of(w,i)].pending_settings && w.connected && w.models.contains(t.model)
 }
 
-priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
-    runtime.runs[i] = Run {}
+priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, wake: bool) -> str {
+    runtime.runs[i] = Run { wake: wake }
+    w.threads[i].report = if bots.on_task(w.threads[i]) { bots.Report.Due } else { bots.Report.Settled }
     w.threads[i].busy = true
     w.threads[i].state = "running"
     w.threads[i].activity = ""
@@ -102,15 +104,28 @@ priv fn start_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
     runtime.runs[i].bind_id = 0
     runtime.runs[i].start_id = id
     w.threads[i].status = "Working…"
-    let last = w.threads[i].history.len() - 1
+    w.threads[i].wake = false
     runtime.runs[i].shared_bytes = w.threads[i].shared.len()
-    let message = bots.memory_context(w,i,w.threads[i].history[last].text)
+    let message = if runtime.runs[i].wake { bots.wake_context(w,i) } else {
+        bots.memory_context(w,i,w.threads[i].history[w.threads[i].history.len() - 1].text)
+    }
     codex.send(w.threads[i],id,message)
 }
 
-/// A thread its bot opened starts with the bot's own task and no reply yet.
-priv fn on_task(t: bots.Thread) -> bool {
-    t.parent > 0 && t.history.len() == 1 && !t.history[0].mine
+/// Lets each idle bot report on side threads that have ended.
+priv fn report_back(mut w: bots.Workspace, mut runtime: Runtime) -> str {
+    let rpc = ""
+    for i in 0..w.threads.len() {
+        if w.threads[i].wake && !w.threads[i].fresh_required && can_dispatch(w,i) {
+            append(mut rpc,begin(mut w,mut runtime,i,true))
+        }
+    }
+    rpc
+}
+
+/// Marks a thread the user chose to stop, so its bot doesn't spend a turn on it.
+priv fn hush(mut t: bots.Thread) {
+    if t.busy && t.report == .Due { t.report = .Quiet }
 }
 
 priv fn side_task(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.json.Cursor, token: str) -> str {
@@ -128,6 +143,8 @@ priv fn side_task(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.js
         "Give a title of up to 120 bytes and a task of up to 16384 bytes."
     } else if running >= 4 {
         "Four threads are already running. Wait for one to finish."
+    } else if bots.started_since_user(w.threads[i]) >= 8 {
+        "Eight threads have started since the user last wrote. Report what you have and let the user decide."
     } else if !w.connected || w.threads[i].stopping || w.threads[i].pending_settings || !w.models.contains(w.threads[i].model) {
         "The user stopped this work or changed its settings."
     } else { "" }
@@ -135,8 +152,8 @@ priv fn side_task(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.js
     let side = bots.open_side(mut w,i,title)
     w.threads[side].history.push(bots.Message { mine: false, text: task.clone() })
     runtime.runs.push(Run {})
-    let rpc = codex.tool_result(token,true,"Started. The user can open it from the card. Its result will reach you with a later message.")
-    append(mut rpc,begin(mut w,mut runtime,side))
+    let rpc = codex.tool_result(token,true,"Started. The user can open it from the card. Finish this turn without waiting. You will get its outcome when it ends.")
+    append(mut rpc,begin(mut w,mut runtime,side,false))
     rpc
 }
 
@@ -202,7 +219,10 @@ priv fn settings(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.jso
     w.threads[i].pending_settings = true
     let rpc = ""
     for j in 0..w.threads.len() {
-        if owner_of(w,j) == i { append(mut rpc,stop(mut w,mut runtime,j)) }
+        if owner_of(w,j) == i {
+            hush(mut w.threads[j])
+            append(mut rpc,stop(mut w,mut runtime,j))
+        }
     }
     rpc
 }
@@ -225,15 +245,15 @@ priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) 
             bots.onboard(mut w,text)
         } else if can_dispatch(w,i) && !w.threads[i].fresh_required {
             w.threads[i].history.push(bots.Message { mine: true, text: text.clone() })
-            return begin(mut w,mut runtime,i)
+            return begin(mut w,mut runtime,i,false)
         }
     } else if op == "fresh" && w.threads[i].fresh_required && can_dispatch(w,i) {
         let retry = w.threads[i].retry_pending
         w.threads[i].session = ""
         w.threads[i].fresh_required = false
         w.threads[i].retry_pending = false
-        if retry && !w.threads[i].history.is_empty() && (w.threads[i].history[w.threads[i].history.len() - 1].mine || on_task(w.threads[i])) {
-            return begin(mut w,mut runtime,i)
+        if retry && !w.threads[i].history.is_empty() && (w.threads[i].history[w.threads[i].history.len() - 1].mine || bots.on_task(w.threads[i])) {
+            return begin(mut w,mut runtime,i,false)
         }
         w.threads[i].status = "The next message will start a fresh Codex session."
     } else if op == "report" && w.threads[i].parent > 0 && !w.threads[i].busy && !w.threads[i].history.is_empty() {
@@ -248,6 +268,8 @@ priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) 
     } else if op == "usage" {
         return read_usage(mut w,mut runtime)
     } else if op == "stop" {
+        hush(mut w.threads[i])
+        w.threads[i].wake = false
         return stop(mut w,mut runtime,i)
     } else if op == "answer" && w.connected && !w.threads[i].stopping && !w.threads[owner_of(w,i)].pending_settings && !w.threads[i].approval.is_empty() && val(c,"token") == w.threads[i].approval {
         if text != "accept" && text != "decline" { return "" }

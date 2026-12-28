@@ -82,7 +82,9 @@ pub fn serve() -> i32 needs { Host } {
             if tag == 88 { disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.") }
             ""
         }
+        for i in 0..w.threads.len() { bots.deliver(mut w,i) }
         apply_settings(mut w)
+        append(mut rpc,report_back(mut w,mut runtime))
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }
         let transient = tag == 80 && val(c,"method").ends_with("/delta")

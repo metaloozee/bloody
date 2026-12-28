@@ -16,7 +16,9 @@ Bloody can display command, network, file-change, temporary permission and simpl
 
 ## Side threads
 
-Bloody gives each bot’s main session one tool of its own, `start_thread`, through the app server’s experimental `dynamicTools` field. It takes a title and a self-contained task. The service opens a side thread with the bot’s own model and permissions, adds its card to the conversation and starts the task. The result reaches the bot with the next message in the main thread. Up to four side threads per bot can be running when it asks for another. Sessions created before this tool existed gain it after a fresh session.
+Bloody gives each bot’s main session one tool of its own, `start_thread`, through the app server’s experimental `dynamicTools` field. It takes a title and a self-contained task. The service opens a side thread with the bot’s own model and permissions, adds its card to the conversation and starts the task. Up to four side threads per bot can be running when it asks for another, and a bot can start eight after each user message. Sessions created before this tool existed gain it after a fresh session.
+
+A thread owes its bot an outcome until it completes a reply. When it completes, fails or is interrupted, the service queues the outcome and starts a turn in the parent thread as soon as that thread is idle and Codex is available. The turn’s input carries the outcomes in `sideThreadResults`, an empty `userMessage` and an `event` that says the user wrote nothing new. A thread the user stopped is queued without starting a turn. [ADR 0002](../adr/0002-bots-report-back.md)
 
 ## Sessions and recovery
 

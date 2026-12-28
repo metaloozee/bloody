@@ -166,9 +166,6 @@ priv fn complete_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64, turn:
         if reply.is_empty() || !w.threads[i].approval.is_empty() {
             finish(mut w.threads[i],mut runtime.runs[i],"failed","Codex finished without a confirmed reply. Review activity before trying again.")
         } else {
-            if on_task(w.threads[i]) {
-                w.threads[owner_of(w,i)].shared.push("\n${w.threads[i].name}\n$reply")
-            }
             w.threads[i].history.push(bots.Message { mine: false, text: move reply })
             finish(mut w.threads[i],mut runtime.runs[i],"completed","")
         }

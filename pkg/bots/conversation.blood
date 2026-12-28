@@ -14,6 +14,14 @@ pub struct ApprovalRecord {
     pub outcome: str
 }
 
+/// Whether a side thread's outcome still has to reach its bot. A quiet one doesn't wake the bot.
+@derive(std.Json, Eq, Copy)
+pub enum Report {
+    Settled
+    Due
+    Quiet
+}
+
 @derive(std.Json)
 pub struct Thread {
     pub name: str
@@ -32,6 +40,9 @@ pub struct Thread {
     pub busy: bool = false
     pub commentary: bool = false
     pub shared: str = ""
+    pub report: Report = .Settled
+    /// The bot owes the user a reply about the outcomes in `shared`.
+    pub wake: bool = false
     pub memory: Vec<Memory> = []
     pub next_memory_id: u64 = 1
     pub fresh_required: bool = false
@@ -109,7 +120,7 @@ pub fn brief(w: Workspace, index: u64) -> str {
     let owner = if t.parent == 0 { index } else { t.parent - 1 }
     let name = w.threads[owner].name.clone()
     let focus = if t.parent == 0 {
-        "When the start_thread tool is available, use it for a separate line of work that takes a while or that the user may want to follow on its own, such as a comparison or an investigation. The thread sees only the task you write, so make it self-contained. Answer quick questions here. After starting a thread, say so in one sentence and do not guess what it will find. The user sees its card in this conversation, and its result reaches you in sideThreadResults with a later message."
+        "When the start_thread tool is available, use it for a separate line of work that takes a while or that the user may want to follow on its own, such as a comparison or an investigation. The thread sees only the task you write, so make it self-contained. Answer quick questions here. After starting a thread, say so in one sentence, do not wait for it and do not guess what it will find. The user sees its card in this conversation. When a thread ends, its outcome reaches you in sideThreadResults. If an event comes with it, the user has not written anything new, so tell them the conclusion, or what stopped the work and the decision you need from them. Combine related outcomes and leave the full text in the thread. An event never authorizes an action the user did not ask for."
     } else { "Side thread: ${t.name}" }
     """
 You are $name, a persistent bot in Bloody, the user's local messenger.
@@ -131,6 +142,40 @@ pub fn open_side(mut w: Workspace, parent: u64, title: str) -> u64 {
     w.threads.push(move t)
     w.threads[parent].history.push(Message { mine: false, text: title.clone(), thread: w.threads.len() })
     w.threads.len() - 1
+}
+
+/// A thread its bot opened starts with the bot's own task and owes it a first reply.
+pub fn on_task(t: Thread) -> bool {
+    if t.parent == 0 || t.history.is_empty() || t.history[0].mine { return false }
+    for i in 1..t.history.len() {
+        if !t.history[i].mine { return false }
+    }
+    true
+}
+
+/// Passes an ended side thread's outcome to the bot that started it.
+pub fn deliver(mut w: Workspace, index: u64) {
+    let t = w.threads[index]
+    if t.parent == 0 || t.busy || t.report == .Settled { return }
+    let completed = t.state == "completed"
+    let quiet = !completed && t.report == .Quiet
+    let text = if completed {
+        t.history[t.history.len() - 1].text.clone()
+    } else if quiet { "The user stopped this work or changed its settings." } else { t.status.clone() }
+    let outcome = "\n${t.name} · ${t.state}\n$text"
+    let owner = t.parent - 1
+    w.threads[index].report = .Settled
+    w.threads[owner].shared.push(outcome)
+    if !quiet { w.threads[owner].wake = true }
+}
+
+/// Counts the threads a bot has started since the user last wrote to it.
+pub fn started_since_user(t: Thread) -> u64 {
+    let count: u64 = 0
+    for m in t.history {
+        if m.mine { count = 0 } else if m.thread > 0 { count += 1 }
+    }
+    count
 }
 
 pub fn interrupt(mut t: Thread, reason: str) {
