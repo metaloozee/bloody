@@ -6,9 +6,9 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 
 | Region | Contents |
 | --- | --- |
-| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, working dots and unread count, Bloody first. **New bot**, **Usage** and **Appearance** stay at the bottom. |
-| Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. The bot’s portrait and the sidebar toggle join it when the sidebar is hidden. |
-| Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the terminal takes its place while open. |
+| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, a … while it works and its unread count, Bloody first. **New bot**, **Usage** and **Appearance** stay at the bottom. |
+| Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. The sidebar toggle joins it when the sidebar is hidden. |
+| Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the bot’s activity takes its place while open. |
 
 | Window width | Behavior |
 | --- | --- |
@@ -30,27 +30,41 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | Spacing | 4, 8, 12, 16, 24 px |
 | Typeface | Geist, with Geist Mono for commands. Both are built into the program, so nothing has to be installed. The license is in `apps/desktop/fonts/LICENSE`. |
 | Type | 12 px for counts, 14 px for the interface, 16 px for messages and headings |
-| Radius | 8 px for controls, 12 px for blocks and messages, 16 px for sheets |
+| Radius | 8 px for controls and messages, 12 px for the window and sheets |
 
 | Color token | Light | Dark | Use |
 | --- | --- | --- | --- |
 | `ground` | `#fdfdfe` | `#19191a` | Window background |
-| `surface` | `#ededf0` | `#2a2a2b` | Bot messages, controls, sheets, dividers |
-| `ink` | `#161617` | `#f3f3f4` | Text, primary buttons, selection |
-| `muted` | `#5c5c5f` | `#a9a9ab` | State and times |
-| `accent` | `#cf1b36` | `#cf1b36` | The user’s messages, unread counts, low usage |
+| `surface` | `#ededf0` | `#2a2a2b` | The user’s messages, the composer, requests for approval, sheets, dividers |
+| `ink` | `#161617` | `#f3f3f4` | Text, primary buttons, selection, focus ring |
+| `muted` | `#5c5c5f` | `#a9a9ab` | State, times and button outlines |
+| `accent` | `#cf1b36` | `#cf1b36` | Unread counts |
 
 Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows. The window’s own frame is the one exception.
 
 ## Components
 
-- **Thread card.** Shows the title and one line of state: working dots, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card has an `ink` border.
-- **Portrait.** Bloody assigns one of twelve to each bot. Clicking it in **New bot** or in the bot’s settings opens all twelve. The choice applies everywhere the bot appears and doesn’t interrupt its work.
+Draw a fill or an outline only around something the user can act on, or to tell the user’s words from a bot’s. Say state in words, once. Use an icon only on a button that has no room for its name.
+
+- **Message.** The user’s sit on `surface`, at the right. A bot’s are plain text.
+- **Button.** The main action is filled, the others are outlined. Rows that fill the width have neither.
+- **Thread card.** An outlined button with the title and one line of state: what the bot is doing, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card is filled.
 - **File card.** One for each turn that changed files, above the reply. It shows the file’s name, or the number of files and their names. Several files open a sheet to choose from.
-- **Schedule card.** Has a clock in place of a portrait and shows when it runs, or that it is paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
+- **Schedule card.** Shows when it runs, or that it is running, paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
+- **Portrait.** Bloody assigns one of twelve to each bot. Its button in **New bot** or in the bot’s settings opens all twelve. The choice applies everywhere the bot appears and doesn’t interrupt its work.
 - **Exchange between bots.** The first message of each run has the speaker’s portrait. Cards line up with the words of the bot that asked.
-- **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. Escape or a click outside cancels. Confirmations focus **Cancel** first.
-- **Usage.** Has a section for each installed provider, with the percentage left and reset time for each limit it reports, plus any credit balance. The bar turns `accent` at 10% or less, and the percentage is always written out.
+- **Activity.** One button above the composer, once a bot has done something. It opens what the bot ran and what was decided.
+- **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. It opens and closes without animation. Escape or a click outside cancels.
+- **Usage.** Has a section for each installed provider, with one line for each limit it reports, plus any credit balance.
 - **Icons.** Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`.
-- **Progress.** Three pulsing dots mean work is in progress.
-- **Keyboard focus.** An `ink` border marks the focused control during keyboard use. Clicking hides it.
+
+## Keyboard
+
+Everything works without a pointer. Use GTK’s own buttons, entries, radio buttons and check boxes, and give each a name.
+
+- **Ring.** The focused control has a 2 px `ink` ring inside its edge. A filled button has a `ground` line inside the ring. For a text field, the ring is around the whole field. Clicking hides it.
+- **Order.** Tab goes through the sidebar, the conversation and the right pane, window buttons included. It stops at controls and at the newest message. Up and Down go from there to earlier messages, whose text can then be selected and copied.
+- **Scrolling.** An area with no controls in it is a stop only while it has more than it shows. Up and Down scroll it.
+- **Sheets.** Tab and the arrow keys stay inside. Focus starts on the first field, the choice in use, or **Cancel** in a confirmation. It returns to the button that opened the sheet.
+- **When a control goes away.** Focus moves to what replaced it: the other sidebar toggle, **Resume** for **Pause**, the next memory. Otherwise it moves to the composer of the same pane. `keep_focus` in `gtk.c` catches every other case.
+- **Panes.** Opening one moves focus into it. Closing it returns focus to the button that opened it, or to the composer.

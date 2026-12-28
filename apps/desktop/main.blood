@@ -11,13 +11,13 @@ extern service Window {
     fn memory(id: u64, text: [u8], always: bool) = "window_memory"
     fn schedule(id: u64, title: [u8], task: [u8], cadence: [u8], next: [u8], paused: bool, stopped: bool, running: bool) = "window_schedule"
     fn occurrence(at: [u8], outcome: [u8]) = "window_occurrence"
-    fn schedule_card(id: u64, title: [u8], detail: [u8], busy: bool, problem: bool) = "window_schedule_card"
+    fn schedule_card(id: u64, title: [u8], detail: [u8], problem: bool) = "window_schedule_card"
     fn limit(provider: u64, name: [u8], left: u64, minutes: u64, resets_at: u64) = "window_limit"
     fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool, back: u64) = "window_panel"
     fn message(mine: bool, face: u64, text: [u8]) = "window_message"
     fn files(paths: [u8], count: u64) = "window_files"
     fn command(line: [u8], output: [u8], state: [u8], exit: [u8]) = "window_command"
-    fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], busy: bool, waiting: bool, open: bool) = "window_card"
+    fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], waiting: bool, open: bool) = "window_card"
     fn activity(command: [u8], status: [u8], state: [u8], token: [u8], action: [u8], can_answer: bool, fresh: bool, can_recover: bool, retry: bool) = "window_activity"
     fn end(has_side: bool, can_reconnect: bool, stops_work: bool) = "window_end"
 }
@@ -63,8 +63,8 @@ priv fn schedule_card(s: bots.Schedule) needs { Window } {
     let problem = s.state == .Active && !running && last.outcome != .Completed
     let detail = if s.state == .Stopped { "Stopped" } else if s.state == .Paused { "Paused" } else if problem {
         "${bots.outcome_name(last.outcome)} ${last.at}"
-    } else { bots.cadence(s) }
-    Window.schedule_card(s.id,s.title,detail,running,problem)
+    } else if running { "Working…" } else { bots.cadence(s) }
+    Window.schedule_card(s.id,s.title,detail,problem)
 }
 
 priv fn card(w: bots.Workspace, index: u64, author: u64, open: u64) needs { Window } {
@@ -72,15 +72,13 @@ priv fn card(w: bots.Workspace, index: u64, author: u64, open: u64) needs { Wind
     let expects = !t.busy && !t.fresh_required && bots.waiting(w,index)
     let detail = if expects {
         "Waiting for ${awaited(w,index)}"
-    } else if t.busy && t.approval.is_empty() {
-        if t.status.ends_with("…") { t.status[0..t.status.len() - "…".len()].clone() } else { t.status.clone() }
-    } else if !t.approval.is_empty() || !t.status.is_empty() {
+    } else if t.busy || !t.approval.is_empty() || !t.status.is_empty() {
         t.status.clone()
     } else if t.history.len() > 1 || (!t.history.is_empty() && t.history[0].mine) {
         t.history[t.history.len() - 1].text.clone()
     } else { "" }
     let face = if t.owner > 0 { t.owner } else { 0 }
-    Window.card(index,face,author,t.name,detail,(t.busy && t.approval.is_empty()) || expects,!t.approval.is_empty() || t.fresh_required,index == open)
+    Window.card(index,face,author,t.name,detail,!t.approval.is_empty() || t.fresh_required,index == open)
 }
 
 priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open: u64) needs { Window } {
@@ -110,7 +108,8 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
         bots.blocker(w,t)
     } else { "" }
     for c in t.commands { Window.command(c.line,c.output,c.state,c.exit) }
-    let details = t.activity.clone()
+    // A command already lists itself above.
+    let details = if t.commands.any({ c => c.line == t.activity }) { "" } else { t.activity.clone() }
     for decision in t.decisions {
         if !details.is_empty() { details.push("\n") }
         details.push("${decision.tool} · ${decision.outcome}")
