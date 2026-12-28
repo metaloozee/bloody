@@ -1,0 +1,465 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bloody domain record",
+  "oneOf": [
+    { "$ref": "#/$defs/Workspace" },
+    { "$ref": "#/$defs/Connection" },
+    { "$ref": "#/$defs/Bot" },
+    { "$ref": "#/$defs/Memory" },
+    { "$ref": "#/$defs/Thread" },
+    { "$ref": "#/$defs/Message" },
+    { "$ref": "#/$defs/Session" },
+    { "$ref": "#/$defs/Goal" },
+    { "$ref": "#/$defs/Occurrence" },
+    { "$ref": "#/$defs/Run" },
+    { "$ref": "#/$defs/Assignment" },
+    { "$ref": "#/$defs/Decision" },
+    { "$ref": "#/$defs/ToolCall" }
+  ],
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "Selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["connectionId", "model"],
+      "properties": {
+        "connectionId": { "$ref": "#/$defs/Id" },
+        "model": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "Preferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "enum": ["AskMe", "ApproveForMe", "FullAccess"]
+        },
+        "selection": { "$ref": "#/$defs/Selection" }
+      }
+    },
+    "Workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "chiefId", "onboarding"],
+      "properties": {
+        "kind": { "const": "Workspace" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "chiefId": { "$ref": "#/$defs/Id" },
+        "onboarding": {
+          "enum": ["open", "complete"]
+        }
+      }
+    },
+    "Connection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "provider", "accountRef", "billingRoute"],
+      "properties": {
+        "kind": { "const": "Connection" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "accountRef": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "billingRoute": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "Bot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "name", "role", "effective"],
+      "properties": {
+        "kind": { "const": "Bot" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "role": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "avatar": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "instructions": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "effective": { "$ref": "#/$defs/Preferences" },
+        "pending": { "$ref": "#/$defs/Preferences" }
+      }
+    },
+    "Memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "botId", "text"],
+      "properties": {
+        "kind": { "const": "Memory" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "botId": { "$ref": "#/$defs/Id" },
+        "text": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "sourceMessageId": { "$ref": "#/$defs/Id" }
+      }
+    },
+    "Thread": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "botId"],
+      "properties": {
+        "kind": { "const": "Thread" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "botId": { "$ref": "#/$defs/Id" },
+        "parentId": { "$ref": "#/$defs/Id" },
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "Message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "threadId", "sequence", "at", "author", "text"],
+      "properties": {
+        "kind": { "const": "Message" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "threadId": { "$ref": "#/$defs/Id" },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?Z$"
+        },
+        "author": {
+          "enum": ["user", "bot"]
+        },
+        "botId": { "$ref": "#/$defs/Id" },
+        "text": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "runId": { "$ref": "#/$defs/Id" },
+        "assignmentId": { "$ref": "#/$defs/Id" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "author": {
+                "enum": ["bot"]
+              }
+            }
+          },
+          "then": {
+            "required": ["botId"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "author": {
+                "enum": ["user"]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "botId": false
+            }
+          }
+        }
+      ]
+    },
+    "Session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "threadId", "selection", "remoteRef", "state"],
+      "properties": {
+        "kind": { "const": "Session" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "threadId": { "$ref": "#/$defs/Id" },
+        "selection": { "$ref": "#/$defs/Selection" },
+        "remoteRef": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "state": {
+          "enum": ["current", "retired"]
+        }
+      }
+    },
+    "Goal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "originThreadId", "requestMessageId", "outcome"],
+      "properties": {
+        "kind": { "const": "Goal" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "originThreadId": { "$ref": "#/$defs/Id" },
+        "requestMessageId": { "$ref": "#/$defs/Id" },
+        "outcome": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "schedule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rule", "timeZone", "state"],
+          "properties": {
+            "rule": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "timeZone": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "state": {
+              "enum": ["active", "paused", "stopped"]
+            }
+          }
+        }
+      }
+    },
+    "Occurrence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "goalId", "dueAt", "state"],
+      "properties": {
+        "kind": { "const": "Occurrence" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "goalId": { "$ref": "#/$defs/Id" },
+        "dueAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?Z$"
+        },
+        "state": {
+          "enum": ["missed", "started"]
+        }
+      }
+    },
+    "Run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "goalId", "threadId", "state"],
+      "properties": {
+        "kind": { "const": "Run" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "goalId": { "$ref": "#/$defs/Id" },
+        "threadId": { "$ref": "#/$defs/Id" },
+        "occurrenceId": { "$ref": "#/$defs/Id" },
+        "assignmentId": { "$ref": "#/$defs/Id" },
+        "retryOf": { "$ref": "#/$defs/Id" },
+        "sessionId": { "$ref": "#/$defs/Id" },
+        "state": {
+          "enum": ["running", "waiting", "completed", "interrupted", "failed"]
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "resultMessageId": { "$ref": "#/$defs/Id" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "enum": ["completed"]
+              }
+            }
+          },
+          "then": {
+            "required": ["resultMessageId"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "enum": ["waiting", "failed", "interrupted"]
+              }
+            }
+          },
+          "then": {
+            "required": ["reason"]
+          }
+        }
+      ]
+    },
+    "Assignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "senderRunId", "recipientThreadId", "requestMessageId", "sharedContext"],
+      "properties": {
+        "kind": { "const": "Assignment" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "senderRunId": { "$ref": "#/$defs/Id" },
+        "recipientThreadId": { "$ref": "#/$defs/Id" },
+        "requestMessageId": { "$ref": "#/$defs/Id" },
+        "sharedContext": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "replyMessageId": { "$ref": "#/$defs/Id" }
+      }
+    },
+    "Decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "runId", "question", "state"],
+      "properties": {
+        "kind": { "const": "Decision" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "runId": { "$ref": "#/$defs/Id" },
+        "question": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "toolCallId": { "$ref": "#/$defs/Id" },
+        "state": {
+          "enum": ["pending", "answered", "dismissed"]
+        },
+        "answer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "reviewer": {
+          "enum": ["user", "provider"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "enum": ["answered"]
+              }
+            }
+          },
+          "then": {
+            "required": ["answer", "reviewer"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "enum": ["pending", "dismissed"]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "answer": false,
+              "reviewer": false
+            }
+          }
+        }
+      ]
+    },
+    "ToolCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "revision", "runId", "tool", "action", "state"],
+      "properties": {
+        "kind": { "const": "ToolCall" },
+        "id": { "$ref": "#/$defs/Id" },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "runId": { "$ref": "#/$defs/Id" },
+        "tool": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "action": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "state": {
+          "enum": ["proposed", "running", "succeeded", "failed", "denied", "unknown"]
+        },
+        "outcome": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    }
+  }
+}
