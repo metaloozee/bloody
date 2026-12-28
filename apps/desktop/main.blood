@@ -1,54 +1,98 @@
 namespace desktop
 
 extern service Window {
-    fn begin(user: [u8], connection: [u8], account: [u8]) = "window_begin"
+    fn begin(user: [u8], connection: [u8], account: [u8], memory_reserved: u64) = "window_begin"
+    fn observe(index: u64, parent: u64, replies: u64, messages: u64, last_sent: [u8], visible: bool, busy: bool) = "window_observe"
     fn bot(index: u64, name: [u8], busy: bool, selected: bool) = "window_bot"
     fn side(index: u64, name: [u8], busy: bool) = "window_side"
     fn model(name: [u8]) = "window_model"
-    fn settings(model: [u8], mode: u64, locked: bool) = "window_settings"
-    fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, can_stop: bool) = "window_panel"
+    fn settings(model: [u8], mode: u64, active: bool, has_session: bool, pending: bool, next_model: [u8], next_mode: u64) = "window_settings"
+    fn memory(id: u64, text: [u8], always: bool) = "window_memory"
+    fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool) = "window_panel"
     fn message(mine: bool, text: [u8]) = "window_message"
-    fn activity(command: [u8], status: [u8], token: [u8], action: [u8]) = "window_activity"
-    fn end(has_side: bool) = "window_end"
+    fn activity(command: [u8], status: [u8], state: [u8], token: [u8], action: [u8], can_answer: bool, fresh: bool, can_recover: bool, retry: bool) = "window_activity"
+    fn end(has_side: bool, can_reconnect: bool) = "window_end"
 }
 
-priv fn draw(t: bots.Thread, index: u64, enabled: bool) needs { Window } {
+priv fn mode(p: bots.Permission) -> u64 {
+    match p {
+        .AskMe => 0,
+        .ApproveForMe => 1,
+        .FullAccess => 2,
+    }
+}
+
+priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool) needs { Window } {
     let side = t.parent != 0
     let subtitle = if side { "Side thread" } else if index == 0 { "Chief of staff" } else { t.instructions.clone() }
-    Window.panel(side,index,t.name,subtitle,enabled && !t.busy,t.busy,!t.turn.is_empty())
+    let onboarding = index == 0 && w.onboarding < 2
+    let available = w.connected && w.models.contains(t.model)
+    let enabled = !pending && !t.busy && (onboarding || available)
+    let can_share = side && !pending && !t.busy && !w.threads[t.parent - 1].busy &&
+        t.state == "completed" && t.status.is_empty() && !t.history.is_empty() && !t.history[t.history.len() - 1].mine
+    Window.panel(side,index,t.name,subtitle,enabled && !t.fresh_required,t.busy,t.stopping,can_share)
     for m in t.history { Window.message(m.mine,m.text) }
     if !t.draft.is_empty() { Window.message(false,t.draft) }
-    let status = if !enabled && !t.busy && t.status.is_empty() { "Select a model in Settings to start chatting." } else { t.status.clone() }
-    Window.activity(t.activity,status,t.approval,t.action)
+    let status = if !t.status.is_empty() {
+        t.status.clone()
+    } else if pending {
+        "Waiting for the execution settings to take effect."
+    } else if !enabled && !t.busy {
+        if !w.connected { w.connection.clone() } else { "Select a model in Settings to start chatting." }
+    } else { "" }
+    let details = t.activity.clone()
+    for decision in t.decisions {
+        if !details.is_empty() { details.push("\n") }
+        details.push("${decision.tool} · ${decision.outcome}")
+    }
+    Window.activity(details,status,t.state,t.approval,t.action,w.connected && !t.stopping && !pending,t.fresh_required,enabled && available,t.retry_pending)
 }
 
 @export("bloody_desktop")
 pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
-    let w = std.json.Cursor.new(data).decode<bots.Workspace>() ?? { return 0 }
+    let c = std.json.Cursor.new(data)
+    let protocol = c.u64_or("protocol",0) ?? { return 0 }
+    if protocol != 1 { return -1 }
+    let w = c.decode<bots.Workspace>() ?? { return 0 }
     if selected >= w.threads.len() { return 0 }
     let t = w.threads[selected]
-    Window.begin(w.user,w.connection,w.account)
+    let has_side = side > 0 && side < w.threads.len() && w.threads[side].parent == selected + 1
+    let memory_reserved: u64 = if selected == 0 && w.onboarding < 2 { 2 - w.onboarding.to_u64() } else { 0 }
+    Window.begin(bots.user_name(w),w.connection,w.account,memory_reserved)
     for m in w.models { Window.model(m) }
-    let locked = t.busy
+    let reconnect = !w.connected
+    for i in 0..w.threads.len() {
+        let item = w.threads[i]
+        if item.busy && (item.stopping || item.status.starts_with("Stop unconfirmed.")) { reconnect = true }
+        let replies: u64 = 0
+        let last_sent: u64 = item.history.len()
+        for j in 0..item.history.len() {
+            if item.history[j].mine { last_sent = j } else { replies += 1 }
+        }
+        let visible = i == selected || (has_side && i == side)
+        if last_sent < item.history.len() {
+            Window.observe(i,item.parent,replies,item.history.len(),item.history[last_sent].text,visible,item.busy)
+        } else {
+            Window.observe(i,item.parent,replies,item.history.len(),"",visible,item.busy)
+        }
+    }
+    let active = t.busy
+    let has_session = !t.session.is_empty() || t.fresh_required
     for i in 0..w.threads.len() {
         let item = w.threads[i]
         if item.parent == 0 { Window.bot(i,item.name,item.busy,i == selected) }
         if item.parent == selected + 1 {
             Window.side(i,item.name,item.busy)
-            if item.busy { locked = true }
+            if item.busy { active = true }
+            if !item.session.is_empty() || item.fresh_required { has_session = true }
         }
     }
-    let mode: u64 = match t.permission {
-        .AskMe => 0,
-        .ApproveForMe => 1,
-        .FullAccess => 2,
-    }
-    Window.settings(t.model,mode,locked)
-    draw(t,selected,(selected == 0 && w.purpose.is_empty()) || w.models.contains(t.model))
-    let has_side = side > 0 && side < w.threads.len() && w.threads[side].parent == selected + 1
+    Window.settings(t.model,mode(t.permission),active,has_session,t.pending_settings,t.pending_model,mode(t.pending_permission))
+    for item in t.memory { Window.memory(item.id,item.text,item.always) }
+    draw(w,t,selected,t.pending_settings)
     if has_side {
-        draw(w.threads[side],side,w.models.contains(w.threads[side].model))
+        draw(w,w.threads[side],side,t.pending_settings)
     }
-    Window.end(has_side)
+    Window.end(has_side,reconnect)
     1
 }
