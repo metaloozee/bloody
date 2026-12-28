@@ -1,0 +1,18 @@
+namespace bots
+
+@derive(std.Json, Eq, Copy)
+pub enum Permission {
+    AskMe
+    ApproveForMe
+    FullAccess
+}
+
+@derive(std.Json)
+pub struct Bot {
+    pub name: str
+    pub permission: Permission = .ApproveForMe
+}
+
+pub fn chief() -> Bot {
+    Bot { name: "Bloody" }
+}

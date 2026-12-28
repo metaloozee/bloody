@@ -1,0 +1,7 @@
+namespace desktop
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = std.sys.Stdio.read_all_bytes(65536)?.to_str()?
+    let bot = std.json.decode<bots.Bot>(input)?
+    std.sys.Stdio.write_out("${bot.name}\n")?
+}

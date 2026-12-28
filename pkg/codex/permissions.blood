@@ -1,0 +1,8 @@
+namespace codex
+
+pub fn reviewer(permission: bots.Permission) -> str {
+    match permission {
+        .ApproveForMe => "auto_review",
+        .AskMe | .FullAccess => "user",
+    }
+}

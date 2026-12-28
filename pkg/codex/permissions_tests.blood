@@ -1,0 +1,13 @@
+namespace codex
+
+test "new bots route approval requests to automatic review" {
+    let specialist = bots.Bot { name: "Scout" }
+    assert reviewer(specialist.permission) == "auto_review"
+    assert reviewer(bots.chief().permission) == "auto_review"
+}
+
+test "manual approvals stay manual across the process boundary" {
+    let bot = bots.Bot { name: "Scout", permission: .AskMe }
+    let restored = std.json.decode<bots.Bot>(std.json.encode(bot))?
+    assert reviewer(restored.permission) == "user"
+}

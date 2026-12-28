@@ -1,0 +1,6 @@
+Package {
+    name: "desktop"
+    entry: "desktop.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "bots", caps: [] }]
+}

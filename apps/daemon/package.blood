@@ -1,0 +1,6 @@
+Package {
+    name: "daemon"
+    entry: "daemon.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "bots", caps: [] }]
+}

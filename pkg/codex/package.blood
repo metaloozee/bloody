@@ -1,0 +1,5 @@
+Package {
+    name: "codex"
+    caps: []
+    deps: [Dep { name: "bots", caps: [] }]
+}
