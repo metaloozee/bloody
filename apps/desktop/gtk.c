@@ -22,7 +22,7 @@ typedef struct {
 typedef struct {
   Widget *box, *title, *list, *scroll, *entry, *entry_scroll, *placeholder,
       *send, *status_row, *working, *status, *activity, *detail, *tool,
-      *approval, *action, *dock, *avatar, *recover, *choose, *share, *leave;
+      *approval, *action, *dock, *avatar, *recover, *choose, *share, *leave, *terminal;
   GPtrArray *bubbles;
   Conversation *chat;
   guint index, rendered, align_id, back, author;
@@ -287,7 +287,16 @@ static void set_column(Panel *p, int margin) {
   }
 }
 /* Window buttons sit in whichever header is at the window's edge, on the side the desktop puts them. */
-static Widget *controls[3][2];
+static Widget *controls[4][2];
+/* The right pane shows either a side thread or one of these views over it. */
+static struct {
+  enum { NOTHING, PREVIEW, TERMINAL } kind;
+  Widget *box, *title, *scroll, *text, *image, *note;
+  guint owner;
+  char *path, *shown;
+  gint64 changed, size;
+  GString *output;
+} viewer;
 static void window_control(Widget *w, void *name) {
   if (!strcmp(name, "close"))
     gtk_window_close(GTK_WINDOW(window));
@@ -371,8 +380,9 @@ static Widget *header(Widget *parent, guint region) {
   return bar;
 }
 static void place_controls(gboolean narrow, gboolean open) {
-  guint left = open ? 0 : narrow && has_side ? 2 : 1;
-  guint right = narrow && open ? 0 : has_side ? 2 : 1;
+  guint last = viewer.kind ? 3 : has_side ? 2 : 1;
+  guint left = open ? 0 : narrow ? last : 1;
+  guint right = narrow && open ? 0 : last;
   for (guint i = 0; i < G_N_ELEMENTS(controls); i++) {
     gtk_widget_set_visible(controls[i][0], i == left);
     gtk_widget_set_visible(controls[i][1], i == right);
@@ -380,19 +390,20 @@ static void place_controls(gboolean narrow, gboolean open) {
 }
 static void update_layout(void) {
   int width = gtk_widget_get_allocated_width(window);
-  gboolean narrow = width < NARROW;
+  gboolean narrow = width < NARROW, two = has_side || viewer.kind;
   gboolean open = sidebar_choice == SIDEBAR_OPEN ||
                   (sidebar_choice == SIDEBAR_AUTO && !narrow &&
-                   (!has_side || width > 1180));
+                   (!two || width > 1180));
   gtk_widget_set_hexpand(sidebar, narrow);
   gtk_widget_set_visible(sidebar, open);
   gtk_widget_set_visible(views, !(narrow && open));
-  gtk_widget_set_visible(panels[0].box, !(narrow && has_side));
-  if (has_side != gtk_widget_get_visible(panels[1].box))
+  gtk_widget_set_visible(panels[0].box, !(narrow && two));
+  if (two != (gtk_widget_get_visible(panels[1].box) || gtk_widget_get_visible(viewer.box)))
     /* Centring margins measured for one pane would push the window wider with two. */
     for (guint i = 0; i < G_N_ELEMENTS(panels); i++)
       set_column(&panels[i], 16);
-  gtk_widget_set_visible(panels[1].box, has_side);
+  gtk_widget_set_visible(panels[1].box, has_side && !viewer.kind);
+  gtk_widget_set_visible(viewer.box, viewer.kind != NOTHING);
   gtk_widget_set_visible(panels[0].avatar, !open);
   gtk_widget_set_visible(show_sidebar, !open);
   place_controls(narrow, open);
@@ -418,6 +429,7 @@ static void switch_bot(Widget *w, void *id) {
   if (selected != next || gtk_widget_get_allocated_width(window) < NARROW) {
     selected = next;
     side = 0;
+    viewer.kind = NOTHING;
     redraw();
   }
   update_layout();
@@ -425,6 +437,7 @@ static void switch_bot(Widget *w, void *id) {
 }
 static void switch_side(Widget *w, void *id) {
   side = GPOINTER_TO_UINT(id);
+  viewer.kind = NOTHING;
   leave_sidebar();
   redraw();
   update_layout();
@@ -433,6 +446,132 @@ static void switch_side(Widget *w, void *id) {
 /* A thread inside another returns to it. */
 static void leave_side(Widget *w, void *unused) {
   switch_side(w, GUINT_TO_POINTER(panels[1].back));
+}
+/* Commands print for a terminal. Drop colours and cursor moves, and keep the last of each rewritten line. */
+static void add_plain(GString *out, const char *text, size_t n) {
+  size_t line = out->len;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = text[i];
+    if (c == 27 && i + 1 < n && text[i + 1] == '[') {
+      for (i += 2; i < n && !(text[i] >= '@' && text[i] <= '~'); i++) {}
+    } else if (c == 27 && i + 1 < n && text[i + 1] == ']') {
+      for (i += 2; i < n && text[i] != 7 && !(text[i] == 27 && i + 1 < n && text[i + 1] == '\\'); i++) {}
+      i += i < n && text[i] == 27;
+    } else if (c == 27) {
+      i++;
+    } else if (c == '\r') {
+      if (i + 1 < n && text[i + 1] != '\n')
+        g_string_truncate(out, line);
+    } else if (c == '\n' || c == '\t' || c >= 32) {
+      g_string_append_c(out, c);
+      if (c == '\n')
+        line = out->len;
+    }
+  }
+}
+static void view_text(const char *text) {
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(viewer.text));
+  gtk_text_buffer_set_text(buffer, text, -1);
+}
+static void view_only(Widget *shown) {
+  Widget *all[] = {viewer.text, viewer.image, viewer.note};
+  for (guint i = 0; i < G_N_ELEMENTS(all); i++)
+    gtk_widget_set_visible(all[i], all[i] == shown);
+}
+static void view_note(const char *text) {
+  gtk_label_set_text(GTK_LABEL(viewer.note), text);
+  view_only(viewer.note);
+}
+/* Reads the file as it is now. It can change while it is open, so this runs again on every update. */
+static void load_preview(void) {
+  GStatBuf there;
+  gboolean exists = !g_stat(viewer.path, &there);
+  gint64 changed = exists ? (gint64)there.st_mtime : -1, size = exists ? (gint64)there.st_size : -1;
+  if (viewer.shown && !strcmp(viewer.shown, viewer.path) && viewer.changed == changed && viewer.size == size)
+    return;
+  replace(&viewer.shown, viewer.path, strlen(viewer.path));
+  viewer.changed = changed;
+  viewer.size = size;
+  if (!exists) {
+    view_note("This file is no longer there.");
+    return;
+  }
+  if (!S_ISREG(there.st_mode)) {
+    view_note("This file can’t be shown.");
+    return;
+  }
+  g_autofree char *type = g_content_type_guess(viewer.path, NULL, 0, NULL);
+  if (g_str_has_prefix(type, "image/") && size <= 32 * 1024 * 1024) {
+    int width, height;
+    int room = MAX(200, gtk_widget_get_allocated_width(views) / 2 - 32);
+    if (gtk_widget_get_allocated_width(window) < NARROW)
+      room = gtk_widget_get_allocated_width(window) - 32;
+    if (gdk_pixbuf_get_file_info(viewer.path, &width, &height) && width > 0 && height > 0) {
+      int scale = gtk_widget_get_scale_factor(window);
+      g_autoptr(GdkPixbuf) art = gdk_pixbuf_new_from_file_at_size(
+          viewer.path, MIN(width, room * scale), MIN(height, 4096), NULL);
+      if (art) {
+        cairo_surface_t *surface = gdk_cairo_surface_create_from_pixbuf(art, scale, NULL);
+        gtk_image_set_from_surface(GTK_IMAGE(viewer.image), surface);
+        cairo_surface_destroy(surface);
+        view_only(viewer.image);
+        return;
+      }
+    }
+  }
+  g_autofree char *text = NULL;
+  gsize length;
+  if (size > 1024 * 1024)
+    view_note("This file is too large to show.");
+  else if (!g_file_get_contents(viewer.path, &text, &length, NULL) || !g_utf8_validate(text, length, NULL))
+    view_note("This file can’t be shown.");
+  else {
+    view_text(text);
+    view_only(viewer.text);
+  }
+}
+static void view_commands(void) {
+  replace(&viewer.shown, "", 0);
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(viewer.text));
+  g_autofree char *text = g_utf8_make_valid(viewer.output->str, viewer.output->len);
+  g_autofree char *before = buffer_text(buffer);
+  view_only(viewer.text);
+  if (!strcmp(before, text))
+    return;
+  GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(viewer.scroll));
+  gboolean follow = gtk_adjustment_get_value(a) + gtk_adjustment_get_page_size(a) >=
+                    gtk_adjustment_get_upper(a) - 24;
+  view_text(text);
+  if (follow) {
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(buffer, &end);
+    gtk_text_buffer_place_cursor(buffer, &end);
+    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(viewer.text), gtk_text_buffer_get_insert(buffer), 0, TRUE, 0, 1);
+  }
+}
+static void open_view(guint owner, const char *path) {
+  viewer.kind = path ? PREVIEW : TERMINAL;
+  viewer.owner = owner;
+  view_text("");
+  if (path) {
+    g_autofree char *name = g_path_get_basename(path);
+    replace(&viewer.shown, "", 0);
+    replace(&viewer.path, path, strlen(path));
+    gtk_label_set_text(GTK_LABEL(viewer.title), name);
+  } else {
+    gtk_label_set_text(GTK_LABEL(viewer.title), "Terminal");
+  }
+  leave_sidebar();
+  update_layout();
+  redraw();
+}
+static void open_terminal(Widget *w, Panel *p) {
+  open_view(p->index, NULL);
+}
+static void leave_view(Widget *w, void *unused) {
+  viewer.kind = NOTHING;
+  update_layout();
+  gtk_widget_grab_focus(panels[has_side].entry);
 }
 static void toggle(Widget *w, void *data) {
   sidebar_choice = gtk_widget_get_visible(sidebar) ? SIDEBAR_CLOSED : SIDEBAR_OPEN;
@@ -1347,6 +1486,37 @@ static void toggle_activity(GtkToggleButton *w, Panel *p) {
   accessible_name(p->activity, name);
   gtk_widget_set_tooltip_text(p->activity, name);
 }
+static void build_viewer(void) {
+  viewer.output = g_string_new(NULL);
+  viewer.box = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(viewer.box, "pane");
+  Widget *bar = header(viewer.box, 3);
+  viewer.title = label("", "title");
+  gtk_label_set_ellipsize(GTK_LABEL(viewer.title), PANGO_ELLIPSIZE_MIDDLE);
+  gtk_box_set_center_widget(GTK_BOX(bar), viewer.title);
+  add(bar, icon_button("bloody-back-symbolic", "Close view", G_CALLBACK(leave_view), NULL), 0);
+  Widget *body = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(body, "viewer");
+  viewer.text = gtk_text_view_new();
+  gtk_text_view_set_editable(GTK_TEXT_VIEW(viewer.text), FALSE);
+  gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(viewer.text), FALSE);
+  gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(viewer.text), GTK_WRAP_WORD_CHAR);
+  viewer.image = gtk_image_new();
+  gtk_widget_set_valign(viewer.image, GTK_ALIGN_START);
+  viewer.note = wrapped("", "muted", 40);
+  viewer.scroll = gtk_scrolled_window_new(NULL, NULL);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(viewer.scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_container_add(GTK_CONTAINER(viewer.scroll), viewer.text);
+  Widget *pictures = gtk_scrolled_window_new(NULL, NULL);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(pictures), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_container_add(GTK_CONTAINER(pictures), viewer.image);
+  add(body, viewer.scroll, 1);
+  add(body, pictures, 1);
+  add(body, viewer.note, 0);
+  g_object_bind_property(viewer.text, "visible", viewer.scroll, "visible", G_BINDING_SYNC_CREATE);
+  g_object_bind_property(viewer.image, "visible", pictures, "visible", G_BINDING_SYNC_CREATE);
+  add(viewer.box, body, 1);
+}
 static void panel(Panel *p, gboolean second) {
   p->bubbles = g_ptr_array_new();
   p->box = box(GTK_ORIENTATION_VERTICAL, 0);
@@ -1407,6 +1577,9 @@ static void panel(Panel *p, gboolean second) {
   add(p->status_row, p->working, 0);
   add(p->status_row, p->status, 0);
   add(p->status_row, p->activity, 0);
+  p->terminal = icon_button("bloody-terminal-symbolic", "Terminal", G_CALLBACK(open_terminal), p);
+  gtk_widget_set_valign(p->terminal, GTK_ALIGN_CENTER);
+  add(p->status_row, p->terminal, 0);
   add(p->dock, p->status_row, 0);
 
   p->tool = wrapped("", "command", 60);
@@ -1503,6 +1676,7 @@ void window_begin(const char *user, size_t n, const char *status, size_t sn,
   bot_count = 0;
   memory_count = 0;
   g_ptr_array_set_size(schedules, 0);
+  g_string_truncate(viewer.output, 0);
   workspace_active = FALSE;
   GHashTableIter it;
   gpointer value;
@@ -1691,6 +1865,7 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
   }
   if (!second)
     set_look(p->avatar, look_of(i), 32);
+  gtk_widget_hide(p->terminal);
   p->rendered = 0;
   p->author = 0;
   p->spoke = FALSE;
@@ -1827,6 +2002,72 @@ static void fill_card(Widget *w, const char *title, size_t tn, const char *detai
   gtk_widget_set_visible(g_object_get_data(G_OBJECT(w), "state"), busy || *line);
   set_class(g_object_get_data(G_OBJECT(w), "detail"), "muted", !urgent);
 }
+static void open_files(Widget *w, void *unused) {
+  g_auto(GStrv) paths = g_strsplit(g_object_get_data(G_OBJECT(w), "paths"), "\n", -1);
+  guint owner = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(w), "owner"));
+  int picked = 1;
+  if (g_strv_length(paths) > 1) {
+    Sheet *sheet = new_sheet("Files", "Cancel", NULL);
+    Widget *group = box(GTK_ORIENTATION_VERTICAL, 0);
+    style(group, "group");
+    add(sheet->body, wrapped("Files", "heading", 40), 0);
+    for (guint i = 0; paths[i]; i++) {
+      g_autofree char *name = g_path_get_basename(paths[i]), *folder = g_path_get_dirname(paths[i]);
+      g_autofree char *place = g_path_get_basename(folder);
+      option(sheet, group, name, place, "bloody-next-symbolic", i + 1);
+    }
+    add(sheet->body, detail_scroll(group, 320), 0);
+    picked = run_sheet(sheet, sheet->cancel);
+    free_sheet(sheet);
+  }
+  if (picked > 0 && ready)
+    open_view(owner, paths[picked - 1]);
+}
+static Widget *new_files_card(void) {
+  Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
+  gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-file-symbolic", GTK_ICON_SIZE_BUTTON);
+  gtk_widget_set_size_request(face, 32, 32);
+  gtk_widget_hide(g_object_get_data(G_OBJECT(w), "unread"));
+  g_signal_handlers_disconnect_by_func(w, open_card, NULL);
+  g_signal_connect(w, "clicked", G_CALLBACK(open_files), NULL);
+  return w;
+}
+void window_files(const char *paths, size_t n, uint64_t count) {
+  Panel *p = current;
+  Widget *w = slot(p, new_files_card);
+  g_autofree char *all = g_strndup(paths, n);
+  g_auto(GStrv) each = g_strsplit(all, "\n", -1);
+  g_autoptr(GString) names = g_string_new(NULL);
+  for (guint i = 0; each[i]; i++) {
+    g_autofree char *name = g_path_get_basename(each[i]);
+    g_string_append_printf(names, "%s%s", i ? ", " : "", name);
+  }
+  g_autofree char *title = count > 1 ? g_strdup_printf("%u files", (guint)count) : g_strdup(names->str);
+  fill_card(w, title, strlen(title), names->str, count > 1 ? names->len : 0, FALSE, FALSE);
+  g_object_set_data_full(G_OBJECT(w), "paths", g_steal_pointer(&all), g_free);
+  g_object_set_data(G_OBJECT(w), "owner", GUINT_TO_POINTER(p->index));
+  accessible_name(w, names->str);
+  place(p, w, FALSE, 0);
+}
+void window_command(const char *line, size_t n, const char *output, size_t on, const char *work_state,
+                    size_t sn, const char *code, size_t cn) {
+  gtk_widget_show(current->terminal);
+  if (viewer.kind != TERMINAL || viewer.owner != current->index)
+    return;
+  GString *out = viewer.output;
+  if (out->len)
+    g_string_append_c(out, '\n');
+  g_string_append(out, "$ ");
+  add_plain(out, line, n);
+  g_string_append_c(out, '\n');
+  add_plain(out, output, on);
+  if (out->str[out->len - 1] != '\n')
+    g_string_append_c(out, '\n');
+  if (cn && !same("0", code, cn))
+    g_string_append_printf(out, "Exit code %.*s\n", (int)cn, code);
+  else if (same("declined", work_state, sn) || same("interrupted", work_state, sn))
+    g_string_append_printf(out, "%s\n", *work_state == 'd' ? "Declined" : "Interrupted");
+}
 static Widget *new_schedule_card(void) {
   Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
   gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-clock-symbolic", GTK_ICON_SIZE_BUTTON);
@@ -1916,7 +2157,7 @@ void window_activity(const char *activity, size_t n, const char *status,
   set(p->status, text, strlen(text));
   gtk_widget_set_visible(p->status, *text != '\0');
   gtk_widget_set_visible(p->working, p->busy && !tn);
-  gtk_widget_set_visible(p->status_row, *text || n || (p->busy && !tn));
+  gtk_widget_set_visible(p->status_row, *text || n || (p->busy && !tn) || gtk_widget_get_visible(p->terminal));
   if (!same(p->token, token, tn))
     p->answered = FALSE;
   gtk_widget_set_sensitive(p->approval, can_answer && !p->answered);
@@ -1946,6 +2187,10 @@ void window_end(bool second_visible, bool can_reconnect) {
     schedules_changed();
   reconnect_available = !workspace_active || can_reconnect;
   has_side = second_visible;
+  if (viewer.kind == PREVIEW)
+    load_preview();
+  else if (viewer.kind == TERMINAL)
+    view_commands();
   update_layout();
 }
 /* Sheets belong to the conversation they were opened from, so they go first. */
@@ -2330,11 +2575,13 @@ int main(int argc, char **argv) {
   add(list, appearance_switch(), 0);
   views = box(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_box_set_homogeneous(GTK_BOX(views), TRUE);
+  build_viewer();
   add(root, views, 1);
   for (int i = 0; i < 2; i++) {
     panel(&panels[i], i);
     add(views, panels[i].box, 1);
   }
+  add(views, viewer.box, 1);
   fill_controls();
   gtk_widget_show_all(stage);
   for (guint i = 0; i < G_N_ELEMENTS(panels); i++) {

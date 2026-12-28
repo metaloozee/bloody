@@ -117,7 +117,7 @@ pub fn serve() -> i32 needs { Host } {
         append(mut rpc,tick(mut w,mut runtime))
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }
-        let transient = tag == 80 && val(c,"method").ends_with("/delta")
+        let transient = tag == 80 && (val(c,"method").ends_with("/delta") || val(c,"method").ends_with("/outputDelta"))
         if !transient && Host.save(state) == 0 { return 4 }
         Host.publish(state)
         if !rpc.is_empty() { Host.rpc(rpc) }

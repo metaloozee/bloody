@@ -72,6 +72,8 @@ button.thread { padding: 12px; border-color: @surface; border-radius: 12px; }
 button.thread.selected { border-color: @ink; }
 
 .block { padding: 12px; border-radius: 12px; background-color: @surface; }
+.viewer { padding: 0 16px 16px; }
+.viewer textview { font-family: "Geist Mono", monospace; }
 .command { font-family: "Geist Mono", monospace; }
 .block button.filled { background-color: @ground; }
 

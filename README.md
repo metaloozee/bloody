@@ -17,7 +17,8 @@ Then open **Bloody** from the application menu. Opening it again brings the open
 4. Use the settings button at the top of a conversation, then **Memory**, to add or forget the selected bot’s preferences. [Saved memory](docs/specs/07-memory.md)
 5. Ask a bot to do something every day or on certain weekdays at a set time. Open the schedule’s card to see its runs, pause it or stop it. [Schedules](docs/specs/06-schedules.md)
 6. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. A desktop notification tells you when a bot finishes, fails or needs a decision, and opens the right conversation. [Notifications](docs/specs/05-notifications.md) One desktop connection is active at a time.
-7. Switch between light, dark and your system’s setting at the bottom of the sidebar.
+7. Click a file card to preview what a bot wrote. The terminal button beside a bot’s activity shows the commands it ran and their output. [Views](docs/specs/09-views.md)
+8. Switch between light, dark and your system’s setting at the bottom of the sidebar.
 
 ## Build and verify
 
@@ -32,7 +33,7 @@ Use the pinned Blood toolchain alongside Codex CLI, Clang, Make, Python 3 and th
 
 ## Local data
 
-The service uses a SQLite database at `$XDG_DATA_HOME/bloody/workspace.sqlite`, defaulting to `~/.local/share/bloody/workspace.sqlite`. It contains conversations, bot profiles, saved memory, account identifiers and provider session references in plain text. Codex manages credentials and its own session files. All bots share the sibling `work/` directory as their Codex working directory.
+The service uses a SQLite database at `$XDG_DATA_HOME/bloody/workspace.sqlite`, defaulting to `~/.local/share/bloody/workspace.sqlite`. It contains conversations, bot profiles, saved memory, the end of recent command output, account identifiers and provider session references in plain text. Codex manages credentials and its own session files. All bots share the sibling `work/` directory as their Codex working directory.
 
 If upgrading from the original Linux preview, stop the old background service before opening the new desktop. [Upgrade steps](docs/specs/04-persistence.md#upgrade-from-the-preview)
 
@@ -42,5 +43,5 @@ This milestone covers one Codex account with specialists the user creates and si
 
 - Product scope, vocabulary and target contracts. [PRD](PRD.md), [glossary](GLOSSARY.md), [domain model](docs/specs/01-domain.md)
 - Layout and visual scale. [Interface](docs/specs/08-interface.md), [ADR 0001](docs/adr/0001-conversation-first-interface.md), [ADR 0002](docs/adr/0002-bots-report-back.md), [ADR 0003](docs/adr/0003-bots-ask-each-other.md)
-- Conversation and model behavior. [Response guide](docs/specs/02-responses.md), [Codex provider](docs/specs/03-providers.md), [notifications](docs/specs/05-notifications.md), [schedules](docs/specs/06-schedules.md)
+- Conversation and model behavior. [Response guide](docs/specs/02-responses.md), [Codex provider](docs/specs/03-providers.md), [notifications](docs/specs/05-notifications.md), [schedules](docs/specs/06-schedules.md), [views](docs/specs/09-views.md)
 - Local data and context. [Workspace persistence](docs/specs/04-persistence.md), [saved memory](docs/specs/07-memory.md)

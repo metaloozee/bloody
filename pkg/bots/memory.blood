@@ -179,7 +179,7 @@ priv fn earlier(w: Workspace, index: u64, end: u64) -> Vec<Said> {
     let said: Vec<Said> = []
     for i in first..end {
         let m = t.history[i]
-        if m.thread > 0 || m.schedule > 0 { continue }
+        if m.thread > 0 || m.schedule > 0 || !m.files.is_empty() { continue }
         let from = if m.mine { "user" } else if m.from > 0 { w.threads[m.from - 1].name.clone() } else { "you" }
         said.push(Said { from: from, text: m.text.clone() })
     }

@@ -10,6 +10,8 @@ pub struct Message {
     pub from: u64 = 0
     /// Links to one of this bot's schedules by ID. The text is then its title.
     pub schedule: u64 = 0
+    /// Files one turn changed, as absolute paths. The text then lists them.
+    pub files: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -60,6 +62,7 @@ pub struct Thread {
     pub memory: Vec<Memory> = []
     pub next_memory_id: u64 = 1
     pub schedules: Vec<Schedule> = []
+    pub commands: Vec<Command> = []
     pub fresh_required: bool = false
     pub retry_pending: bool = false
     pub stopping: bool = false
@@ -226,7 +229,7 @@ pub fn on_task(t: Thread) -> bool {
     if t.parent == 0 || t.history.is_empty() || t.history[0].mine { return false }
     for i in 1..t.history.len() {
         let m = t.history[i]
-        if !m.mine && m.from == 0 && m.thread == 0 { return false }
+        if !m.mine && m.from == 0 && m.thread == 0 && m.files.is_empty() { return false }
     }
     true
 }
@@ -257,4 +260,7 @@ pub fn interrupt(mut t: Thread, reason: str) {
     t.approval = ""
     t.action = ""
     t.stopping = false
+    for i in 0..t.commands.len() {
+        if t.commands[i].state == "inProgress" { t.commands[i].state = "interrupted" }
+    }
 }

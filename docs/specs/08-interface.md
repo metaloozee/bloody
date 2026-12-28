@@ -8,7 +8,7 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | --- | --- |
 | Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, working dots and unread count, Bloody first. **New bot**, **Usage** and the appearance switch stay at the bottom. |
 | Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. The bot’s portrait and the sidebar toggle join it when the sidebar is hidden. |
-| Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. |
+| Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the terminal takes its place while open. |
 
 | Window width | Behavior |
 | --- | --- |
@@ -46,6 +46,7 @@ Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, grad
 
 - **Thread card.** Shows the title and one line of state: working dots, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card has an `ink` border.
 - **Portrait.** Bloody assigns one of twelve to each bot. Clicking it in **New bot** or in the bot’s settings opens all twelve. The choice applies everywhere the bot appears and doesn’t interrupt its work.
+- **File card.** One for each turn that changed files, above the reply. It shows the file’s name, or the number of files and their names. Several files open a sheet to choose from.
 - **Schedule card.** Has a clock in place of a portrait and shows when it runs, or that it is paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
 - **Exchange between bots.** The first message of each run has the speaker’s portrait. Cards line up with the words of the bot that asked.
 - **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. Escape or a click outside cancels. Confirmations focus **Cancel** first.

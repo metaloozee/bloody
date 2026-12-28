@@ -292,6 +292,27 @@ def provider(root):
             if message == "fail task":
                 fail(session, turn_id, "The source is offline")
                 continue
+            if message.startswith("build "):
+                # Shaped like real Codex 0.180.0 events: output streams, then the finished item repeats it.
+                def item(kind, state, done=False, **fields):
+                    item_event("completed" if done else "started", session, turn_id,
+                               item=dict(type=kind, id=f"{kind}-{turn_id}", status=state, **fields))
+                command = dict(command="/bin/bash -lc 'make'", cwd=os.getcwd(), aggregatedOutput=None, exitCode=None)
+                item("commandExecution", "inProgress", **command)
+                item_event("commandExecution/outputDelta", session, turn_id,
+                           itemId=f"commandExecution-{turn_id}", delta="compiling\n")
+                if message == "build slowly":
+                    continue
+                item("commandExecution", "failed", True, **dict(command, aggregatedOutput="compiling\nno rule\n", exitCode=2))
+                changes = [{"path": path, "kind": kind, "diff": ""} for path, kind in (
+                    ("/work/notes.md", {"type": "add"}), ("/work/old.txt", {"type": "delete"}),
+                    ("/work/a.txt", {"type": "update", "move_path": "/work/b.txt"}),
+                    ("/work/notes.md", {"type": "update", "move_path": None}))]
+                item("fileChange", "inProgress", changes=changes)
+                item("fileChange", "declined" if message == "build declined" else "completed", True, changes=changes)
+                if message == "build broken":
+                    fail(session, turn_id, "The source is offline")
+                    continue
             if message.startswith("gate "):
                 def release(session=session, turn_id=turn_id, message=message):
                     wait_for(f"release {message}", (root / f"release {message}").exists, 20)
@@ -480,7 +501,7 @@ def bot_threads(root, env):
         assert side["permission"] == "AskMe" and side["model"] == MODELS[0]
         assert original_texts(side) == ["compare vendors", "Reply to compare vendors"]
         assert not side["history"][0]["mine"]
-        card = {"mine": False, "text": "Vendors", "thread": 2, "from": 0, "schedule": 0}
+        card = {"mine": False, "text": "Vendors", "thread": 2, "from": 0, "schedule": 0, "files": []}
         assert card in main["history"] and main["history"][-1]["text"] == "Reply to event"
         assert not any(m["mine"] for m in main["history"][-2:])
         assert reports(root) == ["Vendors · completed\nReply to compare vendors"]
@@ -735,7 +756,7 @@ def version_one(root, env):
             assert [t["name"] for t in (chief, atlas, side)] == ["Bloody", "Atlas", "Vendors"]
             assert chief["memory"][0]["text"] == "Preferred name: Morgan"
             assert original_texts(side) == ["Compare vendors", "Atlas is cheaper"]
-            assert atlas["history"][1] == {"mine": False, "text": "Vendors", "thread": 3, "from": 0, "schedule": 0}
+            assert atlas["history"][1] == {"mine": False, "text": "Vendors", "thread": 3, "from": 0, "schedule": 0, "files": []}
             assert side["owner"] == 0 and side["parent"] == 2 and side["session"] == "v1-side"
             assert atlas["decisions"] == [{"tool": "Command execution", "outcome": "approved"}]
         with sqlite3.connect(database) as db:
@@ -1022,6 +1043,31 @@ def portraits(root, env):
         assert [t["face"] for t in client.last["threads"]] == [12, 7, 0, 0]
 
 
+def tool_views(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        done = reply(client, "build it")
+        assert [m["files"] for m in done["history"][-2:]] == [["/work/b.txt", "/work/notes.md"], []]
+        assert done["history"][-1]["text"] == "Reply to build it", "The files came after the reply"
+        ran, = done["commands"]
+        assert (ran["output"], ran["state"], ran["exit"]) == ("compiling\nno rule\n", "failed", "2")
+        cards = lambda t: sum(bool(m["files"]) for m in t["history"])
+        assert cards(reply(client, "build declined")) == 1, "A declined change was shown"
+        client.command("send", "build broken")
+        broken = client.thread(0, "a failed turn", lambda t: t["state"] == "failed")
+        assert cards(broken) == 2, "Files changed before a failure are missing"
+        # Output is live, and stopping doesn't leave a command running.
+        client.command("send", "build slowly")
+        client.thread(0, "live output", lambda t: t["busy"] and t["commands"][-1]["output"] == "compiling\n")
+        client.command("stop")
+        stopped = client.thread(0, "a stopped command", lambda t: not t["busy"])
+        assert stopped["commands"][-1]["state"] == "interrupted" and len(stopped["commands"]) == 4
+    with Service(root, env) as service, service.connect() as client:
+        assert len(connected(client)["threads"][0]["commands"]) == 4
+
+
 def usage(root, env):
     with Service(root, env) as service, service.connect() as client:
         assert connected(client)["usage"]["state"] == ""
@@ -1247,7 +1293,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:

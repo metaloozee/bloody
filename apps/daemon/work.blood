@@ -30,6 +30,7 @@ priv struct Run {
     shared_bytes: u64 = 0
     cause: bots.Cause = .Message
     fresh: bool = false
+    files: Vec<str> = []
 }
 
 priv fn request_id(mut runtime: Runtime) -> u64 {
@@ -61,7 +62,20 @@ priv fn clear_approval(mut t: bots.Thread, mut run: Run, outcome: str) {
     t.action = ""
 }
 
+/// Shows the files a turn changed as one card.
+priv fn show_files(mut t: bots.Thread, mut run: Run) {
+    if run.files.is_empty() { return }
+    let files = std.mem.take(mut run.files)
+    let names = ""
+    for path in files {
+        if !names.is_empty() { names.push("\n") }
+        names.push(path)
+    }
+    t.history.push(bots.Message { mine: false, text: move names, files: move files })
+}
+
 priv fn finish(mut t: bots.Thread, mut run: Run, state: str, reason: str) {
+    show_files(mut t,mut run)
     clear_approval(mut t,mut run,"dismissed")
     bots.interrupt(mut t,reason)
     t.state = state.clone()

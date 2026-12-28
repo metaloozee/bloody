@@ -14,6 +14,8 @@ extern service Window {
     fn usage(state: [u8], reason: [u8], credits: [u8]) = "window_usage"
     fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool, back: u64) = "window_panel"
     fn message(mine: bool, face: u64, text: [u8]) = "window_message"
+    fn files(paths: [u8], count: u64) = "window_files"
+    fn command(line: [u8], output: [u8], state: [u8], exit: [u8]) = "window_command"
     fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], busy: bool, waiting: bool, open: bool) = "window_card"
     fn activity(command: [u8], status: [u8], state: [u8], token: [u8], action: [u8], can_answer: bool, fresh: bool, can_recover: bool, retry: bool) = "window_activity"
     fn end(has_side: bool, can_reconnect: bool) = "window_end"
@@ -82,7 +84,9 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
         if w.threads[i].parent == index + 1 && !t.history.any({ m => m.thread == i + 1 }) { card(w,i,0,open) }
     }
     for m in t.history {
-        if m.thread > 0 && m.thread <= w.threads.len() { card(w,m.thread - 1,face(t,m),open) } else if m.schedule > 0 && m.schedule <= t.schedules.len() { schedule_card(t.schedules[m.schedule - 1]) } else { Window.message(m.mine,face(t,m),m.text) }
+        if m.thread > 0 && m.thread <= w.threads.len() { card(w,m.thread - 1,face(t,m),open) } else if m.schedule > 0 && m.schedule <= t.schedules.len() { schedule_card(t.schedules[m.schedule - 1]) } else if !m.files.is_empty() {
+            Window.files(m.text,m.files.len())
+        } else { Window.message(m.mine,face(t,m),m.text) }
     }
     if !t.draft.is_empty() { Window.message(false,t.owner,t.draft) }
     let status = if !t.status.is_empty() {
@@ -92,6 +96,7 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
     } else if !enabled && !t.busy && !w.connected {
         w.connection.clone()
     } else { "" }
+    for c in t.commands { Window.command(c.line,c.output,c.state,c.exit) }
     let details = t.activity.clone()
     for decision in t.decisions {
         if !details.is_empty() { details.push("\n") }
@@ -121,7 +126,7 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
         let replies: u64 = 0
         let last_sent: u64 = item.history.len()
         for j in 0..item.history.len() {
-            if item.history[j].mine { last_sent = j } else { replies += 1 }
+            if item.history[j].mine { last_sent = j } else if item.history[j].schedule == 0 && item.history[j].files.is_empty() { replies += 1 }
         }
         let top = if item.parent > 0 { bots.root(w,i) + 1 } else { 0 }
         let visible = i == selected || (has_side && i == side)
