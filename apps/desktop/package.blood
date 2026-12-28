@@ -1,6 +1,5 @@
 Package {
     name: "desktop"
-    entry: "desktop.main"
-    caps: [.Stdio]
+    ffi: Ffi { symbols: ["bloody_desktop", "window_*"] }
     deps: [Dep { name: "bots", caps: [] }]
 }

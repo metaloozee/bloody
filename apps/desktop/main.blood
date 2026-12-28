@@ -1,7 +1,54 @@
 namespace desktop
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let input = std.sys.Stdio.read_all_bytes(65536)?.to_str()?
-    let bot = std.json.decode<bots.Bot>(input)?
-    std.sys.Stdio.write_out("${bot.name}\n")?
+extern service Window {
+    fn begin(user: [u8], connection: [u8], account: [u8]) = "window_begin"
+    fn bot(index: u64, name: [u8], busy: bool, selected: bool) = "window_bot"
+    fn side(index: u64, name: [u8], busy: bool) = "window_side"
+    fn model(name: [u8]) = "window_model"
+    fn settings(model: [u8], mode: u64, locked: bool) = "window_settings"
+    fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, can_stop: bool) = "window_panel"
+    fn message(mine: bool, text: [u8]) = "window_message"
+    fn activity(command: [u8], status: [u8], token: [u8], action: [u8]) = "window_activity"
+    fn end(has_side: bool) = "window_end"
+}
+
+priv fn draw(t: bots.Thread, index: u64, enabled: bool) needs { Window } {
+    let side = t.parent != 0
+    let subtitle = if side { "Side thread" } else if index == 0 { "Chief of staff" } else { t.instructions.clone() }
+    Window.panel(side,index,t.name,subtitle,enabled && !t.busy,t.busy,!t.turn.is_empty())
+    for m in t.history { Window.message(m.mine,m.text) }
+    if !t.draft.is_empty() { Window.message(false,t.draft) }
+    let status = if !enabled && !t.busy && t.status.is_empty() { "Select a model in Settings to start chatting." } else { t.status.clone() }
+    Window.activity(t.activity,status,t.approval,t.action)
+}
+
+@export("bloody_desktop")
+pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
+    let w = std.json.Cursor.new(data).decode<bots.Workspace>() ?? { return 0 }
+    if selected >= w.threads.len() { return 0 }
+    let t = w.threads[selected]
+    Window.begin(w.user,w.connection,w.account)
+    for m in w.models { Window.model(m) }
+    let locked = t.busy
+    for i in 0..w.threads.len() {
+        let item = w.threads[i]
+        if item.parent == 0 { Window.bot(i,item.name,item.busy,i == selected) }
+        if item.parent == selected + 1 {
+            Window.side(i,item.name,item.busy)
+            if item.busy { locked = true }
+        }
+    }
+    let mode: u64 = match t.permission {
+        .AskMe => 0,
+        .ApproveForMe => 1,
+        .FullAccess => 2,
+    }
+    Window.settings(t.model,mode,locked)
+    draw(t,selected,(selected == 0 && w.purpose.is_empty()) || w.models.contains(t.model))
+    let has_side = side > 0 && side < w.threads.len() && w.threads[side].parent == selected + 1
+    if has_side {
+        draw(w.threads[side],side,w.models.contains(w.threads[side].model))
+    }
+    Window.end(has_side)
+    1
 }

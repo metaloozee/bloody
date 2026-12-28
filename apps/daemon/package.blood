@@ -1,6 +1,5 @@
 Package {
     name: "daemon"
-    entry: "daemon.main"
-    caps: [.Stdio]
-    deps: [Dep { name: "bots", caps: [] }]
+    ffi: Ffi { symbols: ["bloody_service", "host_*"] }
+    deps: [Dep { name: "bots", caps: [] }, Dep { name: "codex", caps: [] }]
 }
