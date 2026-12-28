@@ -6,14 +6,14 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 
 | Region | Contents |
 | --- | --- |
-| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, a … while it works and its unread count, Bloody first. **New bot**, **Usage** and **Appearance** stay at the bottom. |
-| Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. The sidebar toggle joins it when the sidebar is hidden. |
+| Sidebar, 240 px | **Bots**, which hides the sidebar, then one row per bot with its portrait, name, a … while it works and its unread count, Bloody first. The open bot’s name is semibold. **New bot**, **Usage** and **Appearance** stay at the bottom. |
+| Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. **Bots** joins it when the sidebar is hidden. |
 | Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the bot’s activity takes its place while open. |
 
 | Window width | Behavior |
 | --- | --- |
 | Over 1180 px | Sidebar, conversation and side thread fit together. |
-| 640–1180 px | Opening a side thread hides the sidebar. The toggle brings it back. |
+| 640–1180 px | Opening a side thread hides the sidebar. **Bots** brings it back. |
 | Under 640 px | One region shows at a time. Closing a side thread returns to its parent. |
 
 ## Window
@@ -37,17 +37,17 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | `ground` | `#fdfdfe` | `#19191a` | Window background |
 | `surface` | `#ededf0` | `#2a2a2b` | The user’s messages, the composer, requests for approval, sheets, dividers |
 | `ink` | `#161617` | `#f3f3f4` | Text, primary buttons, selection, focus ring |
-| `muted` | `#5c5c5f` | `#a9a9ab` | State, times and button outlines |
+| `muted` | `#5c5c5f` | `#a9a9ab` | State and times |
 | `accent` | `#cf1b36` | `#cf1b36` | Unread counts |
 
 Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows. The window’s own frame is the one exception.
 
 ## Components
 
-Draw a fill or an outline only around something the user can act on, or to tell the user’s words from a bot’s. Say state in words, once. Use an icon only on a button that has no room for its name.
+Draw a fill or an outline only around something the user can act on, or to tell the user’s words from a bot’s. Say state in words, once. Buttons use words. Only the window buttons and the back arrow are icons.
 
 - **Message.** The user’s sit on `surface`, at the right. A bot’s are plain text.
-- **Button.** The main action is filled, the others are outlined. Rows that fill the width have neither.
+- **Button.** The main action is filled. The others are words alone, with a fill on hover and the ring on focus.
 - **Thread card.** An outlined button with the title and one line of state: what the bot is doing, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card is filled.
 - **File card.** One for each turn that changed files, above the reply. It shows the file’s name, or the number of files and their names. Several files open a sheet to choose from.
 - **Schedule card.** Shows when it runs, or that it is running, paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
@@ -66,5 +66,5 @@ Everything works without a pointer. Use GTK’s own buttons, entries, radio butt
 - **Order.** Tab goes through the sidebar, the conversation and the right pane, window buttons included. It stops at controls and at the newest message. Up and Down go from there to earlier messages, whose text can then be selected and copied.
 - **Scrolling.** An area with no controls in it is a stop only while it has more than it shows. Up and Down scroll it.
 - **Sheets.** Tab and the arrow keys stay inside. Focus starts on the first field, the choice in use, or **Cancel** in a confirmation. It returns to the button that opened the sheet.
-- **When a control goes away.** Focus moves to what replaced it: the other sidebar toggle, **Resume** for **Pause**, the next memory. Otherwise it moves to the composer of the same pane. `keep_focus` in `gtk.c` catches every other case.
+- **When a control goes away.** Focus moves to what replaced it: the other **Bots** button, **Resume** for **Pause**, the next memory. Otherwise it moves to the composer of the same pane. `keep_focus` in `gtk.c` catches every other case.
 - **Panes.** Opening one moves focus into it. Closing it returns focus to the button that opened it, or to the composer.

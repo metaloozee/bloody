@@ -172,6 +172,15 @@ static Widget *icon_button(const char *icon, const char *name, GCallback cb,
   g_signal_connect(w, "clicked", cb, data);
   return w;
 }
+static void accessible_name(Widget *w, const char *s) {
+  g_object_set(gtk_widget_get_accessible(w), "accessible-name", s, NULL);
+}
+/* The name says more than the text, and contains it. */
+static Widget *named_button(const char *text, const char *name, GCallback cb, void *data) {
+  Widget *w = button(text, cb, data);
+  accessible_name(w, name);
+  return w;
+}
 /* Portraits in faces.png, left to right. A look is a position there plus one. */
 static const char *const portraits[] = {
     "Blue helmet", "Winter hat", "Leaves", "Cap", "Wings", "Fins",
@@ -223,9 +232,6 @@ static void set(Widget *w, const char *s, size_t len) {
     return;
   g_autofree char *copy = len ? g_strndup(s, len) : g_strdup("");
   gtk_label_set_text(GTK_LABEL(w), copy);
-}
-static void accessible_name(Widget *w, const char *s) {
-  g_object_set(gtk_widget_get_accessible(w), "accessible-name", s, NULL);
 }
 static char *buffer_text(GtkTextBuffer *buffer) {
   GtkTextIter first, last;
@@ -756,7 +762,8 @@ static Widget *sheet_button(Sheet *sheet, Widget *parent, const char *text,
                             const char *css, int response) {
   Widget *w = button(text, G_CALLBACK(sheet_clicked), sheet);
   g_object_set_data(G_OBJECT(w), "response", GINT_TO_POINTER(response));
-  style(w, css);
+  if (css)
+    style(w, css);
   add(parent, w, 0);
   return w;
 }
@@ -777,7 +784,7 @@ static Sheet *new_sheet(const char *name, const char *cancel, const char *ok) {
   sheet->actions = box(GTK_ORIENTATION_HORIZONTAL, 8);
   Widget *end = box(GTK_ORIENTATION_HORIZONTAL, 8);
   if (cancel)
-    sheet->cancel = sheet_button(sheet, end, cancel, "secondary", GTK_RESPONSE_CANCEL);
+    sheet->cancel = sheet_button(sheet, end, cancel, NULL, GTK_RESPONSE_CANCEL);
   if (ok)
     sheet->ok = sheet_button(sheet, end, ok, "primary", GTK_RESPONSE_OK);
   gtk_box_pack_end(GTK_BOX(sheet->actions), end, FALSE, FALSE, 0);
@@ -1037,8 +1044,7 @@ static void fill_memory(void) {
     g_autofree char *words = m->always ? g_strdup_printf("%s (every conversation)", m->text) : g_strdup(m->text);
     add(row, selectable(wrapped(words, "words", 40)), 1);
     Widget *remove = button("Forget", G_CALLBACK(forget), NULL);
-    style(remove, "secondary");
-    g_autofree char *spoken = g_strdup_printf("Forget %s", m->text);
+      g_autofree char *spoken = g_strdup_printf("Forget %s", m->text);
     accessible_name(remove, spoken);
     g_object_set_data(G_OBJECT(remove), "place", GUINT_TO_POINTER(i));
     if (!next || i <= at)
@@ -1108,7 +1114,7 @@ static void show_memory(void) {
   add(sheet->body, wrapped("Memory", "heading", 40), 0);
   memory_list = box(GTK_ORIENTATION_VERTICAL, 8);
   add(sheet->body, detail_scroll("Memory", memory_list, 320), 0);
-  memory_add = sheet_button(sheet, sheet->actions, "Add memory", "secondary", GTK_RESPONSE_APPLY);
+  memory_add = sheet_button(sheet, sheet->actions, "Add memory", NULL, GTK_RESPONSE_APPLY);
   fill_memory();
   while (run_sheet(sheet, sheet->ok) == GTK_RESPONSE_APPLY)
     remember();
@@ -1191,9 +1197,9 @@ static void show_schedule(guint64 id) {
   fit_height(task, sheet_width() - 16, 160);
   watched.runs = box(GTK_ORIENTATION_VERTICAL, 0);
   add(sheet->body, detail_scroll("Runs", watched.runs, 240), 0);
-  watched.pause = sheet_button(sheet, sheet->actions, "Pause", "secondary", PAUSE);
-  watched.stop = sheet_button(sheet, sheet->actions, "Stop", "secondary", STOP);
-  watched.run = sheet_button(sheet, sheet->actions, "Run now", "secondary", RUN);
+  watched.pause = sheet_button(sheet, sheet->actions, "Pause", NULL, PAUSE);
+  watched.stop = sheet_button(sheet, sheet->actions, "Stop", NULL, STOP);
+  watched.run = sheet_button(sheet, sheet->actions, "Run now", NULL, RUN);
   gtk_widget_set_no_show_all(watched.pause, TRUE);
   gtk_widget_set_no_show_all(watched.stop, TRUE);
   fill_schedule();
@@ -1642,14 +1648,14 @@ static void panel(Panel *p, gboolean second) {
     p->leave = icon_button("bloody-back-symbolic", "Close thread", G_CALLBACK(leave_side), NULL);
     add(bar, p->leave, 0);
     p->share = button("Share result", G_CALLBACK(report), NULL);
-    style(p->share, "secondary");
-    gtk_box_pack_end(GTK_BOX(bar), p->share, FALSE, FALSE, 0);
+      gtk_box_pack_end(GTK_BOX(bar), p->share, FALSE, FALSE, 0);
   } else {
-    show_sidebar = icon_button("bloody-sidebar-symbolic", "Show bots", G_CALLBACK(toggle), NULL);
+    show_sidebar = named_button("Bots", "Show bots", G_CALLBACK(toggle), NULL);
+    style(show_sidebar, "row");
     gtk_widget_set_no_show_all(show_sidebar, TRUE);
     add(bar, show_sidebar, 0);
     gtk_box_pack_end(GTK_BOX(bar),
-                     icon_button("bloody-settings-symbolic", "Settings", G_CALLBACK(settings), NULL),
+                     button("Settings", G_CALLBACK(settings), NULL),
                      FALSE, FALSE, 0);
   }
 
@@ -1672,7 +1678,6 @@ static void panel(Panel *p, gboolean second) {
   p->status = selectable(wrapped("", "muted", 60));
   add(p->status_row, p->status, 1);
   p->activity = button("Activity", G_CALLBACK(open_activity), p);
-  style(p->activity, "secondary");
   gtk_widget_set_valign(p->activity, GTK_ALIGN_CENTER);
   gtk_box_pack_end(GTK_BOX(p->status_row), p->activity, FALSE, FALSE, 0);
   add(p->dock, p->status_row, 0);
@@ -1695,7 +1700,6 @@ static void panel(Panel *p, gboolean second) {
   Widget *decline = button("Decline", G_CALLBACK(on_decision), p);
   Widget *allow = button("Allow once", G_CALLBACK(on_decision), p);
   style(allow, "primary");
-  style(decline, "secondary");
   g_object_set_data(G_OBJECT(decline), "answer", "decline");
   g_object_set_data(G_OBJECT(allow), "answer", "accept");
   add(buttons, allow, 0);
@@ -1728,7 +1732,7 @@ static void panel(Panel *p, gboolean second) {
   gtk_widget_set_margin_start(p->placeholder, 8);
   gtk_overlay_add_overlay(GTK_OVERLAY(overlay), p->placeholder);
   gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay), p->placeholder, TRUE);
-  p->send = icon_button("bloody-send-symbolic", "Send message", G_CALLBACK(composer_action), p);
+  p->send = named_button("Send", "Send message", G_CALLBACK(composer_action), p);
   style(p->send, "primary");
   gtk_widget_set_valign(p->send, GTK_ALIGN_END);
   add(composer, overlay, 1);
@@ -1984,10 +1988,7 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
   update_composer(p);
   const char *action = stopping ? "Stopping" : busy ? "Stop work" : "Send message";
   accessible_name(p->send, action);
-  gtk_widget_set_tooltip_text(p->send, action);
-  gtk_image_set_from_icon_name(
-      GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(p->send))),
-      busy ? "bloody-stop-symbolic" : "bloody-send-symbolic", GTK_ICON_SIZE_BUTTON);
+  gtk_button_set_label(GTK_BUTTON(p->send), stopping ? "Stopping" : busy ? "Stop" : "Send");
 }
 /* Messages and cards share the column. A slot is rebuilt only when its kind changes. */
 static Widget *slot(Panel *p, Widget *(*build)(void)) {
@@ -2664,7 +2665,8 @@ int main(int argc, char **argv) {
   style(sidebar, "sidebar");
   gtk_widget_set_size_request(sidebar, 240, -1);
   gtk_box_pack_start(GTK_BOX(root), sidebar, FALSE, TRUE, 0);
-  hide_sidebar = icon_button("bloody-sidebar-symbolic", "Hide bots", G_CALLBACK(toggle), NULL);
+  hide_sidebar = named_button("Bots", "Hide bots", G_CALLBACK(toggle), NULL);
+  style(hide_sidebar, "row");
   add(header(sidebar, 0), hide_sidebar, 0);
   Widget *list = box(GTK_ORIENTATION_VERTICAL, 8);
   style(list, "bots");

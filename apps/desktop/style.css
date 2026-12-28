@@ -36,18 +36,18 @@ button {
   color: @ink;
   font-weight: 400;
 }
-button:hover, button.selected { background-color: @surface; }
+button:hover, button.thread.selected { background-color: @surface; }
 button:disabled { color: @muted; }
 button.primary { background-color: @ink; color: @ground; }
 button.primary:disabled { background-color: transparent; color: @muted; }
-button.secondary { padding: 3px 11px; border: 1px solid @muted; }
 button.icon { min-width: 24px; padding: 4px; }
 button.row { padding: 4px 8px; }
+button.row.selected { font-weight: 600; }
 button.portrait { padding: 8px; }
 button.thread { padding: 8px 12px; border: 1px solid @surface; }
 
 label { border-radius: 8px; }
-.sidebar { background-color: transparent; border-right: 1px solid @surface; }
+.sidebar { border: none; background-color: transparent; }
 .bots { padding: 0 8px 16px; }
 .pane + .pane { border-left: 1px solid @surface; }
 .header { min-height: 32px; padding: 8px; }
