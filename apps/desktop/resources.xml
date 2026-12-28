@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/bloody">
+    <file>style.css</file>
+    <!-- Twelve 48px Hoodie portraits from metaloozee/ditto (MIT). -->
+    <file>faces.png</file>
+    <file alias="icons/scalable/actions/bloody-send-symbolic.svg">bloody-send-symbolic.svg</file>
+  </gresource>
+</gresources>

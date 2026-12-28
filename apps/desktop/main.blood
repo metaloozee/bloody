@@ -1,7 +1,7 @@
 namespace desktop
 
 extern service Window {
-    fn begin(user: [u8], connection: [u8], account: [u8], memory_reserved: u64) = "window_begin"
+    fn begin(user: [u8], connection: [u8], account: [u8], memory_reserved: u64, connected: bool) = "window_begin"
     fn observe(index: u64, parent: u64, replies: u64, messages: u64, last_sent: [u8], visible: bool, busy: bool) = "window_observe"
     fn bot(index: u64, name: [u8], busy: bool, selected: bool) = "window_bot"
     fn side(index: u64, name: [u8], busy: bool) = "window_side"
@@ -37,8 +37,8 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool) needs
         t.status.clone()
     } else if pending {
         "Waiting for the execution settings to take effect."
-    } else if !enabled && !t.busy {
-        if !w.connected { w.connection.clone() } else { "Select a model in Settings to start chatting." }
+    } else if !enabled && !t.busy && !w.connected {
+        w.connection.clone()
     } else { "" }
     let details = t.activity.clone()
     for decision in t.decisions {
@@ -58,7 +58,7 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
     let t = w.threads[selected]
     let has_side = side > 0 && side < w.threads.len() && w.threads[side].parent == selected + 1
     let memory_reserved: u64 = if selected == 0 && w.onboarding < 2 { 2 - w.onboarding.to_u64() } else { 0 }
-    Window.begin(bots.user_name(w),w.connection,w.account,memory_reserved)
+    Window.begin(bots.user_name(w),w.connection,w.account,memory_reserved,w.connected)
     for m in w.models { Window.model(m) }
     let reconnect = !w.connected
     for i in 0..w.threads.len() {

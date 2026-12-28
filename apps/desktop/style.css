@@ -1,0 +1,86 @@
+/* Colours: ground, surface, ink, muted, accent. gtk.c defines them for light and dark.
+   Spacing: 4 8 12 16 24. Type: 12 14 16. Radius: 8 for controls, 12 for blocks. */
+* {
+  background-image: none;
+  box-shadow: none;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+}
+window, dialog, messagedialog, headerbar, .titlebar { background-color: @ground; color: @ink; }
+window, dialog, menu, tooltip { font-size: 14px; }
+scrolledwindow, viewport, textview, textview text { background-color: transparent; color: @ink; }
+textview text selection, label selection, entry selection { background-color: @ink; color: @ground; }
+
+button {
+  min-height: 24px;
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background-color: transparent;
+  color: @ink;
+  font-weight: 400;
+}
+button:hover, button.selected, button:checked { background-color: @surface; }
+button:focus { outline: none; border-color: @ink; }
+button:disabled { color: @muted; }
+button.filled { background-color: @surface; }
+button.primary { background-color: @ink; color: @ground; }
+button.primary:disabled { background-color: @surface; color: @muted; }
+button.icon { min-width: 24px; padding: 4px; }
+
+.sidebar { padding: 8px 8px 16px; background-color: @ground; border-right: 1px solid @surface; }
+.row { padding: 4px 8px; }
+.row.thread { padding-left: 48px; }
+.row.quiet { color: @muted; }
+.count {
+  min-width: 12px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background-color: @accent;
+  color: @on_accent;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pane + .pane { border-left: 1px solid @surface; }
+.header { min-height: 32px; padding: 8px; }
+.title, headerbar .title { font-size: 14px; font-weight: 600; }
+.muted { color: @muted; }
+.notice { padding: 8px 16px; background-color: @surface; }
+
+.messages { padding: 16px 0 24px; }
+.mine, .theirs { padding: 8px 12px; border-radius: 12px; font-size: 16px; }
+.mine { background-color: @accent; color: @on_accent; }
+.mine selection { background-color: @on_accent; color: @accent; }
+.theirs { background-color: @surface; }
+
+.block { padding: 12px; border-radius: 12px; background-color: @surface; }
+.command { font-family: monospace; }
+.block button.filled { background-color: @ground; }
+.composer { padding: 4px; border-radius: 12px; background-color: @surface; }
+.composer textview, .composer .placeholder { font-size: 16px; }
+.composer scrollbar slider { min-height: 0; }
+.composer .placeholder { color: @muted; }
+
+entry, .field {
+  min-height: 24px;
+  padding: 4px 8px;
+  border: 1px solid @surface;
+  border-radius: 8px;
+  background-color: @surface;
+  color: @ink;
+}
+entry:focus { border-color: @ink; }
+combobox button { background-color: @surface; }
+menu, .menu { padding: 4px; border: 1px solid @surface; background-color: @ground; color: @ink; }
+menuitem { padding: 4px 8px; border-radius: 8px; color: @ink; }
+menuitem:hover { background-color: @surface; }
+check { border: 1px solid @muted; background-color: transparent; color: @ground; }
+check:checked { border-color: @ink; background-color: @ink; }
+headerbar { min-height: 32px; padding: 8px 16px; border: none; }
+.dialog-action-area { margin-top: 8px; }
+decoration { padding: 4px; background-color: @ground; border: 1px solid @muted; border-radius: 0; }
+tooltip { border-radius: 8px; background-color: @ink; }
+tooltip * { background-color: transparent; color: @ground; }
+scrollbar, scrollbar trough { border: none; background-color: transparent; }
+scrollbar slider { min-width: 4px; min-height: 24px; border-radius: 8px; background-color: @muted; }
