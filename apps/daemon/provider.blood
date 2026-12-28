@@ -18,6 +18,7 @@ priv fn block_provider(mut w: bots.Workspace, mut runtime: Runtime, reason: str)
     w.connected = false
     w.models = []
     w.connection = reason.clone()
+    clear_usage(mut w,mut runtime)
     runtime.connection_id = 0
     runtime.phase = ""
     runtime.loaded = Map.new()
@@ -213,6 +214,10 @@ priv fn start_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: s
 
 priv fn response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor, id: u64) -> str fails { std.json.Bad } {
     if id == 0 { return "" }
+    if id == runtime.usage_id {
+        usage_response(mut w,mut runtime,c)
+        return ""
+    }
     if id == runtime.connection_id { return connection_response(mut w,mut runtime,c)? }
     for i in 0..w.threads.len() {
         if !w.threads[i].busy { continue }
@@ -240,6 +245,7 @@ priv fn provider(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor
         if val(p,"reason") == "workspaceRoutingReady" {
             w.connected = false
             w.models = []
+            clear_usage(mut w,mut runtime)
             runtime.loaded = Map.new()
         } else {
             append(mut rpc,block_provider(mut w,mut runtime,"The Codex account changed. Stopping active work."))

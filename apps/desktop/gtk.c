@@ -36,6 +36,11 @@ typedef struct {
   int response;
 } Sheet;
 typedef struct {
+  char *name;
+  guint left, minutes;
+  gint64 resets_at;
+} Limit;
+typedef struct {
   uint64_t id;
   char *text;
   gboolean always;
@@ -49,6 +54,10 @@ static guint selected, side, rendered_selected, bot_count,
 static GPtrArray *models, *bot_rows, *memories;
 static GHashTable *conversations;
 static GList *sheets;
+static GPtrArray *limits;
+static char *usage_state, *usage_reason, *usage_credits;
+static Widget *usage_list;
+static gboolean usage_asked;
 static Widget *memory_list, *memory_add;
 static char *model, *account, *connection, *state, *pending_model;
 static guint mode, pending_mode;
@@ -68,6 +77,13 @@ static void add(Widget *parent, Widget *child, int expand) {
 }
 static void style(Widget *w, const char *css) {
   gtk_style_context_add_class(gtk_widget_get_style_context(w), css);
+}
+static void set_class(Widget *w, const char *name, gboolean on) {
+  GtkStyleContext *context = gtk_widget_get_style_context(w);
+  if (on)
+    gtk_style_context_add_class(context, name);
+  else
+    gtk_style_context_remove_class(context, name);
 }
 static Widget *label(const char *text, const char *css) {
   Widget *w = gtk_label_new(text);
@@ -676,6 +692,107 @@ static void show_memory(void) {
   free_sheet(sheet);
   memory_list = memory_add = NULL;
 }
+static void free_limit(gpointer data) {
+  Limit *l = data;
+  g_free(l->name);
+  g_free(l);
+}
+static char *limit_name(const Limit *l) {
+  g_autofree char *span = NULL;
+  if (l->minutes > 24 * 60 && l->minutes % (24 * 60) == 0)
+    span = g_strdup_printf("%u days", l->minutes / (24 * 60));
+  else if (l->minutes && l->minutes % 60 == 0)
+    span = g_strdup_printf(l->minutes == 60 ? "%u hour" : "%u hours", l->minutes / 60);
+  else if (l->minutes)
+    span = g_strdup_printf("%u minutes", l->minutes);
+  if (span && *l->name)
+    return g_strdup_printf("%s, %s", l->name, span);
+  return g_strdup(span ? span : *l->name ? l->name : "Limit");
+}
+static char *reset_time(gint64 at) {
+  g_autoptr(GDateTime) now = g_date_time_new_now_local();
+  g_autoptr(GDateTime) then = at > 0 ? g_date_time_new_from_unix_local(at) : NULL;
+  if (!then || g_date_time_compare(then, now) <= 0)
+    return NULL;
+  gboolean today = g_date_time_get_year(now) == g_date_time_get_year(then) &&
+                   g_date_time_get_day_of_year(now) == g_date_time_get_day_of_year(then);
+  gboolean week = g_date_time_difference(then, now) < 6 * G_TIME_SPAN_DAY;
+  return g_date_time_format(then, today ? "Resets at %H:%M"
+                                        : week ? "Resets %A at %H:%M" : "Resets %-d %B");
+}
+static Widget *usage_row(const char *name, const char *value) {
+  Widget *row = box(GTK_ORIENTATION_VERTICAL, 8), *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
+  Widget *left = label(name, "title"), *right = label(value, "label");
+  gtk_label_set_xalign(GTK_LABEL(left), 0);
+  gtk_label_set_ellipsize(GTK_LABEL(left), PANGO_ELLIPSIZE_END);
+  add(line, left, 1);
+  add(line, right, 0);
+  add(row, line, 0);
+  style(row, "limit");
+  add(usage_list, row, 0);
+  return row;
+}
+static void fill_usage(void) {
+  clear(usage_list);
+  const char *note = !connected ? connection : usage_reason;
+  if (connected && !*usage_state) {
+    Widget *busy = dots();
+    gtk_widget_set_halign(busy, GTK_ALIGN_CENTER);
+    /* Two windows is the usual report, so hold their space. */
+    Widget *space = box(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_size_request(space, -1, 176);
+    add(space, busy, 1);
+    add(usage_list, space, 0);
+  } else if (connected && !strcmp(usage_state, "ready") && !limits->len &&
+             !*usage_credits && !*usage_reason) {
+    note = "Codex didn’t report any limits for this account.";
+  }
+  if (*note)
+    add(usage_list, wrapped(note, "muted", 40), 0);
+  for (guint i = 0; connected && i < limits->len; i++) {
+    Limit *l = g_ptr_array_index(limits, i);
+    g_autofree char *name = limit_name(l), *when = reset_time(l->resets_at);
+    g_autofree char *left = g_strdup_printf("%u%% left", l->left);
+    Widget *row = usage_row(name, left), *bar = gtk_level_bar_new_for_interval(0, 100);
+    gtk_level_bar_set_value(GTK_LEVEL_BAR(bar), l->left);
+    accessible_name(bar, left);
+    add(row, bar, 0);
+    if (when) {
+      Widget *reset = label(when, "muted");
+      gtk_label_set_xalign(GTK_LABEL(reset), 0);
+      add(row, reset, 0);
+    }
+    set_class(row, "low", l->left <= 10);
+  }
+  if (connected && *usage_credits)
+    usage_row("Credits", usage_credits);
+  gtk_widget_show_all(usage_list);
+  fit_height(usage_list, sheet_width() - 32, 400);
+}
+static void ask_usage(void) {
+  if (connected && !usage_asked)
+    usage_asked = submit("usage", 0, "", NULL, NULL);
+}
+static gboolean refresh_usage(gpointer unused) {
+  usage_asked = FALSE;
+  ask_usage();
+  return G_SOURCE_CONTINUE;
+}
+static void show_usage(Widget *w, void *unused) {
+  if (!ready)
+    return;
+  Sheet *sheet = new_sheet("Codex usage", NULL, "Done");
+  add(sheet->body, wrapped("Codex usage", "heading", 40), 0);
+  usage_list = box(GTK_ORIENTATION_VERTICAL, 8);
+  add(sheet->body, detail_scroll(usage_list, 400), 0);
+  fill_usage();
+  refresh_usage(NULL);
+  guint timer = g_timeout_add_seconds(60, refresh_usage, NULL);
+  run_sheet(sheet, sheet->ok);
+  g_source_remove(timer);
+  usage_list = NULL;
+  free_sheet(sheet);
+}
 static void reconnect(void) {
   gboolean ok = !workspace_active || confirm(
       "Stop all active work and reconnect?",
@@ -1059,6 +1176,41 @@ void window_begin(const char *user, size_t n, const char *status, size_t sn,
   while (g_hash_table_iter_next(&it, NULL, &value))
     ((Conversation *)value)->unread_in_sides = 0;
   g_ptr_array_set_size(models, 0);
+  g_ptr_array_set_size(limits, 0);
+}
+void window_limit(const char *name, size_t n, uint64_t left, uint64_t minutes,
+                  uint64_t resets_at) {
+  Limit *l = g_new0(Limit, 1);
+  l->name = g_strndup(name, n);
+  l->left = MIN(left, 100);
+  l->minutes = MIN(minutes, G_MAXUINT);
+  l->resets_at = MIN(resets_at, G_MAXINT64);
+  g_ptr_array_add(limits, l);
+}
+void window_usage(const char *status, size_t n, const char *reason, size_t rn,
+                  const char *credits, size_t cn) {
+  replace(&usage_state, status, n);
+  replace(&usage_reason, reason, rn);
+  replace(&usage_credits, credits, cn);
+  if (!connected)
+    usage_asked = FALSE;
+  g_autoptr(GString) now = g_string_new(NULL);
+  g_string_printf(now, "%d\n%s\n%s\n%s\n%s", connected, connection, usage_state,
+                  usage_reason, usage_credits);
+  for (guint i = 0; i < limits->len; i++) {
+    Limit *l = g_ptr_array_index(limits, i);
+    g_string_append_printf(now, "\n%s %u %u %" G_GINT64_FORMAT, l->name, l->left,
+                           l->minutes, l->resets_at);
+  }
+  static char *shown;
+  gboolean changed = g_strcmp0(shown, now->str) != 0;
+  replace(&shown, now->str, now->len);
+  if (!usage_list)
+    return;
+  /* Replies stream while this is open. Rebuilding for each would lose the scroll. */
+  if (changed)
+    fill_usage();
+  ask_usage();
 }
 void window_observe(uint64_t index, uint64_t parent, uint64_t replies,
                     uint64_t messages, const char *last_sent, size_t length,
@@ -1108,13 +1260,6 @@ static Row *new_row(Widget *parent, GCallback cb, guint i) {
   add(parent, row->button, 0);
   gtk_widget_show_all(row->button);
   return row;
-}
-static void set_class(Widget *w, const char *name, gboolean on) {
-  GtkStyleContext *context = gtk_widget_get_style_context(w);
-  if (on)
-    gtk_style_context_add_class(context, name);
-  else
-    gtk_style_context_remove_class(context, name);
 }
 static void set_count(Widget *w, guint64 count) {
   g_autofree char *text = count > 99 ? g_strdup("99+")
@@ -1426,6 +1571,17 @@ static int connect_service(void) {
   }
   return -1;
 }
+static void sidebar_link(Widget *parent, const char *icon, const char *text, GCallback cb) {
+  Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
+  Widget *image = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON);
+  gtk_widget_set_size_request(image, 32, 32);
+  add(line, image, 0);
+  add(line, label(text, "label"), 0);
+  gtk_container_add(GTK_CONTAINER(w), line);
+  g_signal_connect(w, "clicked", cb, NULL);
+  style(w, "row");
+  add(parent, w, 0);
+}
 static void load_style(void) {
   static GtkCssProvider *css;
   GdkRGBA text;
@@ -1470,6 +1626,7 @@ int main(int argc, char **argv) {
   fd = connect_service();
   conversations = g_hash_table_new(g_direct_hash, g_direct_equal);
   models = g_ptr_array_new_with_free_func(g_free);
+  limits = g_ptr_array_new_with_free_func(free_limit);
   bot_rows = g_ptr_array_new_with_free_func(g_free);
   memories = g_ptr_array_new_with_free_func(free_memory);
   connection = g_strdup("Connecting…");
@@ -1509,15 +1666,10 @@ int main(int argc, char **argv) {
                                  GTK_POLICY_AUTOMATIC);
   gtk_container_add(GTK_CONTAINER(sc), bots);
   add(sidebar, sc, 1);
-  Widget *bot = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
-  Widget *plus = gtk_image_new_from_icon_name("bloody-add-symbolic", GTK_ICON_SIZE_BUTTON);
-  gtk_widget_set_size_request(plus, 32, 32);
-  add(line, plus, 0);
-  add(line, label("New bot", "label"), 0);
-  gtk_container_add(GTK_CONTAINER(bot), line);
-  g_signal_connect(bot, "clicked", G_CALLBACK(new_bot), NULL);
-  style(bot, "row");
-  add(sidebar, bot, 0);
+  Widget *links = box(GTK_ORIENTATION_VERTICAL, 4);
+  sidebar_link(links, "bloody-add-symbolic", "New bot", G_CALLBACK(new_bot));
+  sidebar_link(links, "bloody-usage-symbolic", "Usage", G_CALLBACK(show_usage));
+  add(sidebar, links, 0);
   views = box(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_box_set_homogeneous(GTK_BOX(views), TRUE);
   add(root, views, 1);

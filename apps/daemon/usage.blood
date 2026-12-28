@@ -1,0 +1,61 @@
+namespace daemon
+
+priv fn read_usage(mut w: bots.Workspace, mut runtime: Runtime) -> str {
+    if !w.connected { return "" }
+    runtime.usage_id = request_id(mut runtime)
+    codex.request(runtime.usage_id,"account/rateLimits/read","{\"excludeResetCreditDetails\":true}")
+}
+
+priv fn clear_usage(mut w: bots.Workspace, mut runtime: Runtime) {
+    runtime.usage_id = 0
+    w.usage = bots.Usage {}
+}
+
+priv fn add_window(mut usage: bots.Usage, bucket: std.json.Cursor, key: str, name: str) {
+    let window = bucket.field(key) ?? { return }
+    let used = window.field("usedPercent") ?? { return }
+    let percent = used.as_f64() ?? { return }
+    let whole: u64 = if percent <= 0.0 { 0 } else if percent >= 100.0 { 100 } else { percent.ceil().to_u64() }
+    usage.limits.push(bots.Limit {
+        name: name.clone(),
+        left: 100 - whole,
+        minutes: window.u64_or("windowDurationMins",0) ?? 0,
+        resets_at: window.u64_or("resetsAt",0) ?? 0,
+    })
+}
+
+priv fn add_bucket(mut usage: bots.Usage, bucket: std.json.Cursor, name: str) {
+    add_window(mut usage,bucket,"primary",name)
+    add_window(mut usage,bucket,"secondary",name)
+}
+
+priv fn usage_response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) {
+    clear_usage(mut w,mut runtime)
+    if (c.get_field("error") ?? .None) is .Some(error) {
+        w.usage.state = "failed"
+        // The error text often says "rate limits", which is not a limit being reached.
+        let failed = "Couldn’t load usage from Codex."
+        w.usage.reason = if error_kind(error) == "auth" { error_status(error,failed) } else { move failed }
+        return
+    }
+    let result = c.field("result") ?? std.json.Cursor.new("{}")
+    let main = result.field("rateLimits") ?? std.json.Cursor.new("{}")
+    let usage = bots.Usage { state: "ready" }
+    add_bucket(mut usage,main,"")
+    let main_id = val(main,"limitId")
+    let buckets = result.field("rateLimitsByLimitId") ?? std.json.Cursor.new("{}")
+    while (buckets.next_field() ?? .None) is .Some(entry) {
+        let id = val(entry.value,"limitId")
+        if id.is_empty() || id == main_id { continue }
+        let name = val(entry.value,"limitName")
+        add_bucket(mut usage,entry.value,if name.is_empty() { id } else { name })
+    }
+    let credits = main.field("credits") ?? std.json.Cursor.new("{}")
+    if credits.bool_or("unlimited",false) ?? false {
+        usage.credits = "Unlimited"
+    } else if credits.bool_or("hasCredits",false) ?? false {
+        usage.credits = val(credits,"balance")
+    }
+    if !(result.bool_or("ordinaryUsageAllowed",true) ?? true) { usage.reason = "Codex has paused the usage included in this plan." }
+    w.usage = move usage
+}

@@ -44,6 +44,24 @@ pub struct Thread {
     pub decisions: Vec<ApprovalRecord> = []
 }
 
+/// One allowance window. `name` is empty for the account's main limit.
+@derive(std.Json)
+pub struct Limit {
+    pub name: str = ""
+    pub left: u64 = 0
+    pub minutes: u64 = 0
+    pub resets_at: u64 = 0
+}
+
+/// The provider's last usage report. `state` is empty until one arrives.
+@derive(std.Json)
+pub struct Usage {
+    pub state: str = ""
+    pub reason: str = ""
+    pub credits: str = ""
+    pub limits: Vec<Limit> = []
+}
+
 @derive(std.Json)
 pub struct Workspace {
     pub threads: Vec<Thread>
@@ -59,6 +77,7 @@ pub struct Workspace {
     pub models: Vec<str> = []
     pub connection: str = ""
     pub connected: bool = false
+    pub usage: Usage = Usage {}
 }
 
 pub fn fresh() -> Workspace {

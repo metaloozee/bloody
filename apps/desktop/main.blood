@@ -7,6 +7,8 @@ extern service Window {
     fn model(name: [u8]) = "window_model"
     fn settings(model: [u8], mode: u64, active: bool, has_session: bool, pending: bool, next_model: [u8], next_mode: u64) = "window_settings"
     fn memory(id: u64, text: [u8], always: bool) = "window_memory"
+    fn limit(name: [u8], left: u64, minutes: u64, resets_at: u64) = "window_limit"
+    fn usage(state: [u8], reason: [u8], credits: [u8]) = "window_usage"
     fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool) = "window_panel"
     fn message(mine: bool, text: [u8]) = "window_message"
     fn card(index: u64, title: [u8], detail: [u8], busy: bool, waiting: bool, open: bool) = "window_card"
@@ -78,6 +80,8 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
     let memory_reserved: u64 = if selected == 0 && w.onboarding < 2 { 2 - w.onboarding.to_u64() } else { 0 }
     Window.begin(bots.user_name(w),w.connection,w.account,memory_reserved,w.connected)
     for m in w.models { Window.model(m) }
+    for limit in w.usage.limits { Window.limit(limit.name,limit.left,limit.minutes,limit.resets_at) }
+    Window.usage(w.usage.state,w.usage.reason,w.usage.credits)
     let reconnect = !w.connected
     for i in 0..w.threads.len() {
         let item = w.threads[i]

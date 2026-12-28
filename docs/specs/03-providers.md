@@ -24,4 +24,6 @@ Use **Stop work** to interrupt an active request. If the stop remains unconfirme
 
 Reopening the desktop reconnects to the running service with current progress and decisions. If the service or provider stops, unfinished work becomes interrupted. The next request can resume the stored Codex session. If a session fails to resume, confirming **Continue with a fresh session** retries the pending message in new provider context. Earlier messages stay available in Bloody.
 
+Opening **Usage** reads `account/rateLimits/read` from the app server, then again each minute while it stays open. Bloody shows the remaining share of every window Codex reports, its reset time and any credit balance. A disconnected or changed account clears the report.
+
 If Codex reports expired authorization, an unavailable model or exhausted usage, Bloody keeps the request in the conversation and shows the blocker. Restoring access, selecting an available model or waiting for usage to reset lets you try again.

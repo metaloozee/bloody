@@ -5,6 +5,7 @@ priv struct Runtime {
     loaded: Map<u64,str> = Map.new()
     sequence: u64 = 0
     connection_id: u64 = 0
+    usage_id: u64 = 0
     phase: str = ""
     model_cursor: str = ""
 }
@@ -61,6 +62,7 @@ priv fn disconnected(mut w: bots.Workspace, mut runtime: Runtime, reason: str) {
     w.models = []
     w.connected = false
     w.connection = reason.clone()
+    clear_usage(mut w,mut runtime)
     runtime.connection_id = 0
     runtime.phase = ""
     runtime.loaded = Map.new()
@@ -243,6 +245,8 @@ priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) 
             w.threads[parent].history.push(bots.Message { mine: false, text: move result })
             w.threads[i].status = "Shared with main thread"
         }
+    } else if op == "usage" {
+        return read_usage(mut w,mut runtime)
     } else if op == "stop" {
         return stop(mut w,mut runtime,i)
     } else if op == "answer" && w.connected && !w.threads[i].stopping && !w.threads[owner_of(w,i)].pending_settings && !w.threads[i].approval.is_empty() && val(c,"token") == w.threads[i].approval {

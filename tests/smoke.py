@@ -197,6 +197,19 @@ def provider(root):
             email = account_file.read_text() if account_file.exists() else ACCOUNT
             account = {"type": "chatgpt", "email": email, "planType": "plus"} if email else None
             result(req, account=account, requiresOpenaiAuth=True)
+        elif method == "account/rateLimits/read":
+            if (root / "no-usage").exists():
+                emit(id=req["id"], error={"code": -32603, "message": "failed to fetch codex rate limits"})
+                continue
+            main = {"limitId": "codex", "limitName": None,
+                    "primary": {"usedPercent": 18, "windowDurationMins": 300, "resetsAt": 2000000000},
+                    "secondary": {"usedPercent": 104, "windowDurationMins": 10080, "resetsAt": None},
+                    "credits": {"hasCredits": True, "unlimited": False, "balance": "12.50"}}
+            other = {"limitId": "spark", "limitName": "Spark", "secondary": None, "credits": None,
+                     "primary": {"usedPercent": 0, "windowDurationMins": None, "resetsAt": None}}
+            result(req, ordinaryUsageAllowed=None, rateLimits=main,
+                   rateLimitsByLimitId={"codex": main, "spark": other},
+                   rateLimitResetCredits=None, accountId=None, rateLimitUpsell=None)
         elif method == "model/list":
             models = [
                 {"id": name, "model": name, "description": "Fixture model", "displayName": name,
@@ -429,6 +442,23 @@ def bot_threads(root, env):
         assert card in connected(client)["threads"][0]["history"]
 
 
+def usage(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        assert connected(client)["usage"]["state"] == ""
+        client.command("usage")
+        report = client.wait("usage", lambda w: w["usage"]["state"])["usage"]
+        assert report == {"state": "ready", "reason": "", "credits": "12.50", "limits": [
+            {"name": "", "left": 82, "minutes": 300, "resets_at": 2000000000},
+            {"name": "", "left": 0, "minutes": 10080, "resets_at": 0},
+            {"name": "Spark", "left": 100, "minutes": 0, "resets_at": 0}]}
+        (root / "no-usage").touch()
+        client.command("usage")
+        report = client.wait("a usage error", lambda w: w["usage"]["state"] == "failed")["usage"]
+        assert report["reason"] == "Couldn’t load usage from Codex." and not report["limits"]
+    with Service(root, env) as service, service.connect() as client:
+        assert connected(client)["usage"]["state"] == ""
+
+
 def permissions(root, env):
     with Service(root, env) as service, service.connect() as client:
         connected(client)
@@ -637,7 +667,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        for exercise in (isolation, bot_threads, permissions, reconnect, denied_binding, legacy_migration, invalid_migration):
+        for exercise in (isolation, bot_threads, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:
                 root = Path(folder)
                 exercise(root, fake_env(root))

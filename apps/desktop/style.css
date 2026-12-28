@@ -79,6 +79,11 @@ button.thread.selected { border-color: @ink; }
 .card entry, .card .field { border-color: @ground; }
 .card entry:focus { border-color: @ink; }
 .card .option:hover { background-color: alpha(@ink, 0.08); }
+.limit { padding: 12px; border-radius: 12px; background-color: @ground; }
+.limit trough { padding: 0; border: none; border-radius: 4px; background-color: @surface; }
+.limit block { min-height: 8px; border: none; border-radius: 4px; background-color: transparent; }
+.limit block.filled { background-color: @ink; }
+.limit.low block.filled { background-color: @accent; }
 .segments { padding: 4px; border-radius: 12px; background-color: @ground; }
 .segments button { padding: 0 4px; }
 .segments button:hover { background-color: transparent; }
