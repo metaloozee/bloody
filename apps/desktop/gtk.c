@@ -46,6 +46,13 @@ typedef struct {
   gboolean always;
 } Memory;
 
+typedef struct {
+  guint64 id;
+  char *title, *task, *cadence, *next;
+  gboolean paused, stopped, running;
+  GPtrArray *runs;
+} Schedule;
+
 static Panel panels[2], *current;
 static Widget *window, *stage, *sidebar, *views, *bots,
     *service_notice;
@@ -59,6 +66,8 @@ static char *usage_state, *usage_reason, *usage_credits;
 static Widget *usage_list;
 static gboolean usage_asked;
 static Widget *memory_list, *memory_add;
+static GPtrArray *schedules;
+static void (*schedules_changed)(void);
 static char *model, *account, *connection, *state, *pending_model;
 static guint mode, pending_mode;
 static gboolean ready, owner_active, workspace_active, has_session,
@@ -696,6 +705,109 @@ static void show_memory(void) {
   free_sheet(sheet);
   memory_list = memory_add = NULL;
 }
+static void free_schedule(gpointer data) {
+  Schedule *s = data;
+  g_free(s->title);
+  g_free(s->task);
+  g_free(s->cadence);
+  g_free(s->next);
+  g_ptr_array_unref(s->runs);
+  g_free(s);
+}
+/* The open schedule sheet. It follows the schedule while it is up. */
+static struct {
+  guint64 id;
+  guint owner;
+  Widget *runs, *pause, *run, *stop;
+  char *shown;
+} watched;
+static Schedule *watched_schedule(void) {
+  if (selected != watched.owner || !watched.id || watched.id > schedules->len)
+    return NULL;
+  return g_ptr_array_index(schedules, watched.id - 1);
+}
+static void sheet_line(Widget *parent, const char *left, const char *right) {
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
+  Widget *name = label(left, "label"), *value = label(right, "muted");
+  gtk_label_set_xalign(GTK_LABEL(name), 0);
+  gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+  add(line, name, 1);
+  add(line, value, 0);
+  style(line, "line");
+  add(parent, line, 0);
+}
+static void fill_schedule(void) {
+  Schedule *s = watched_schedule();
+  if (!s)
+    return;
+  GString *look = g_string_new(NULL);
+  g_string_printf(look, "%s|%d%d", s->next, s->paused, s->stopped);
+  for (guint i = 0; i < s->runs->len; i++)
+    g_string_append_printf(look, "|%s", (char *)g_ptr_array_index(s->runs, i));
+  if (!watched.shown || strcmp(watched.shown, look->str)) {
+    replace(&watched.shown, look->str, look->len);
+    clear(watched.runs);
+    sheet_line(watched.runs, s->cadence, s->stopped ? "Stopped" : s->paused ? "Paused" : "");
+    if (!s->stopped && !s->paused)
+      sheet_line(watched.runs, s->next, "Next");
+    for (guint i = s->runs->len; i >= 2; i -= 2)
+      sheet_line(watched.runs, g_ptr_array_index(s->runs, i - 2), g_ptr_array_index(s->runs, i - 1));
+    gtk_widget_show_all(watched.runs);
+    fit_height(watched.runs, sheet_width() - 32, 240);
+  }
+  g_string_free(look, TRUE);
+  gtk_button_set_label(GTK_BUTTON(watched.pause), s->paused ? "Resume" : "Pause");
+  gtk_widget_set_visible(watched.pause, !s->stopped);
+  gtk_widget_set_visible(watched.stop, !s->stopped);
+  gtk_widget_set_sensitive(watched.run, panels[0].enabled && !panels[0].busy && !s->running);
+}
+static void schedule_action(const char *action) {
+  struct json_object *o = request("schedule", watched.owner, action);
+  json_object_object_add(o, "id", json_object_new_uint64(watched.id));
+  send_request(o);
+}
+static void show_schedule(guint64 id) {
+  enum { PAUSE = 1, STOP, RUN };
+  if (!ready || !id || id > schedules->len || watched.id)
+    return;
+  watched.id = id;
+  watched.owner = selected;
+  Schedule *s = watched_schedule();
+  Sheet *sheet = new_sheet(s->title, NULL, "Done");
+  add(sheet->body, wrapped(s->title, "heading", 40), 0);
+  Widget *task = wrapped(s->task, "label", 40);
+  gtk_label_set_selectable(GTK_LABEL(task), TRUE);
+  gtk_widget_set_can_focus(task, FALSE);
+  add(sheet->body, detail_scroll(task, 160), 0);
+  gtk_widget_show(task);
+  fit_height(task, sheet_width() - 32, 160);
+  watched.runs = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(watched.runs, "group");
+  add(sheet->body, detail_scroll(watched.runs, 240), 0);
+  watched.pause = sheet_button(sheet, sheet->actions, "Pause", "filled", PAUSE);
+  watched.stop = sheet_button(sheet, sheet->actions, "Stop", "filled", STOP);
+  watched.run = sheet_button(sheet, sheet->actions, "Run now", "filled", RUN);
+  gtk_widget_set_no_show_all(watched.pause, TRUE);
+  gtk_widget_set_no_show_all(watched.stop, TRUE);
+  fill_schedule();
+  schedules_changed = fill_schedule;
+  int response;
+  while ((response = run_sheet(sheet, sheet->ok)) >= PAUSE && ready) {
+    s = watched_schedule();
+    if (!s)
+      break;
+    if (response == PAUSE)
+      schedule_action(s->paused ? "resume" : "pause");
+    else if (response == RUN)
+      schedule_action("run");
+    else if (confirm("Stop this schedule?", "It won’t run again.", "Stop"))
+      schedule_action("stop");
+  }
+  schedules_changed = NULL;
+  free_sheet(sheet);
+  g_clear_pointer(&watched.shown, g_free);
+  memset(&watched, 0, sizeof watched);
+}
 static void free_limit(gpointer data) {
   Limit *l = data;
   g_free(l->name);
@@ -845,6 +957,31 @@ static Widget *option(Sheet *sheet, Widget *group, const char *name, const char 
   accessible_name(w, spoken);
   return w;
 }
+static guint live_schedules(void) {
+  guint live = 0;
+  for (guint i = 0; i < schedules->len; i++)
+    live += !((Schedule *)g_ptr_array_index(schedules, i))->stopped;
+  return live;
+}
+static void show_schedules(void) {
+  int picked;
+  do {
+    Sheet *sheet = new_sheet("Schedules", NULL, "Done");
+    Widget *group = box(GTK_ORIENTATION_VERTICAL, 0);
+    style(group, "group");
+    add(sheet->body, wrapped("Schedules", "heading", 40), 0);
+    for (guint i = 0; i < schedules->len; i++) {
+      Schedule *s = g_ptr_array_index(schedules, i);
+      option(sheet, group, s->title, s->stopped ? "Stopped" : s->paused ? "Paused" : s->next,
+             "bloody-next-symbolic", i + 1);
+    }
+    add(sheet->body, detail_scroll(group, 320), 0);
+    picked = run_sheet(sheet, sheet->ok);
+    free_sheet(sheet);
+    if (picked > 0)
+      show_schedule(picked);
+  } while (picked > 0 && ready);
+}
 static void pick_model(Settings *s) {
   Sheet *sheet = new_sheet("Model", "Cancel", NULL);
   Widget *group = box(GTK_ORIENTATION_VERTICAL, 0), *focus = NULL;
@@ -877,7 +1014,7 @@ static void set_option(Widget *w, const char *name, const char *value) {
 static void settings(Widget *w, void *data) {
   if (!ready)
     return;
-  enum { PICK_MODEL = 1, OPEN_MEMORY, RECONNECT };
+  enum { PICK_MODEL = 1, OPEN_MEMORY, OPEN_SCHEDULES, RECONNECT };
   Sheet *sheet = new_sheet("Settings", "Cancel", "Save");
   Settings s = {sheet, g_strdup(model), mode, models->len && !pending_settings};
   guint owner = selected;
@@ -909,6 +1046,7 @@ static void settings(Widget *w, void *data) {
   style(group, "group");
   Widget *models_row = option(sheet, group, "Model", "–", "bloody-next-symbolic", PICK_MODEL);
   Widget *memory = option(sheet, group, "Memory", "–", "bloody-next-symbolic", OPEN_MEMORY);
+  Widget *planned = option(sheet, group, "Schedules", "–", "bloody-next-symbolic", OPEN_SCHEDULES);
   Widget *renew = option(sheet, group, connected && *account ? account : "Codex",
                          "Reconnect", NULL, RECONNECT);
   gtk_widget_set_sensitive(models_row, s.editable);
@@ -922,13 +1060,18 @@ static void settings(Widget *w, void *data) {
     g_autofree char *count = g_strdup_printf("%u", memories->len);
     set_option(models_row, "Model", *s.model ? s.model : "None");
     set_option(memory, "Memory", count);
+    g_autofree char *plans = g_strdup_printf("%u", live_schedules());
+    set_option(planned, "Schedules", plans);
+    gtk_widget_set_sensitive(planned, schedules->len > 0);
     settings_changed(&s);
     response = run_sheet(sheet, s.editable ? models_row : memory);
     if (response == PICK_MODEL)
       pick_model(&s);
     if (response == OPEN_MEMORY)
       show_memory();
-  } while ((response == PICK_MODEL || response == OPEN_MEMORY) && ready);
+    if (response == OPEN_SCHEDULES)
+      show_schedules();
+  } while (response >= PICK_MODEL && response < RECONNECT && ready);
 
   if (response == RECONNECT && reconnect_available)
     reconnect();
@@ -1174,6 +1317,7 @@ void window_begin(const char *user, size_t n, const char *status, size_t sn,
   }
   bot_count = 0;
   memory_count = 0;
+  g_ptr_array_set_size(schedules, 0);
   workspace_active = FALSE;
   GHashTableIter it;
   gpointer value;
@@ -1332,6 +1476,20 @@ void window_memory(uint64_t id, const char *text, size_t n, bool always) {
     memory_changed = TRUE;
   }
 }
+void window_schedule(uint64_t id, const char *title, size_t tn, const char *task, size_t kn,
+                     const char *cadence, size_t cn, const char *next, size_t nn, bool paused,
+                     bool stopped, bool running) {
+  Schedule *s = g_new0(Schedule, 1);
+  *s = (Schedule){id, g_strndup(title, tn), g_strndup(task, kn), g_strndup(cadence, cn),
+                  g_strndup(next, nn), paused, stopped, running,
+                  g_ptr_array_new_with_free_func(g_free)};
+  g_ptr_array_add(schedules, s);
+}
+void window_occurrence(const char *at, size_t n, const char *outcome, size_t on) {
+  Schedule *s = g_ptr_array_index(schedules, schedules->len - 1);
+  g_ptr_array_add(s->runs, g_strndup(at, n));
+  g_ptr_array_add(s->runs, g_strndup(outcome, on));
+}
 void window_panel(bool second, uint64_t i, const char *name, size_t n,
                   const char *role, size_t r, bool enabled, bool busy,
                   bool stopping, bool can_share, uint64_t back) {
@@ -1439,6 +1597,9 @@ static const char *bot_name(guint64 bot) {
 static void open_card(Widget *w, void *unused) {
   switch_side(w, g_object_get_data(G_OBJECT(w), "thread"));
 }
+static void open_schedule(Widget *w, void *unused) {
+  show_schedule(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(w), "schedule")));
+}
 static Widget *new_card(void) {
   Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
   Widget *text = box(GTK_ORIENTATION_VERTICAL, 4), *state = box(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1475,23 +1636,46 @@ static Widget *new_card(void) {
   gtk_widget_show_all(w);
   return w;
 }
-void window_card(uint64_t i, uint64_t bot, uint64_t author, const char *title, size_t tn, const char *detail,
-                 size_t dn, bool busy, bool waiting, bool open) {
-  Panel *p = current;
-  Widget *w = slot(p, new_card);
-  g_object_set_data(G_OBJECT(w), "thread", GUINT_TO_POINTER((guint)i));
-  put_face(w, bot);
+static void fill_card(Widget *w, const char *title, size_t tn, const char *detail, size_t dn,
+                      bool busy, bool urgent) {
   g_autofree char *line = g_strndup(detail, dn);
   g_strdelimit(line, "\r\n\t", ' ');
   set(g_object_get_data(G_OBJECT(w), "title"), title, tn);
   set(g_object_get_data(G_OBJECT(w), "detail"), line, strlen(line));
   gtk_widget_set_visible(g_object_get_data(G_OBJECT(w), "busy"), busy);
   gtk_widget_set_visible(g_object_get_data(G_OBJECT(w), "state"), busy || *line);
+  set_class(g_object_get_data(G_OBJECT(w), "detail"), "muted", !urgent);
+}
+static Widget *new_schedule_card(void) {
+  Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
+  gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-clock-symbolic", GTK_ICON_SIZE_BUTTON);
+  gtk_widget_set_size_request(face, 32, 32);
+  gtk_widget_hide(g_object_get_data(G_OBJECT(w), "unread"));
+  g_signal_handlers_disconnect_by_func(w, open_card, NULL);
+  g_signal_connect(w, "clicked", G_CALLBACK(open_schedule), NULL);
+  return w;
+}
+void window_schedule_card(uint64_t id, const char *title, size_t tn, const char *detail, size_t dn,
+                          bool busy, bool problem) {
+  Panel *p = current;
+  Widget *w = slot(p, new_schedule_card);
+  g_object_set_data(G_OBJECT(w), "schedule", GUINT_TO_POINTER((guint)id));
+  fill_card(w, title, tn, detail, dn, busy, problem);
+  g_autofree char *spoken = g_strdup_printf("Schedule, %.*s, %.*s", (int)tn, title, (int)dn, detail);
+  accessible_name(w, spoken);
+  place(p, w, FALSE, 0);
+}
+void window_card(uint64_t i, uint64_t bot, uint64_t author, const char *title, size_t tn, const char *detail,
+                 size_t dn, bool busy, bool waiting, bool open) {
+  Panel *p = current;
+  Widget *w = slot(p, new_card);
+  g_object_set_data(G_OBJECT(w), "thread", GUINT_TO_POINTER((guint)i));
+  put_face(w, bot);
+  fill_card(w, title, tn, detail, dn, busy, waiting);
   set_count(g_object_get_data(G_OBJECT(w), "unread"), conversation(i)->unread);
   set_class(w, "selected", open);
-  set_class(g_object_get_data(G_OBJECT(w), "detail"), "muted", !waiting);
-  g_autofree char *spoken = g_strdup_printf("%s, %.*s, %s", bot ? bot_name(bot) : "Thread",
-                                           (int)tn, title, line);
+  g_autofree char *spoken = g_strdup_printf("%s, %.*s, %.*s", bot ? bot_name(bot) : "Thread",
+                                           (int)tn, title, (int)dn, detail);
   accessible_name(w, spoken);
   /* Lines up with the words of the bot that asked. */
   gtk_widget_set_margin_start(w, author ? 40 : 0);
@@ -1577,6 +1761,8 @@ void window_end(bool second_visible, bool can_reconnect) {
   if (memory_list && memory_changed)
     fill_memory();
   memory_changed = FALSE;
+  if (schedules_changed)
+    schedules_changed();
   reconnect_available = !workspace_active || can_reconnect;
   has_side = second_visible;
   update_layout();
@@ -1740,6 +1926,7 @@ int main(int argc, char **argv) {
   bot_rows = g_ptr_array_new_with_free_func(g_free);
   bot_ids = g_ptr_array_new();
   memories = g_ptr_array_new_with_free_func(free_memory);
+  schedules = g_ptr_array_new_with_free_func(free_schedule);
   connection = g_strdup("Connecting…");
   account = g_strdup("");
   model = g_strdup("");

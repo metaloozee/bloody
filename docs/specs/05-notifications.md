@@ -6,6 +6,7 @@ The background service sends notifications through the desktop’s own service, 
 | --- | --- |
 | A bot finishes its reply | The bot’s name and the reply. |
 | Work fails, is interrupted or needs a fresh session | The bot’s name and the reason. |
+| Scheduled work is missed | The bot and schedule, and when it was due. |
 | A decision is pending in any thread | **… needs your approval** with the exact action. |
 
 - **One piece of work, one notification.** An acknowledgment is skipped while a bot waits for work it started. An ended thread is skipped when its bot is about to report on it. Work the user stopped is skipped.

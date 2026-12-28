@@ -35,8 +35,8 @@ priv fn tell_news(w: bots.Workspace, runtime: Runtime, seen: Vec<Before>) needs 
     for i in 0..w.threads.len() {
         let t = w.threads[i]
         let was = if i < seen.len() { seen[i].clone() } else { Before {} }
-        let bot = w.threads[bots.owner_of(w,i)].name.clone()
-        let title = if t.parent == 0 { bot.clone() } else { "$bot, ${t.name}" }
+        let bot = w.threads[bots.owner_of(w,i)].name
+        let title = if t.parent == 0 { "$bot" } else { "$bot, ${t.name}" }
         if t.approval != was.approval {
             if t.approval.is_empty() { Host.withdraw(i) } else {
                 tell(w,runtime,i,"$bot needs your approval",t.action)
@@ -44,10 +44,10 @@ priv fn tell_news(w: bots.Workspace, runtime: Runtime, seen: Vec<Before>) needs 
             }
         }
         if stuck(w,runtime,i) && !was.stuck {
-            tell(w,runtime,i,title,if t.fresh_required { t.status.clone() } else { w.connection.clone() })
+            if t.fresh_required { tell(w,runtime,i,title,t.status) } else { tell(w,runtime,i,title,w.connection) }
         } else if was.busy && !t.busy && !was.owed && !was.stopping {
             if t.state != "completed" {
-                tell(w,runtime,i,title,if t.status.is_empty() { t.state.clone() } else { t.status.clone() })
+                if t.status.is_empty() { tell(w,runtime,i,title,t.state) } else { tell(w,runtime,i,title,t.status) }
             } else if !t.wake && !bots.waiting(w,i) && !t.history.is_empty() {
                 tell(w,runtime,i,title,t.history[t.history.len() - 1].text)
             }

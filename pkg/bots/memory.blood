@@ -179,7 +179,7 @@ priv fn earlier(w: Workspace, index: u64, end: u64) -> Vec<Said> {
     let said: Vec<Said> = []
     for i in first..end {
         let m = t.history[i]
-        if m.thread > 0 { continue }
+        if m.thread > 0 || m.schedule > 0 { continue }
         let from = if m.mine { "user" } else if m.from > 0 { w.threads[m.from - 1].name.clone() } else { "you" }
         said.push(Said { from: from, text: m.text.clone() })
     }
@@ -191,22 +191,24 @@ priv fn field(mut out: str, name: str, value: str) {
     out.push("${std.json.encode(name)}:$value")
 }
 
-/// What starts a turn: a message in the thread, or outcomes of work the thread started.
+/// What starts a turn: a message in the thread, outcomes of work the thread started, or a schedule.
 @derive(Eq, Copy)
 pub enum Cause {
     Message
     Outcome
+    Schedule
 }
 
 /// Everything a turn receives. An outcome has no user message: threads ended, and their bot reports.
 /// A fresh session also gets the recent conversation it would otherwise have lost.
 pub fn turn_input(w: Workspace, index: u64, cause: Cause, fresh: bool) -> str {
-    let wake = cause == .Outcome
+    let wake = cause != .Message
     let t = w.threads[index]
     let last = t.history.len()
     let request = !wake && t.owner > 0 && !t.history[last - 1].mine
     let text = if wake || request { "" } else if on_task(t) && !t.history[last - 1].mine { t.history[0].text.clone() } else { t.history[last - 1].text.clone() }
-    let selected = recall(w,index,text)
+    let due: Option<u64> = if cause == .Schedule { current(t) } else { .None }
+    let selected = if due is .Some(at) { recall(w,index,t.schedules[at].task) } else { recall(w,index,text) }
     let unseen = if !fresh { [] } else if wake { earlier(w,index,last) } else if request || on_task(t) && !t.history[last - 1].mine { [] } else { earlier(w,index,last - 1) }
     if !wake && !request && selected.is_empty() && t.shared.is_empty() && unseen.is_empty() { return text }
     let out = ""
@@ -219,7 +221,13 @@ pub fn turn_input(w: Workspace, index: u64, cause: Cause, fresh: bool) -> str {
     }
     field(mut out,"sideThreadResults",std.json.encode(t.shared))
     field(mut out,"userMessage",std.json.encode(text))
-    if wake {
+    if due is .Some(at) {
+        let s = t.schedules[at]
+        field(mut out,"scheduledTask",std.json.encode(s.task))
+        field(mut out,"schedule",std.json.encode("${s.title}, ${cadence(s)}, due ${s.runs[s.runs.len() - 1].at}"))
+        if s.runs.len() > 1 { field(mut out,"lastRun",std.json.encode(s.runs[s.runs.len() - 2])) }
+        field(mut out,"event",std.json.encode("Work the user scheduled is due. The user has not written anything new. Do scheduledTask now, after checking lastRun."))
+    } else if wake {
         field(mut out,"event",std.json.encode("Work you started has ended. The user has not written anything new. Say what sideThreadResults means for the request you are working on."))
     }
     out.push("}")

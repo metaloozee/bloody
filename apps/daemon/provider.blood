@@ -130,8 +130,12 @@ priv fn bind_failed(mut w: bots.Workspace, mut runtime: Runtime, i: u64, error: 
     let reason = error_status(error,"Codex couldn’t open a session. Check the CLI and try again.")
     if kind.is_empty() && !w.threads[i].session.is_empty() {
         w.threads[i].fresh_required = true
-        w.threads[i].retry_pending = !runtime.runs[i].wake
-        let next = if runtime.runs[i].wake { "reporting on finished threads" } else { "continuing the pending message" }
+        w.threads[i].retry_pending = runtime.runs[i].cause == .Message
+        let next = match runtime.runs[i].cause {
+            .Message => "continuing the pending message",
+            .Outcome => "reporting on finished threads",
+            .Schedule => "running the scheduled work",
+        }
         finish(mut w.threads[i],mut runtime.runs[i],"interrupted","Codex couldn’t resume this session. $reason Check earlier actions before $next in a fresh session.")
     } else {
         let state = if kind == "interrupted" { "interrupted" } else if kind.is_empty() { "failed" } else { "waiting" }
@@ -224,9 +228,10 @@ priv fn response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor
     for i in 0..w.threads.len() {
         if !w.threads[i].busy { continue }
         if id == runtime.runs[i].bind_id {
+            let scheduled = runtime.runs[i].cause == .Schedule
             let rpc = binding_response(mut w,mut runtime,i,c)
             // Nothing is left to wait for, so another try would only fail again.
-            if !w.threads[i].fresh_required && can_dispatch(w,i) { w.threads[i].wake = false }
+            if !scheduled && !w.threads[i].fresh_required && can_dispatch(w,i) { w.threads[i].wake = false }
             return rpc
         }
         if id == runtime.runs[i].start_id { return start_response(mut w,mut runtime,i,c)? }

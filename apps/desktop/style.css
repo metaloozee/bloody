@@ -77,6 +77,7 @@ button.thread.selected { border-color: @ink; }
 .card .pin:checked { background-color: @ink; color: @ground; }
 .group { padding: 4px; border-radius: 12px; background-color: @ground; }
 .option { min-height: 32px; padding: 0 8px; }
+.line { min-height: 24px; padding: 4px 8px; }
 .card entry, .card .field { border-color: @ground; }
 .card entry:focus { border-color: @ink; }
 .card .option:hover { background-color: alpha(@ink, 0.08); }

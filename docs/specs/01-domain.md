@@ -98,6 +98,8 @@ A missing selection, expired connection, unsupported mode or exhausted allowance
 
 ## Lifecycle
 
+[Schedules](06-schedules.md) implement recurring goals without a separate goal record. A schedule belongs to a bot, and its occurrences and their outcomes belong to the schedule.
+
 | Record | Allowed transitions |
 | --- | --- |
 | Run | Running ↔ waiting. Either can become completed, interrupted or failed. Terminal runs retain their outcome. |

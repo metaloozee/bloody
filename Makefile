@@ -7,6 +7,8 @@ CFLAGS ?= $(shell pkg-config --cflags gtk+-3.0 json-c sqlite3)
 CFLAGS += -Ibuild -O2 -Wall -Wextra -Wno-unused-parameter
 LDLIBS = -pthread -lm -ldl
 PREFIX ?= $(HOME)/.local
+# Starts the service at login, so schedules run before the window is opened.
+AUTOSTART ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/autostart
 
 .PHONY: build check install
 build: build/bloodyd build/bloody
@@ -45,3 +47,6 @@ install: build
 	install -Dm644 apps/desktop/bloody.png $(DESTDIR)$(PREFIX)/share/icons/hicolor/192x192/apps/bloody.png
 	sed 's|^Exec=.*|Exec=$(PREFIX)/bin/bloody|' apps/desktop/bloody.desktop > build/bloody.desktop
 	install -Dm644 build/bloody.desktop $(DESTDIR)$(PREFIX)/share/applications/bloody.desktop
+	printf '[Desktop Entry]\nType=Application\nName=Bloody background service\nExec=env "PATH=%s" "%s"\nIcon=bloody\nNoDisplay=true\n' \
+		"$$(printf %s "$$PATH" | sed 's/%/%%/g')" "$(PREFIX)/bin/bloodyd" > build/bloodyd.desktop
+	install -Dm644 build/bloodyd.desktop $(DESTDIR)$(AUTOSTART)/bloodyd.desktop

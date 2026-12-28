@@ -1,0 +1,23 @@
+namespace bots
+
+test "times and days read the way people write them" {
+    assert clock("09:05") == .Some(545) && clock("9:05") == .Some(545) && clock("00:00") == .Some(0)
+    for wrong in ["24:00","09:60","9","09:5",":30","09:05:01","ab:cd",""] { assert clock(wrong) is .None }
+    assert day_bit("Mon") == 1 && day_bit("sunday") == 64 && day_bit("Someday") == 0
+    let s = Schedule { id: 1, title: "Review", task: "x", minute: 545, days: every_day }
+    assert cadence(s) == "Every day at 09:05"
+    s.days = 31
+    assert cadence(s) == "Weekdays at 09:05"
+    s.days = 5
+    assert cadence(s) == "Mon, Wed at 09:05"
+}
+
+test "a stopped schedule stays stopped and history stays bounded" {
+    let t = Thread { name: "Bloody", instructions: "Chief" }
+    for i in 0..16 { assert add_schedule(mut t,Schedule { id: 0, title: "Review $i", task: "x", minute: 1, days: 1 }) == "" }
+    assert add_schedule(mut t,Schedule { id: 0, title: "One more", task: "x", minute: 1, days: 1 }) != ""
+    assert change_schedule(mut t,3,.Stopped) && !change_schedule(mut t,3,.Active) && !change_schedule(mut t,99,.Paused)
+    assert add_schedule(mut t,Schedule { id: 0, title: "One more", task: "x", minute: 1, days: 1 }) == ""
+    for i in 0..30 { record(mut t.schedules[0],Occurrence { due: i, at: "$i", outcome: .Missed }) }
+    assert t.schedules[0].runs.len() == 20 && t.schedules[0].runs[19].due == 29
+}

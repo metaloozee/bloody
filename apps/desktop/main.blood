@@ -7,6 +7,9 @@ extern service Window {
     fn model(name: [u8]) = "window_model"
     fn settings(model: [u8], mode: u64, active: bool, has_session: bool, pending: bool, next_model: [u8], next_mode: u64) = "window_settings"
     fn memory(id: u64, text: [u8], always: bool) = "window_memory"
+    fn schedule(id: u64, title: [u8], task: [u8], cadence: [u8], next: [u8], paused: bool, stopped: bool, running: bool) = "window_schedule"
+    fn occurrence(at: [u8], outcome: [u8]) = "window_occurrence"
+    fn schedule_card(id: u64, title: [u8], detail: [u8], busy: bool, problem: bool) = "window_schedule_card"
     fn limit(name: [u8], left: u64, minutes: u64, resets_at: u64) = "window_limit"
     fn usage(state: [u8], reason: [u8], credits: [u8]) = "window_usage"
     fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool, back: u64) = "window_panel"
@@ -39,6 +42,16 @@ priv fn face(t: bots.Thread, m: bots.Message) -> u64 {
     if t.owner == 0 || m.mine { 0 } else if m.from > 0 { m.from } else { t.owner }
 }
 
+priv fn schedule_card(s: bots.Schedule) needs { Window } {
+    let running = bots.running(s)
+    let last = bots.last_run(s) ?? bots.Occurrence { due: 0, at: "", outcome: .Completed }
+    let problem = s.state == .Active && !running && last.outcome != .Completed
+    let detail = if s.state == .Stopped { "Stopped" } else if s.state == .Paused { "Paused" } else if problem {
+        "${bots.outcome_name(last.outcome)} ${last.at}"
+    } else { bots.cadence(s) }
+    Window.schedule_card(s.id,s.title,detail,running,problem)
+}
+
 priv fn card(w: bots.Workspace, index: u64, author: u64, open: u64) needs { Window } {
     let t = w.threads[index]
     let expects = !t.busy && !t.fresh_required && bots.waiting(w,index)
@@ -69,7 +82,7 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
         if w.threads[i].parent == index + 1 && !t.history.any({ m => m.thread == i + 1 }) { card(w,i,0,open) }
     }
     for m in t.history {
-        if m.thread > 0 && m.thread <= w.threads.len() { card(w,m.thread - 1,face(t,m),open) } else { Window.message(m.mine,face(t,m),m.text) }
+        if m.thread > 0 && m.thread <= w.threads.len() { card(w,m.thread - 1,face(t,m),open) } else if m.schedule > 0 && m.schedule <= t.schedules.len() { schedule_card(t.schedules[m.schedule - 1]) } else { Window.message(m.mine,face(t,m),m.text) }
     }
     if !t.draft.is_empty() { Window.message(false,t.owner,t.draft) }
     let status = if !t.status.is_empty() {
@@ -136,6 +149,10 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
     }
     Window.settings(t.model,mode(t.permission),active,has_session,t.pending_settings,t.pending_model,mode(t.pending_permission))
     for item in t.memory { Window.memory(item.id,item.text,item.always) }
+    for s in t.schedules {
+        Window.schedule(s.id,s.title,s.task,bots.cadence(s),s.next_at,s.state == .Paused,s.state == .Stopped,bots.running(s))
+        for run in s.runs { Window.occurrence(run.at,bots.outcome_name(run.outcome)) }
+    }
     let open = if has_side { side } else { w.threads.len() }
     // A thread can hold threads of its own. The main conversation marks the one that leads there.
     while has_side && w.threads[open].parent != selected + 1 { open = w.threads[open].parent - 1 }

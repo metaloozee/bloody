@@ -9,6 +9,7 @@ priv struct Runtime {
     phase: str = ""
     model_cursor: str = ""
     focused: bool = false
+    retry_at: u64 = 0
 }
 
 priv struct Run {
@@ -27,7 +28,7 @@ priv struct Run {
     early: Vec<str> = []
     early_bytes: u64 = 0
     shared_bytes: u64 = 0
-    wake: bool = false
+    cause: bots.Cause = .Message
     fresh: bool = false
 }
 
@@ -92,10 +93,10 @@ priv fn can_dispatch(w: bots.Workspace, i: u64) -> bool {
     !t.busy && !held(w,i) && w.connected && w.models.contains(t.model)
 }
 
-priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, wake: bool) -> str {
+priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, cause: bots.Cause) -> str {
     // A session can't gain tools, so replace one that lacks them. The new one gets the recent messages.
     if w.threads[i].tools < codex.tool_version { w.threads[i].session = "" }
-    runtime.runs[i] = Run { wake: wake, fresh: w.threads[i].session.is_empty() }
+    runtime.runs[i] = Run { cause: cause, fresh: w.threads[i].session.is_empty() }
     if bots.on_task(w.threads[i]) || w.threads[i].report != .Settled { w.threads[i].report = .Due }
     w.threads[i].busy = true
     w.threads[i].state = "running"
@@ -117,7 +118,7 @@ priv fn start_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
     w.threads[i].status = "Working…"
     w.threads[i].wake = false
     runtime.runs[i].shared_bytes = w.threads[i].shared.len()
-    let message = bots.turn_input(w,i,if runtime.runs[i].wake { bots.Cause.Outcome } else { bots.Cause.Message },runtime.runs[i].fresh)
+    let message = bots.turn_input(w,i,runtime.runs[i].cause,runtime.runs[i].fresh)
     codex.send(w.threads[i],id,message)
 }
 
@@ -126,7 +127,7 @@ priv fn report_back(mut w: bots.Workspace, mut runtime: Runtime) -> str {
     let rpc = ""
     for i in 0..w.threads.len() {
         if w.threads[i].wake && !w.threads[i].fresh_required && can_dispatch(w,i) {
-            append(mut rpc,begin(mut w,mut runtime,i,true))
+            append(mut rpc,begin(mut w,mut runtime,i,.Outcome))
         }
     }
     rpc
@@ -207,14 +208,68 @@ priv fn tool_call(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.js
         let asked = "Asked ${w.threads[number - 1].name}."
         return start_work(mut w,mut runtime,i,side,token,asked)
     }
+    if w.threads[i].parent == 0 {
+        if name == "schedule" { return new_schedule(mut w,runtime,i,args,token) }
+        if name == "list_schedules" { return codex.tool_result(token,true,list_schedules(w.threads[i])) }
+        if name == "change_schedule" {
+            let state = val(args,"state")
+            let next = if state == "Paused" { bots.Cadence.Paused } else if state == "Stopped" { bots.Cadence.Stopped } else { bots.Cadence.Active }
+            if next == .Active && (state != "Active" || runtime.runs[i].cause != .Message) {
+                return codex.tool_result(token,false,"Only the user can ask to resume a schedule.")
+            }
+            let changed = bots.change_schedule(mut w.threads[i],args.u64_or("id",0) ?? 0,next)
+            return codex.tool_result(token,changed,if changed { "Done." } else { "There is no running or paused schedule with that ID." })
+        }
+    }
     codex.tool_result(token,false,"This tool is unavailable here.")
+}
+
+priv fn new_schedule(mut w: bots.Workspace, runtime: Runtime, i: u64, args: std.json.Cursor, token: str) -> str {
+    let title = val(args,"title").trim()
+    let task = val(args,"task").trim()
+    let minute = bots.clock(val(args,"time"))
+    let days: u64 = 0
+    let named = args.field("days") ?? std.json.Cursor.new("[]")
+    let at: u64 = 0
+    let clear = true
+    loop {
+        let day = (named.index(at) ?? { break }).as_str() ?? ""
+        let bit = bots.day_bit(day)
+        if bit == 0 { clear = false }
+        if days / std.num.max(bit,1) % 2 == 0 { days += bit }
+        at += 1
+    }
+    let problem = if runtime.runs[i].cause != .Message {
+        "Only the user can ask for a new schedule. Suggest it in your reply."
+    } else if title.is_empty() || title.len() > 120 || task.is_empty() || task.len() > 16384 {
+        "Give a title of up to 120 bytes and a task of up to 16384 bytes."
+    } else if minute is .None || !clear {
+        "Give the time as HH:MM and the days as Mon, Tue, Wed, Thu, Fri, Sat or Sun."
+    } else {
+        bots.add_schedule(mut w.threads[i],bots.Schedule { id: 0, title: title.clone(), task: task.clone(), minute: minute ?? 0, days: if days == 0 { bots.every_day } else { days } })
+    }
+    if !problem.is_empty() { return codex.tool_result(token,false,problem) }
+    let made = w.threads[i].schedules[w.threads[i].schedules.len() - 1]
+    codex.tool_result(token,true,"Scheduled as ${made.id}: ${bots.cadence(made)}, local time.")
+}
+
+priv fn list_schedules(t: bots.Thread) -> str {
+    let lines = ""
+    for s in t.schedules {
+        if s.state == .Stopped { continue }
+        let state = if s.state == .Paused { "paused" } else { "next ${s.next_at}" }
+        append(mut lines,"${s.id}. ${s.title}. ${bots.cadence(s)}, $state. Task: ${s.task}")
+        let from = if s.runs.len() > 5 { s.runs.len() - 5 } else { 0 }
+        for j in from..s.runs.len() { append(mut lines,"   ${s.runs[j].at}: ${bots.outcome_name(s.runs[j].outcome)}") }
+    }
+    if lines.is_empty() { "No schedules." } else { lines }
 }
 
 priv fn start_work(mut w: bots.Workspace, mut runtime: Runtime, i: u64, side: u64, token: str, done: str) -> str {
     w.threads[bots.root(w,i)].started += 1
     runtime.runs.push(Run {})
     let rpc = codex.tool_result(token,true,"$done The user can open it from the card. Finish this turn without waiting. You will get its outcome when it ends.")
-    append(mut rpc,begin(mut w,mut runtime,side,false))
+    append(mut rpc,begin(mut w,mut runtime,side,.Message))
     rpc
 }
 
@@ -322,7 +377,7 @@ priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) 
         } else if can_dispatch(w,i) && !w.threads[i].fresh_required {
             w.threads[i].history.push(bots.Message { mine: true, text: text.clone() })
             w.threads[bots.root(w,i)].started = 0
-            return begin(mut w,mut runtime,i,false)
+            return begin(mut w,mut runtime,i,.Message)
         }
     } else if op == "fresh" && w.threads[i].fresh_required && can_dispatch(w,i) {
         let retry = w.threads[i].retry_pending
@@ -330,7 +385,7 @@ priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) 
         w.threads[i].fresh_required = false
         w.threads[i].retry_pending = false
         if retry && !w.threads[i].history.is_empty() && (w.threads[i].history[w.threads[i].history.len() - 1].mine || bots.on_task(w.threads[i])) {
-            return begin(mut w,mut runtime,i,false)
+            return begin(mut w,mut runtime,i,.Message)
         }
         w.threads[i].status = "The next message will start a fresh Codex session."
     } else if op == "report" && w.threads[i].parent > 0 && w.threads[i].owner == 0 && !w.threads[i].busy && !w.threads[i].history.is_empty() {

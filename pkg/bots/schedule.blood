@@ -1,0 +1,157 @@
+namespace bots
+
+/// Whether a schedule still starts work. A stopped one never does again.
+@derive(std.Json, Eq, Copy)
+pub enum Cadence {
+    Active
+    Paused
+    Stopped
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum Outcome {
+    Running
+    Completed
+    Interrupted
+    Failed
+    Missed
+}
+
+pub fn outcome_name(outcome: Outcome) -> str {
+    match outcome {
+        .Running => "Running",
+        .Completed => "Completed",
+        .Interrupted => "Interrupted",
+        .Failed => "Failed",
+        .Missed => "Missed",
+    }
+}
+
+/// One due time, and what came of it.
+@derive(std.Json)
+pub struct Occurrence {
+    pub due: u64
+    /// The due time as local text.
+    pub at: str
+    pub outcome: Outcome = .Running
+    pub result: str = ""
+}
+
+@derive(std.Json)
+pub struct Schedule {
+    pub id: u64
+    pub title: str
+    pub task: str
+    /// Minutes after local midnight.
+    pub minute: u64
+    /// Monday is bit 0. All seven bits mean every day.
+    pub days: u64
+    pub state: Cadence = .Active
+    pub next: u64 = 0
+    pub next_at: str = ""
+    pub runs: Vec<Occurrence> = []
+}
+
+pub const every_day: u64 = 127
+priv const schedule_limit: u64 = 16
+priv const runs_kept: u64 = 20
+/// Work that is due waits this long for a busy or disconnected bot. After that it counts as missed.
+pub const grace: u64 = 3600
+
+priv const day_names: Vec<str> = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+
+/// Reads a day such as "Mon" or "monday" as its bit. Zero when it isn't a day.
+pub fn day_bit(text: str) -> u64 {
+    let bit: u64 = 1
+    for name in day_names {
+        if text.trim().lower().starts_with(name.lower()) { return bit }
+        bit *= 2
+    }
+    0
+}
+
+/// Reads "HH:MM" as minutes after midnight.
+pub fn clock(text: str) -> Option<u64> {
+    let parts: Vec<str> = []
+    for part in text.trim().split(":") { parts.push("$part") }
+    if parts.len() != 2 || parts[1].len() != 2 || parts[0].is_empty() || parts[0].len() > 2 { return .None }
+    let hour = parts[0].parse_u64() ?? { return .None }
+    let minute = parts[1].parse_u64() ?? { return .None }
+    if hour > 23 || minute > 59 { return .None }
+    .Some(hour * 60 + minute)
+}
+
+priv fn two(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// When a schedule runs, such as "Weekdays at 09:00".
+pub fn cadence(s: Schedule) -> str {
+    let days = if s.days == every_day { "Every day" } else if s.days == 31 { "Weekdays" } else if s.days == 96 { "Weekends" } else {
+        let named = ""
+        let bits = s.days
+        for name in day_names {
+            if bits % 2 == 1 {
+                if !named.is_empty() { named.push(", ") }
+                named.push(name)
+            }
+            bits /= 2
+        }
+        named
+    }
+    "$days at ${two(s.minute / 60)}:${two(s.minute % 60)}"
+}
+
+pub fn last_run(s: Schedule) -> Option<Occurrence> {
+    if s.runs.is_empty() { .None } else { .Some(s.runs[s.runs.len() - 1].clone()) }
+}
+
+pub fn running(s: Schedule) -> bool {
+    !s.runs.is_empty() && s.runs[s.runs.len() - 1].outcome == .Running
+}
+
+/// The schedule whose work this conversation is doing.
+pub fn current(t: Thread) -> Option<u64> {
+    t.schedules.find_index { s => running(s) }
+}
+
+/// Adds a schedule and its card. Returns its ID, or why it can't be added.
+pub fn add_schedule(mut t: Thread, s: Schedule) -> str {
+    let live: u64 = 0
+    for other in t.schedules {
+        if other.state != .Stopped { live += 1 }
+    }
+    if live >= schedule_limit { return "This bot already has $schedule_limit schedules. Stop one first." }
+    let id = t.schedules.len() + 1
+    t.history.push(Message { mine: false, text: s.title.clone(), schedule: id })
+    t.schedules.push(Schedule { id: id, title: s.title.clone(), task: s.task.clone(), minute: s.minute, days: s.days })
+    ""
+}
+
+/// Resuming starts from the next due time. What a pause skipped was not missed.
+pub fn change_schedule(mut t: Thread, id: u64, state: Cadence) -> bool {
+    if id == 0 || id > t.schedules.len() || t.schedules[id - 1].state == .Stopped { return false }
+    if t.schedules[id - 1].state != state {
+        t.schedules[id - 1].state = state
+        t.schedules[id - 1].next = 0
+        t.schedules[id - 1].next_at = ""
+    }
+    true
+}
+
+pub fn record(mut s: Schedule, run: Occurrence) {
+    s.runs.push(run.clone())
+    while s.runs.len() > runs_kept { let _ = s.runs.try_remove(0) }
+}
+
+/// Closes a finished occurrence once the work it started has come back too.
+pub fn settle_schedule(mut w: Workspace, index: u64) {
+    let at = current(w.threads[index]) ?? { return }
+    let t = w.threads[index]
+    if t.busy || t.wake || waiting(w,index) { return }
+    let outcome = if t.state == "completed" { Outcome.Completed } else if t.state == "interrupted" { Outcome.Interrupted } else { Outcome.Failed }
+    let text = if outcome == .Completed { t.history[t.history.len() - 1].text.clone() } else { t.status.clone() }
+    let last = t.schedules[at].runs.len() - 1
+    w.threads[index].schedules[at].runs[last].outcome = outcome
+    w.threads[index].schedules[at].runs[last].result = text[0..text.floor_char_boundary(std.num.min(text.len(),2000))].clone()
+}

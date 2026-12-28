@@ -14,13 +14,15 @@
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static sqlite3 *db;
-static int listener, shutdown_fd, shutting_down, client = -1, reader = -1, writer = -1;
+static int listener, alarm_fd, shutdown_fd, shutting_down, client = -1, reader = -1, writer = -1;
 static pid_t provider_pid = -1;
 static GString *incoming, *requests, *outgoing, *snapshot, *next_snapshot;
 static char *workdir;
@@ -58,6 +60,59 @@ void host_notify(uint64_t root, uint64_t thread, bool focused, const char *title
                  const char *text, size_t n) {
   if (client < 0 || !focused)
     notify_show(root, thread, g_strndup(title, tn), g_strndup(text, n));
+}
+
+/* BLOODY_CLOCK_OFFSET lets the tests move time without touching the system clock. */
+static int64_t clock_offset(void) {
+  const char *set = getenv("BLOODY_CLOCK_OFFSET");
+  char text[32] = "";
+  int from = set ? open(set, O_RDONLY | O_CLOEXEC) : -1;
+  if (from < 0)
+    return 0;
+  if (read(from, text, sizeof text - 1) < 0)
+    text[0] = 0;
+  close(from);
+  return strtoll(text, NULL, 10);
+}
+
+uint64_t host_now(void) { return time(NULL) + clock_offset(); }
+
+uint64_t host_due(uint64_t after, uint64_t minute, uint64_t days) {
+  time_t from = after;
+  struct tm start;
+  tzset();
+  if (!localtime_r(&from, &start))
+    return 0;
+  for (int day = 0; day <= 8; day++) {
+    /* mktime moves a time that daylight saving skips to a real one. */
+    struct tm local = {.tm_year = start.tm_year, .tm_mon = start.tm_mon, .tm_mday = start.tm_mday + day,
+                       .tm_hour = minute / 60, .tm_min = minute % 60, .tm_isdst = -1};
+    time_t at = mktime(&local), earlier = at - 3600;
+    /* When a clock hour repeats, mktime can pick either. Always take the first. */
+    struct tm twin;
+    if (localtime_r(&earlier, &twin) && twin.tm_hour == local.tm_hour && twin.tm_min == local.tm_min)
+      at = earlier;
+    if (at != (time_t)-1 && at > from && days >> (local.tm_wday + 6) % 7 & 1)
+      return at;
+  }
+  return 0;
+}
+
+int32_t host_stamp(uint64_t at, char *text, size_t n) {
+  time_t when = at;
+  struct tm local;
+  return localtime_r(&when, &local) ? (int32_t)strftime(text, n, "%a %-d %b, %H:%M", &local) : 0;
+}
+
+/* A clock change also raises the alarm, so due times are worked out again. */
+void host_alarm(uint64_t at) {
+  static uint64_t set;
+  at = at ? at - clock_offset() : 0;
+  if (at == set)
+    return;
+  struct itimerspec when = {.it_value.tv_sec = (time_t)at};
+  int flags = at ? TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET : 0;
+  set = timerfd_settime(alarm_fd, flags, &when, NULL) ? 0 : at;
 }
 
 void host_withdraw(uint64_t thread) { notify_withdraw(thread); }
@@ -215,16 +270,17 @@ int32_t host_next(char *p, size_t n) {
     g_main_context_prepare(context, &priority);
     int more = MIN(g_main_context_query(context, priority, &wait, extra, G_N_ELEMENTS(extra)),
                    (int)G_N_ELEMENTS(extra));
-    struct pollfd fds[5 + G_N_ELEMENTS(extra)] = {{listener, POLLIN, 0},
+    struct pollfd fds[6 + G_N_ELEMENTS(extra)] = {{listener, POLLIN, 0},
                            {client, POLLIN | (snapshot->len ? POLLOUT : 0), 0},
                            {reader, POLLIN, 0},
                            {writer, outgoing->len ? POLLOUT : 0, 0},
-                           {shutdown_fd, POLLIN, 0}};
+                           {shutdown_fd, POLLIN, 0},
+                           {alarm_fd, POLLIN, 0}};
     for (int i = 0; i < more; i++)
-      fds[5 + i] = (struct pollfd){extra[i].fd, extra[i].events, 0};
-    int found = poll(fds, 5 + more, wait);
+      fds[6 + i] = (struct pollfd){extra[i].fd, extra[i].events, 0};
+    int found = poll(fds, 6 + more, wait);
     for (int i = 0; i < more; i++)
-      extra[i].revents = fds[5 + i].revents;
+      extra[i].revents = fds[6 + i].revents;
     if (g_main_context_check(context, priority, extra, more))
       g_main_context_dispatch(context);
     if (found < 0) {
@@ -250,6 +306,15 @@ int32_t host_next(char *p, size_t n) {
         return 1;
       }
     }
+    if (fds[5].revents) {
+      uint64_t times;
+      /* Reading fails with ECANCELED after a clock change. Both mean look again. */
+      ssize_t ignored = read(alarm_fd, &times, sizeof times);
+      (void)ignored;
+      host_alarm(0);
+      p[0] = 'T';
+      return 1;
+    }
     int provider_closed = fds[2].revents && !receive(reader, incoming, n);
     if (fds[2].revents && !provider_closed &&
         memchr(incoming->str, '\n', incoming->len))
@@ -274,6 +339,8 @@ int main(void) {
   sigaddset(&signals, SIGTERM);
   if (sigprocmask(SIG_BLOCK, &signals, NULL) ||
       (shutdown_fd = signalfd(-1, &signals, SFD_CLOEXEC)) < 0)
+    return 1;
+  if ((alarm_fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)) < 0)
     return 1;
   char *dir = g_build_filename(g_get_user_data_dir(), "bloody", NULL);
   workdir = g_build_filename(dir, "work", NULL);

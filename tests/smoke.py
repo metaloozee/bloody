@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import signal
 import socket
 import sqlite3
@@ -272,7 +274,7 @@ def provider(root):
             message = params["input"][0]["text"]
             if message.startswith("{"):
                 package = json.loads(message)
-                parts = [package.get("event") and "event", package.get("request"), package["userMessage"]]
+                parts = [package.get("scheduledTask") or package.get("event") and "event", package.get("request"), package["userMessage"]]
                 message, = filter(None, parts)
             ongoing[turn_id] = message
             if message == "disconnect":
@@ -308,9 +310,10 @@ def provider(root):
             if message == "chain" or chained:
                 (root / "chain").touch()
                 message = delegate("Link", "quick task")
-            if message.startswith(("delegate ", "ask ", "list ")):
+            if message.startswith(("delegate ", "ask ", "list ", "repeat ", "schedules ", "change ")):
                 word, _, arguments = message.partition(" ")
-                tool = {"delegate": "start_thread", "ask": "ask_bot", "list": "list_bots"}[word]
+                tool = {"delegate": "start_thread", "ask": "ask_bot", "list": "list_bots",
+                        "repeat": "schedule", "schedules": "list_schedules", "change": "change_schedule"}[word]
                 assert tool in [t["name"] for t in bind["dynamicTools"]]
                 call_id = f"call-{turn_id}"
                 calls[call_id] = (session, turn_id, message)
@@ -476,13 +479,14 @@ def bot_threads(root, env):
         assert side["permission"] == "AskMe" and side["model"] == MODELS[0]
         assert original_texts(side) == ["compare vendors", "Reply to compare vendors"]
         assert not side["history"][0]["mine"]
-        card = {"mine": False, "text": "Vendors", "thread": 2, "from": 0}
+        card = {"mine": False, "text": "Vendors", "thread": 2, "from": 0, "schedule": 0}
         assert card in main["history"] and main["history"][-1]["text"] == "Reply to event"
         assert not any(m["mine"] for m in main["history"][-2:])
         assert reports(root) == ["Vendors · completed\nReply to compare vendors"]
         binds = [r["params"] for r in requests(root) if r.get("method") == "thread/start"]
         names = [[t["name"] for t in b["dynamicTools"]] for b in binds]
-        assert names == [["start_thread", "list_bots", "ask_bot"], ["list_bots", "ask_bot"]]
+        assert names == [["start_thread", "list_bots", "ask_bot", "schedule", "list_schedules", "change_schedule"],
+                         ["list_bots", "ask_bot"]]
 
         reply(client, "what did it find")
         assert not json.loads(turn_inputs(root)[-1])["sideThreadResults"]
@@ -730,7 +734,7 @@ def version_one(root, env):
             assert [t["name"] for t in (chief, atlas, side)] == ["Bloody", "Atlas", "Vendors"]
             assert chief["memory"][0]["text"] == "Preferred name: Morgan"
             assert original_texts(side) == ["Compare vendors", "Atlas is cheaper"]
-            assert atlas["history"][1] == {"mine": False, "text": "Vendors", "thread": 3, "from": 0}
+            assert atlas["history"][1] == {"mine": False, "text": "Vendors", "thread": 3, "from": 0, "schedule": 0}
             assert side["owner"] == 0 and side["parent"] == 2 and side["session"] == "v1-side"
             assert atlas["decisions"] == [{"tool": "Command execution", "outcome": "approved"}]
         with sqlite3.connect(database) as db:
@@ -845,6 +849,152 @@ def notifications(root, env):
             client.command("answer", "decline", index=4, token=state["threads"][-1]["approval"])
             desktop.closed(third)
         assert len(desktop.shown()) == 4
+
+
+class Clock:
+    """Moves the service's clock. It looks again at the next event, or when an alarm goes off."""
+
+    def __init__(self, root, env):
+        self.file = root / "offset"
+        self.env = dict(env, BLOODY_CLOCK_OFFSET=str(self.file), TZ="Europe/Berlin")
+        self.offset = 0
+
+    def set(self, *local):
+        moment = datetime(*local, tzinfo=ZoneInfo("Europe/Berlin"))
+        self.file.write_text(str(round(moment.timestamp() - time.time())))
+
+
+def repeat(title, task, at, days=None):
+    return "repeat " + json.dumps(dict(title=title, task=task, time=at, **({"days": days} if days else {})))
+
+
+def runs(schedule):
+    return [(r["at"], r["outcome"]) for r in schedule["runs"]]
+
+
+def schedules(root, env):
+    clock = Clock(root, env)
+    clock.set(2027, 3, 1, 8, 0)  # A Monday.
+    with Notifications() as desktop, \
+            Service(root, dict(clock.env, DBUS_SESSION_BUS_ADDRESS=desktop.address)) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        main = reply(client, repeat("Morning review", "review the inbox", "09:00", ["Mon", "Tue", "Wed", "Thu", "Fri"]))
+        plan = main["schedules"][0]
+        assert (plan["minute"], plan["days"], plan["next_at"]) == (540, 31, "Mon 1 Mar, 09:00")
+        assert [m["text"] for m in main["history"] if m["schedule"]] == ["Morning review"]
+        assert "Weekdays at 09:00" in tool_texts(root)[-1]
+        for wrong in (repeat("Bad", "x", "25:00"), repeat("Bad", "x", "9"), repeat("Bad", "x", "09:00", ["Someday"]), repeat("", "x", "09:00")):
+            reply(client, wrong)
+            assert not requests(root)[-1].get("result", {}).get("success"), wrong
+        desktop.calls.clear()
+
+        # Due work runs by itself once, and says how the previous run ended.
+        def advance(*local):
+            clock.set(*local)
+            client.command("focus", "")
+            client.command("schedule", "look", id=1)
+
+        advance(2027, 3, 1, 9, 0, 1)
+        first = client.thread(0, "the first run", lambda t: runs(t["schedules"][0]) == [("Mon 1 Mar, 09:00", "Completed")])
+        assert first["schedules"][0]["next_at"] == "Tue 2 Mar, 09:00" and first["schedules"][0]["runs"][0]["result"] == "Reply to review the inbox"
+        assert desktop.expect(1, "Bloody", "Reply to review the inbox")
+        package = json.loads(turn_inputs(root)[-1])
+        assert package["scheduledTask"] == "review the inbox" and "lastRun" not in package and package["userMessage"] == ""
+        turns = len(turn_inputs(root))
+        advance(2027, 3, 1, 9, 30)
+        assert settle(client, root) == turns, "One due time ran twice"
+        advance(2027, 3, 2, 9, 0, 2)
+        client.thread(0, "the second run", lambda t: len(t["schedules"][0]["runs"]) == 2 and not t["busy"])
+        last = json.loads(turn_inputs(root)[-1])["lastRun"]
+        assert last["outcome"] == "Completed" and last["result"] == "Reply to review the inbox"
+
+        # A clock set back doesn't repeat a due time.
+        turns = len(turn_inputs(root))
+        advance(2027, 3, 2, 8, 0)
+        advance(2027, 3, 2, 9, 1)
+        assert settle(client, root) == turns, "A due time ran again after the clock went back"
+
+        # Only the user can add or resume one. A schedule can't make more of them.
+        reply(client, repeat("Spawner", repeat("Child", "x", "10:00"), "10:00"))
+        client.command("schedule", "run", id=2)
+        client.thread(0, "a refused schedule", lambda t: len(t["schedules"][1]["runs"]) == 1 and not t["busy"])
+        assert "Only the user" in tool_texts(root)[-1] and len(client.last["threads"][0]["schedules"]) == 2
+        reply(client, 'change {"id": 2, "state": "Stopped"}')
+        client.command("schedule", "resume", id=2)
+        client.command("schedule", "pause", id=1)
+        state = client.thread(0, "a paused schedule", lambda t: t["schedules"][0]["state"] == "Paused")
+        assert state["schedules"][1]["state"] == "Stopped"
+        reply(client, "schedules {}")
+        assert tool_texts(root)[-1].startswith("1. Morning review. Weekdays at 09:00, paused.") and "Spawner" not in tool_texts(root)[-1]
+
+        # Days that pass during a pause were not missed.
+        turns = len(turn_inputs(root))
+        advance(2027, 3, 4, 9, 0, 30)
+        assert settle(client, root) == turns
+        client.command("schedule", "resume", id=1)
+        state = client.thread(0, "a resumed schedule", lambda t: t["schedules"][0]["state"] == "Active" and t["schedules"][0]["next"])
+        assert state["schedules"][0]["next_at"] == "Fri 5 Mar, 09:00" and len(state["schedules"][0]["runs"]) == 2
+
+        # A busy bot finishes first. The alarm wakes the service without any other event.
+        reply(client, repeat("Handover", "gate nightly", "17:00"))
+        clock.set(2027, 3, 4, 16, 59, 58)
+        client.command("schedule", "look", id=1)
+        client.thread(0, "work started by the alarm", lambda t: t["busy"] and t["schedules"][2]["runs"], timeout=8)
+        (root / "release gate nightly").touch()
+        client.thread(0, "the alarm's work", lambda t: runs(t["schedules"][2]) == [("Thu 4 Mar, 17:00", "Completed")])
+
+
+def clock_and_sleep(root, env):
+    clock = Clock(root, env)
+    clock.set(2027, 3, 26, 8, 0)  # The Friday before daylight saving time.
+    with Service(root, clock.env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        reply(client, repeat("Backup", "wait restart", "02:30"))
+        client.command("schedule", "run", id=1)
+        client.thread(0, "an unfinished run", lambda t: t["draft"] == "Draft")
+    # The service stops mid-run and stays off over the weekend.
+    clock.set(2027, 3, 29, 9, 0)
+    with Notifications() as desktop, \
+            Service(root, dict(clock.env, DBUS_SESSION_BUS_ADDRESS=desktop.address)) as service, service.connect() as client:
+        connected(client)
+        client.command("schedule", "look", id=1)
+        plan = client.thread(0, "missed runs", lambda t: len(t["schedules"][0]["runs"]) == 4)["schedules"][0]
+        # 02:30 doesn't exist on Sunday, so it moves an hour.
+        assert runs(plan) == [("Fri 26 Mar, 08:00", "Interrupted"), ("Sat 27 Mar, 02:30", "Missed"),
+                              ("Sun 28 Mar, 03:30", "Missed"), ("Mon 29 Mar, 02:30", "Missed")]
+        wait_for("news of missed work", lambda: ("Bloody, Backup", "Missed Mon 29 Mar, 02:30") in desktop.shown())
+        assert sum("Missed" in body for _, body in desktop.shown()) == 1
+        turns = len(turn_inputs(root))
+        assert settle(client, root) == turns, "Missed work ran without being asked"
+        client.command("schedule", "run", id=1)
+        client.thread(0, "a run by hand", lambda t: t["draft"] == "Draft")
+        assert json.loads(turn_inputs(root)[-1])["lastRun"]["outcome"] == "Missed"
+        client.command("stop")
+        stopped = client.thread(0, "a stopped run", lambda t: not t["busy"] and t["schedules"][0]["runs"][-1]["outcome"] != "Running")
+        assert stopped["schedules"][0]["runs"][-1]["outcome"] == "Interrupted"
+    # Starting shortly after the due time still counts.
+    clock.set(2027, 3, 30, 2, 50)
+    # Being signed out or offline at first doesn't lose the run.
+    account = (root / "account").read_text() if (root / "account").exists() else ACCOUNT
+    (root / "account").write_text("")
+    with Service(root, clock.env) as service, service.connect() as client:
+        client.wait("a refused connection", lambda w: not w["connected"] and "…" not in w["connection"])
+        (root / "account").write_text(account)
+        clock.set(2027, 3, 30, 2, 52)
+        client.command("schedule", "look", id=1)
+        late = client.thread(0, "a late run", lambda t: t["draft"] == "Draft")
+        assert late["schedules"][0]["runs"][-1]["at"] == "Tue 30 Mar, 02:30"
+        # 02:30 comes twice on the last Sunday of October. It counts once.
+        client.command("stop")
+        clock.set(2027, 11, 1, 12, 0)
+        client.command("schedule", "look", id=1)
+        autumn = client.thread(0, "autumn", lambda t: t["schedules"][0]["next_at"] == "Tue 2 Nov, 02:30")
+        assert [r["at"] for r in autumn["schedules"][0]["runs"]][-3:] == [
+            "Sat 30 Oct, 02:30", "Sun 31 Oct, 02:30", "Mon 1 Nov, 02:30"]
 
 
 def usage(root, env):
@@ -1072,7 +1222,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:

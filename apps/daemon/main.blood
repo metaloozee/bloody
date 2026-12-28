@@ -9,6 +9,13 @@ extern service Host {
     fn rpc(data: [u8]) = "host_rpc"
     fn notify(root: u64, thread: u64, focused: bool, title: [u8], text: [u8]) = "host_notify"
     fn withdraw(thread: u64) = "host_withdraw"
+    /// Seconds since 1970.
+    fn now() -> u64 = "host_now"
+    /// The first local day and minute after a time. Zero if there is none.
+    fn due(after: u64, minute: u64, days: u64) -> u64 = "host_due"
+    fn stamp(at: u64, mut text: [u8]) -> i32 = "host_stamp"
+    /// Wakes the service at a time, also after sleep. Zero turns it off.
+    fn alarm(at: u64) = "host_alarm"
 }
 
 priv fn val(c: std.json.Cursor, key: str) -> str {
@@ -92,6 +99,8 @@ pub fn serve() -> i32 needs { Host } {
             continue
         } else if tag == 85 && val(c,"op") == "reconnect" {
             reconnect(mut w,mut runtime)
+        } else if tag == 85 && val(c,"op") == "schedule" {
+            schedule_command(mut w,mut runtime,c)
         } else if tag == 85 {
             handle(mut w,mut runtime,c) ?? ""
         } else if tag == 80 {
@@ -104,6 +113,8 @@ pub fn serve() -> i32 needs { Host } {
         apply_settings(mut w)
         tell_news(w,runtime,seen)
         append(mut rpc,report_back(mut w,mut runtime))
+        for i in 0..w.threads.len() { bots.settle_schedule(mut w,i) }
+        append(mut rpc,tick(mut w,mut runtime))
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }
         let transient = tag == 80 && val(c,"method").ends_with("/delta")
