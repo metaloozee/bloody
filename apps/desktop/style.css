@@ -104,8 +104,6 @@ button.portrait { padding: 0; border-radius: 12px; }
 .segments { padding: 4px; border-radius: 12px; background-color: @ground; }
 .segments button { padding: 0 4px; }
 .segments button:hover { background-color: transparent; }
-.sidebar .segments { background-color: @surface; }
-.sidebar .segments button:checked { background-color: @ground; }
 .segments button:checked { background-color: @surface; font-weight: 600; }
 .composer { padding: 4px; border-radius: 12px; background-color: @surface; }
 .composer textview, .composer .placeholder { font-size: 16px; }
@@ -122,8 +120,14 @@ entry, .field {
 }
 entry:focus { border-color: @ink; }
 menu, .menu { padding: 4px; border: 1px solid @surface; background-color: @ground; color: @ink; }
-menuitem { padding: 4px 8px; border-radius: 8px; color: @ink; }
+/* Round corners need a desktop that blends windows. */
+window.popup.csd { background-color: transparent; }
+.csd menu { border-radius: 12px; }
+.popup decoration { margin: 0; box-shadow: none; }
+menuitem { min-height: 24px; padding: 4px 12px; border-radius: 8px; color: @ink; }
 menuitem:hover { background-color: @surface; }
+menuitem radio { min-width: 16px; min-height: 16px; margin-right: 16px; border: none; background-color: transparent; color: @ink; -gtk-icon-source: none; }
+menuitem radio:checked { -gtk-icon-source: -gtk-icontheme("bloody-check-symbolic"); }
 tooltip { border-radius: 8px; background-color: @ink; }
 tooltip * { background-color: transparent; color: @ground; }
 scrollbar, scrollbar trough { border: none; background-color: transparent; }

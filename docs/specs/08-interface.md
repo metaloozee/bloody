@@ -6,7 +6,7 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 
 | Region | Contents |
 | --- | --- |
-| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, working dots and unread count, Bloody first. **New bot**, **Usage** and the appearance switch stay at the bottom. |
+| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, working dots and unread count, Bloody first. **New bot**, **Usage** and **Appearance** stay at the bottom. |
 | Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. The bot’s portrait and the sidebar toggle join it when the sidebar is hidden. |
 | Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the terminal takes its place while open. |
 
@@ -20,7 +20,7 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 
 - **Frame.** There is no separate title bar. Every header moves the window when dragged, maximizes it on a double click and opens the window menu on a right click. The window buttons sit in the header at the window’s edge, on the side and in the order the desktop sets.
 - **Opening.** The window appears once the workspace is loaded, usually within half a second, at its last size. After 1.5 seconds it opens anyway and says what it is waiting for. A second launch raises the open window.
-- **Appearance.** Light, Dark or System. System follows the desktop’s color scheme while the window is open. Desktops that don’t report one use their GTK theme.
+- **Appearance.** A menu above its row offers Light, Dark and System. It opens and closes without animation. System follows the desktop’s color scheme while the window is open. Desktops that don’t report one use their GTK theme.
 - **Preferences.** Appearance and size are in `$XDG_CONFIG_HOME/bloody/window.ini`. They belong to the computer, not to the workspace.
 
 ## Scale

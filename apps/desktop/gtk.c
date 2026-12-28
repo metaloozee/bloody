@@ -2291,15 +2291,20 @@ static int connect_service(void) {
   }
   return -1;
 }
-static void sidebar_link(Widget *parent, const char *icon, const char *text, GCallback cb) {
-  Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
+static Widget *sidebar_row(Widget *w, const char *icon, const char *text) {
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
   Widget *image = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON);
   gtk_widget_set_size_request(image, 32, 32);
   add(line, image, 0);
   add(line, label(text, "label"), 0);
   gtk_container_add(GTK_CONTAINER(w), line);
-  g_signal_connect(w, "clicked", cb, NULL);
   style(w, "row");
+  return line;
+}
+static void sidebar_link(Widget *parent, const char *icon, const char *text, GCallback cb) {
+  Widget *w = gtk_button_new();
+  sidebar_row(w, icon, text);
+  g_signal_connect(w, "clicked", cb, NULL);
   add(parent, w, 0);
 }
 static enum { SYSTEM, LIGHT, DARK } appearance;
@@ -2401,34 +2406,42 @@ static void save_preferences(void) {
   g_mkdir_with_parents(folder, 0700);
   g_key_file_save_to_file(preferences, path, NULL);
 }
-static void pick_appearance(GtkToggleButton *w, void *choice) {
-  if (!gtk_toggle_button_get_active(w))
+static void pick_appearance(GtkCheckMenuItem *w, void *choice) {
+  if (!gtk_check_menu_item_get_active(w))
     return;
   appearance = GPOINTER_TO_UINT(choice);
   g_key_file_set_string(preferences, "window", "appearance", appearances[appearance]);
   save_preferences();
   load_style();
 }
-static Widget *appearance_switch(void) {
-  static const struct { guint value; const char *icon, *name; } choices[] = {
-      {LIGHT, "bloody-light-symbolic", "Light"},
-      {DARK, "bloody-dark-symbolic", "Dark"},
-      {SYSTEM, "bloody-system-symbolic", "System"}};
-  Widget *group = box(GTK_ORIENTATION_HORIZONTAL, 0), *first = NULL;
-  style(group, "segments");
-  accessible_name(group, "Appearance");
+static void fit_menu(Widget *w, GtkAllocation *row, Widget *menu) {
+  gtk_widget_set_size_request(menu, row->width, -1);
+}
+static void appearance_menu(Widget *parent) {
+  static const struct { guint value; const char *name; } choices[] = {
+      {LIGHT, "Light"}, {DARK, "Dark"}, {SYSTEM, "System"}};
+  Widget *w = gtk_menu_button_new(), *menu = gtk_menu_new(), *first = NULL;
+  Widget *line = sidebar_row(w, "bloody-appearance-symbolic", "Appearance");
+  gtk_box_pack_end(GTK_BOX(line), gtk_image_new_from_icon_name("bloody-up-symbolic", GTK_ICON_SIZE_BUTTON),
+                   FALSE, FALSE, 0);
+  gtk_menu_button_set_direction(GTK_MENU_BUTTON(w), GTK_ARROW_UP);
   for (guint i = 0; i < G_N_ELEMENTS(choices); i++) {
-    Widget *w = gtk_radio_button_new_from_widget(first ? GTK_RADIO_BUTTON(first) : NULL);
-    first = first ? first : w;
-    gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(w), FALSE);
-    gtk_container_add(GTK_CONTAINER(w), gtk_image_new_from_icon_name(choices[i].icon, GTK_ICON_SIZE_BUTTON));
-    accessible_name(w, choices[i].name);
-    gtk_widget_set_tooltip_text(w, choices[i].name);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w), choices[i].value == appearance);
-    g_signal_connect(w, "toggled", G_CALLBACK(pick_appearance), GUINT_TO_POINTER(choices[i].value));
-    add(group, w, 1);
+    Widget *item = gtk_radio_menu_item_new_with_label_from_widget(
+        first ? GTK_RADIO_MENU_ITEM(first) : NULL, choices[i].name);
+    first = first ? first : item;
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+    if (choices[i].value == appearance)
+      gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), TRUE);
   }
-  return group;
+  g_autoptr(GList) items = gtk_container_get_children(GTK_CONTAINER(menu));
+  guint at = 0;
+  for (GList *l = items; l; l = l->next)
+    g_signal_connect(l->data, "toggled", G_CALLBACK(pick_appearance), GUINT_TO_POINTER(choices[at++].value));
+  gtk_widget_show_all(menu);
+  gtk_menu_button_set_popup(GTK_MENU_BUTTON(w), menu);
+  g_object_set(menu, "rect-anchor-dy", -4, NULL);
+  g_signal_connect(w, "size-allocate", G_CALLBACK(fit_menu), menu);
+  add(parent, w, 0);
 }
 /* Geist ships with the window, so it looks the same whatever fonts are installed.
    GTK already loads fontconfig, so look the call up instead of linking it again. */
@@ -2571,8 +2584,8 @@ int main(int argc, char **argv) {
   Widget *links = box(GTK_ORIENTATION_VERTICAL, 4);
   sidebar_link(links, "bloody-add-symbolic", "New bot", G_CALLBACK(new_bot));
   sidebar_link(links, "bloody-usage-symbolic", "Usage", G_CALLBACK(show_usage));
+  appearance_menu(links);
   add(list, links, 0);
-  add(list, appearance_switch(), 0);
   views = box(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_box_set_homogeneous(GTK_BOX(views), TRUE);
   build_viewer();

@@ -23,12 +23,10 @@
     <file alias="icons/scalable/actions/bloody-stop-symbolic.svg">icons/bloody-stop-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-up-symbolic.svg">icons/bloody-up-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-usage-symbolic.svg">icons/bloody-usage-symbolic.svg</file>
-    <file alias="icons/scalable/actions/bloody-dark-symbolic.svg">icons/bloody-dark-symbolic.svg</file>
-    <file alias="icons/scalable/actions/bloody-light-symbolic.svg">icons/bloody-light-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-appearance-symbolic.svg">icons/bloody-appearance-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-maximize-symbolic.svg">icons/bloody-maximize-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-minimize-symbolic.svg">icons/bloody-minimize-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-restore-symbolic.svg">icons/bloody-restore-symbolic.svg</file>
-    <file alias="icons/scalable/actions/bloody-system-symbolic.svg">icons/bloody-system-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-file-symbolic.svg">icons/bloody-file-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-terminal-symbolic.svg">icons/bloody-terminal-symbolic.svg</file>
   </gresource>

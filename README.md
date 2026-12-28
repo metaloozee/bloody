@@ -18,7 +18,7 @@ Then open **Bloody** from the application menu. Opening it again brings the open
 5. Ask a bot to do something every day or on certain weekdays at a set time. Open the schedule’s card to see its runs, pause it or stop it. [Schedules](docs/specs/06-schedules.md)
 6. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. A desktop notification tells you when a bot finishes, fails or needs a decision, and opens the right conversation. [Notifications](docs/specs/05-notifications.md) One desktop connection is active at a time.
 7. Click a file card to preview what a bot wrote. The terminal button beside a bot’s activity shows the commands it ran and their output. [Views](docs/specs/09-views.md)
-8. Switch between light, dark and your system’s setting at the bottom of the sidebar.
+8. Choose light, dark or your system’s setting under **Appearance** in the sidebar.
 
 ## Build and verify
 
