@@ -166,6 +166,9 @@ priv fn complete_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64, turn:
         if reply.is_empty() || !w.threads[i].approval.is_empty() {
             finish(mut w.threads[i],mut runtime.runs[i],"failed","Codex finished without a confirmed reply. Review activity before trying again.")
         } else {
+            if on_task(w.threads[i]) {
+                w.threads[owner_of(w,i)].shared.push("\n${w.threads[i].name}\n$reply")
+            }
             w.threads[i].history.push(bots.Message { mine: false, text: move reply })
             finish(mut w.threads[i],mut runtime.runs[i],"completed","")
         }
@@ -244,6 +247,7 @@ priv fn turn_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.j
         return ""
     }
     if val(p,"turnId") != w.threads[i].turn { return if token.is_empty() { "" } else { deny_request(method,token) } }
+    if method == "item/tool/call" { return side_task(mut w,mut runtime,i,p,token) }
     if !token.is_empty() {
         return approval(mut w,mut runtime,i,p,method,token)
     }

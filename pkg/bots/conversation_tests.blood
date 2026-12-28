@@ -108,3 +108,18 @@ test "legacy onboarding migrates once and a forgotten welcome answer stays forgo
     assert reopened.threads[0].memory.len() == 1
     assert memory_context(reopened,0,"Hello").contains("Editorial calendar")
 }
+
+test "a side thread leaves a card in its parent and shares the owner's settings" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Scout", instructions: "Research", permission: .AskMe, model: "test" })
+    let side = open_side(mut w,1,"Vendors")
+    assert side == 2
+    assert w.threads[side].parent == 2 && w.threads[side].instructions == "Research"
+    assert w.threads[side].permission == .AskMe && w.threads[side].model == "test"
+    let restored = std.json.decode<Workspace>(std.json.encode(w))?
+    let card = restored.threads[1].history[0]
+    assert card.text == "Vendors" && !card.mine && card.thread == 3
+    assert brief(restored,1).contains("start_thread") && !brief(restored,2).contains("start_thread")
+    let older = std.json.decode<Message>("{\"mine\":true,\"text\":\"Hi\"}")?
+    assert older.thread == 0
+}

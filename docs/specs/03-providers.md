@@ -12,6 +12,8 @@ Bloody launches the installed Codex app server over stdio, binds to the verified
 
 The bot and its side threads use the same model and permissions. The service requests the selected model and execution permissions for every dispatched turn. Confirming a settings change during active work suspends dispatch in those conversations and requests interruption. The effective choice updates once the affected work has stopped. Conversations with a provider session then require confirmation to start fresh.
 
+Bloody gives each bot’s main session one tool of its own, `start_thread`, through the app server’s experimental `dynamicTools` field. It takes a title and a self-contained task. The service opens a side thread with the bot’s own model and permissions, adds its card to the conversation and starts the task. The result reaches the bot with the next message in the main thread. Up to four side threads per bot can be running when it asks for another. Sessions created before this tool existed gain it after a fresh session.
+
 Bloody can display command, network, file-change, temporary permission and simple approve-or-deny tool requests. Each displayed decision is scoped to the current turn. Requests that Bloody cannot safely present are denied or rejected by the service.
 
 ## Sessions and recovery

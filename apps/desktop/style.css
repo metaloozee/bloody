@@ -31,13 +31,10 @@ button.icon { min-width: 24px; padding: 4px; }
 
 .sidebar { padding: 8px 8px 16px; background-color: @ground; border-right: 1px solid @surface; }
 .row { padding: 4px 8px; }
-.row.thread { padding-left: 48px; }
-entry.thread { padding: 4px 8px; margin-left: 40px; }
 .dot { min-width: 4px; min-height: 4px; border-radius: 4px; background-color: @ink; animation: dot 1.2s ease-in-out infinite; }
 .dot:nth-child(2) { animation-delay: 0.15s; }
 .dot:nth-child(3) { animation-delay: 0.3s; }
 @keyframes dot { 0% { opacity: 0.3; } 30% { opacity: 1; } 60% { opacity: 0.3; } 100% { opacity: 0.3; } }
-.row.quiet { color: @muted; }
 .count {
   min-width: 12px;
   padding: 0 4px;
@@ -60,6 +57,9 @@ entry.thread { padding: 4px 8px; margin-left: 40px; }
 .mine { background-color: @accent; color: @on_accent; }
 .mine selection { background-color: @on_accent; color: @accent; }
 .theirs { background-color: @surface; }
+
+button.thread { padding: 12px; border-color: @surface; border-radius: 12px; }
+button.thread.selected { border-color: @ink; }
 
 .block { padding: 12px; border-radius: 12px; background-color: @surface; }
 .command { font-family: monospace; }

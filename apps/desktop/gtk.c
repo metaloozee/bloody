@@ -42,12 +42,11 @@ typedef struct {
 } Memory;
 
 static Panel panels[2], *current;
-static Widget *new_thread, *thread_name;
-static Widget *window, *stage, *sidebar, *views, *bots, *threads, *thread_list,
+static Widget *window, *stage, *sidebar, *views, *bots,
     *service_notice;
-static guint selected, side, rendered_selected, side_count, bot_count,
+static guint selected, side, rendered_selected, bot_count,
     memory_count, memory_reserved;
-static GPtrArray *models, *bot_rows, *side_rows, *memories;
+static GPtrArray *models, *bot_rows, *memories;
 static GHashTable *conversations;
 static GList *sheets;
 static Widget *memory_list, *memory_add;
@@ -236,6 +235,13 @@ static gboolean submit(const char *op, guint i, const char *text,
     json_object_object_add(o, "model", json_object_new_string(text));
   return send_request(o);
 }
+static void set_column(Panel *p, int margin) {
+  Widget *column[] = {p->list, p->dock};
+  for (guint i = 0; i < G_N_ELEMENTS(column); i++) {
+    gtk_widget_set_margin_start(column[i], margin);
+    gtk_widget_set_margin_end(column[i], margin);
+  }
+}
 static void update_layout(void) {
   int width = gtk_widget_get_allocated_width(window);
   gboolean narrow = width < NARROW;
@@ -246,6 +252,10 @@ static void update_layout(void) {
   gtk_widget_set_visible(sidebar, open);
   gtk_widget_set_visible(views, !(narrow && open));
   gtk_widget_set_visible(panels[0].box, !(narrow && has_side));
+  if (has_side != gtk_widget_get_visible(panels[1].box))
+    /* Centring margins measured for one pane would push the window wider with two. */
+    for (guint i = 0; i < G_N_ELEMENTS(panels); i++)
+      set_column(&panels[i], 16);
   gtk_widget_set_visible(panels[1].box, has_side);
   gtk_widget_set_visible(panels[0].avatar, !open);
 }
@@ -264,19 +274,9 @@ static void leave_sidebar(void) {
   if (sidebar_choice == SIDEBAR_OPEN)
     sidebar_choice = SIDEBAR_AUTO;
 }
-/* A new thread is named in place: the row turns into an entry until Enter or Escape. */
-static void name_thread(gboolean naming) {
-  gtk_entry_set_text(GTK_ENTRY(thread_name), "");
-  gtk_widget_set_visible(thread_name, naming);
-  gtk_widget_set_visible(new_thread, !naming);
-  if (naming)
-    gtk_widget_grab_focus(thread_name);
-}
 static void switch_bot(Widget *w, void *id) {
   guint next = GPOINTER_TO_UINT(id);
   leave_sidebar();
-  if (selected != next)
-    name_thread(FALSE);
   if (selected != next || gtk_widget_get_allocated_width(window) < NARROW) {
     selected = next;
     side = 0;
@@ -542,30 +542,6 @@ static void new_bot(Widget *w, void *unused) {
     submit("new", selected, gtk_entry_get_text(GTK_ENTRY(name)), "role", instructions);
   }
   free_sheet(sheet);
-}
-static void start_thread(Widget *w, void *unused) {
-  if (ready)
-    name_thread(TRUE);
-}
-static void create_thread(GtkEntry *entry, gpointer unused) {
-  const char *name = gtk_entry_get_text(entry);
-  if (!ready || !has_text(name) || !submit("side", selected, name, "role", ""))
-    return;
-  name_thread(FALSE);
-  leave_sidebar();
-  update_layout();
-}
-static gboolean thread_key(Widget *w, GdkEventKey *key, gpointer unused) {
-  if (key->keyval != GDK_KEY_Escape)
-    return FALSE;
-  name_thread(FALSE);
-  gtk_widget_grab_focus(new_thread);
-  return TRUE;
-}
-static gboolean thread_blur(Widget *w, GdkEvent *event, gpointer unused) {
-  if (!has_text(gtk_entry_get_text(GTK_ENTRY(w))))
-    name_thread(FALSE);
-  return FALSE;
 }
 static Widget *detail_scroll(Widget *child, int height) {
   Widget *w = gtk_scrolled_window_new(NULL, NULL);
@@ -901,11 +877,7 @@ static gboolean align_column(gpointer data) {
   Panel *p = data;
   p->align_id = 0;
   int margin = MAX(16, (gtk_widget_get_allocated_width(p->box) - COLUMN) / 2);
-  Widget *column[] = {p->list, p->dock};
-  for (guint i = 0; i < G_N_ELEMENTS(column); i++) {
-    gtk_widget_set_margin_start(column[i], margin);
-    gtk_widget_set_margin_end(column[i], margin);
-  }
+  set_column(p, margin);
   fit_details(p);
   return G_SOURCE_REMOVE;
 }
@@ -1075,13 +1047,10 @@ void window_begin(const char *user, size_t n, const char *status, size_t sn,
     memory_changed = TRUE;
   memory_reserved = reserved;
   if (rendered_selected != selected) {
-    clear(thread_list);
-    g_ptr_array_set_size(side_rows, 0);
     rendered_selected = selected;
     memory_changed = TRUE;
   }
   bot_count = 0;
-  side_count = 0;
   memory_count = 0;
   workspace_active = FALSE;
   GHashTableIter it;
@@ -1117,18 +1086,14 @@ void window_observe(uint64_t index, uint64_t parent, uint64_t replies,
   }
   chat->messages = messages;
 }
-static Row *new_row(Widget *parent, GCallback cb, guint i, gboolean thread) {
+static Row *new_row(Widget *parent, GCallback cb, guint i) {
   Row *row = g_new0(Row, 1);
   Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
   row->button = gtk_button_new();
   style(row->button, "row");
-  if (thread) {
-    style(row->button, "thread");
-  } else {
-    Widget *face = gtk_image_new();
-    set_face(face, i, 32);
-    add(line, face, 0);
-  }
+  Widget *face = gtk_image_new();
+  set_face(face, i, 32);
+  add(line, face, 0);
   row->name = label("", "label");
   gtk_label_set_xalign(GTK_LABEL(row->name), 0);
   gtk_label_set_ellipsize(GTK_LABEL(row->name), PANGO_ELLIPSIZE_END);
@@ -1144,19 +1109,26 @@ static Row *new_row(Widget *parent, GCallback cb, guint i, gboolean thread) {
   gtk_widget_show_all(row->button);
   return row;
 }
+static void set_class(Widget *w, const char *name, gboolean on) {
+  GtkStyleContext *context = gtk_widget_get_style_context(w);
+  if (on)
+    gtk_style_context_add_class(context, name);
+  else
+    gtk_style_context_remove_class(context, name);
+}
+static void set_count(Widget *w, guint64 count) {
+  g_autofree char *text = count > 99 ? g_strdup("99+")
+                                     : g_strdup_printf("%" G_GUINT64_FORMAT, count);
+  set(w, text, strlen(text));
+  gtk_widget_set_visible(w, count > 0);
+}
 static void set_row(Row *row, const char *name, size_t n, gboolean busy,
                     guint64 unread, gboolean active) {
   g_autofree char *title = g_strndup(name, n);
   set(row->name, title, strlen(title));
   gtk_widget_set_visible(row->busy, busy);
-  g_autofree char *badge = unread > 99 ? g_strdup("99+") : g_strdup_printf("%" G_GUINT64_FORMAT, unread);
-  set(row->unread, badge, strlen(badge));
-  gtk_widget_set_visible(row->unread, unread > 0);
-  GtkStyleContext *context = gtk_widget_get_style_context(row->button);
-  if (active)
-    gtk_style_context_add_class(context, "selected");
-  else
-    gtk_style_context_remove_class(context, "selected");
+  set_count(row->unread, unread);
+  set_class(row->button, "selected", active);
   GString *hint = g_string_new(title);
   if (busy)
     g_string_append(hint, ", working");
@@ -1168,24 +1140,12 @@ static void set_row(Row *row, const char *name, size_t n, gboolean busy,
 }
 void window_bot(uint64_t i, const char *name, size_t n, bool busy,
                 bool active) {
-  static guint threads_after = G_MAXUINT;
   guint slot = bot_count++;
   if (slot == bot_rows->len)
-    g_ptr_array_add(bot_rows, new_row(bots, G_CALLBACK(switch_bot), i, FALSE));
+    g_ptr_array_add(bot_rows, new_row(bots, G_CALLBACK(switch_bot), i));
   Conversation *chat = conversation(i);
   set_row(g_ptr_array_index(bot_rows, slot), name, n, busy,
           chat->unread + (active ? 0 : chat->unread_in_sides), active);
-  if (active && threads_after != slot) {
-    threads_after = slot;
-    gtk_box_reorder_child(GTK_BOX(bots), threads, slot + 1);
-  }
-}
-void window_side(uint64_t i, const char *name, size_t n, bool busy) {
-  guint slot = side_count++;
-  if (slot == side_rows->len)
-    g_ptr_array_add(side_rows, new_row(thread_list, G_CALLBACK(switch_side), i, TRUE));
-  set_row(g_ptr_array_index(side_rows, slot), name, n, busy,
-          conversation(i)->unread, side == i);
 }
 void window_model(const char *name, size_t n) {
   g_ptr_array_add(models, g_strndup(name, n));
@@ -1254,34 +1214,102 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
       GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(p->send))),
       busy ? "bloody-stop-symbolic" : "bloody-send-symbolic", GTK_ICON_SIZE_BUTTON);
 }
+/* Messages and cards share the column. A slot is rebuilt only when its kind changes. */
+static Widget *slot(Panel *p, gboolean card, Widget *(*build)(void)) {
+  guint at = p->rendered++;
+  Widget *w = at < p->bubbles->len ? g_ptr_array_index(p->bubbles, at) : NULL;
+  if (w && GTK_IS_BUTTON(w) == card)
+    return w;
+  if (w)
+    gtk_widget_destroy(w);
+  w = build();
+  add(p->list, w, 0);
+  gtk_box_reorder_child(GTK_BOX(p->list), w, at);
+  if (at < p->bubbles->len)
+    g_ptr_array_index(p->bubbles, at) = w;
+  else
+    g_ptr_array_add(p->bubbles, w);
+  return w;
+}
+static void place(Panel *p, Widget *w, gboolean mine) {
+  gtk_widget_set_margin_top(w, p->rendered > 1 && p->mine != mine ? 12 : 0);
+  p->mine = mine;
+}
+static Widget *new_bubble(void) {
+  Widget *l = label("", "bubble");
+  gtk_label_set_selectable(GTK_LABEL(l), TRUE);
+  gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
+  gtk_label_set_line_wrap_mode(GTK_LABEL(l), PANGO_WRAP_WORD_CHAR);
+  gtk_label_set_max_width_chars(GTK_LABEL(l), 64);
+  gtk_label_set_xalign(GTK_LABEL(l), 0);
+  gtk_widget_show(l);
+  return l;
+}
+static void open_card(Widget *w, void *unused) {
+  switch_side(w, g_object_get_data(G_OBJECT(w), "thread"));
+}
+static Widget *new_card(void) {
+  Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
+  Widget *text = box(GTK_ORIENTATION_VERTICAL, 4), *state = box(GTK_ORIENTATION_HORIZONTAL, 8);
+  Widget *title = label("", "title"), *detail = label("", "muted");
+  Widget *busy = dots(), *unread = label("", "count");
+  Widget *labels[] = {title, detail};
+  for (guint i = 0; i < G_N_ELEMENTS(labels); i++) {
+    gtk_label_set_xalign(GTK_LABEL(labels[i]), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(labels[i]), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(labels[i]), 1);
+  }
+  gtk_label_set_single_line_mode(GTK_LABEL(detail), TRUE);
+  gtk_widget_set_valign(unread, GTK_ALIGN_CENTER);
+  add(state, busy, 0);
+  add(state, detail, 1);
+  add(text, title, 0);
+  add(text, state, 0);
+  gtk_widget_set_valign(text, GTK_ALIGN_CENTER);
+  add(line, text, 1);
+  add(line, unread, 0);
+  add(line, gtk_image_new_from_icon_name("bloody-next-symbolic", GTK_ICON_SIZE_BUTTON), 0);
+  gtk_container_add(GTK_CONTAINER(w), line);
+  style(w, "thread");
+  gtk_widget_set_halign(w, GTK_ALIGN_START);
+  gtk_widget_set_size_request(w, 320, -1);
+  g_object_set_data(G_OBJECT(w), "title", title);
+  g_object_set_data(G_OBJECT(w), "detail", detail);
+  g_object_set_data(G_OBJECT(w), "state", state);
+  g_object_set_data(G_OBJECT(w), "busy", busy);
+  g_object_set_data(G_OBJECT(w), "unread", unread);
+  g_signal_connect(w, "clicked", G_CALLBACK(open_card), NULL);
+  gtk_widget_show_all(w);
+  return w;
+}
+void window_card(uint64_t i, const char *title, size_t tn, const char *detail,
+                 size_t dn, bool busy, bool waiting, bool open) {
+  Panel *p = current;
+  Widget *w = slot(p, TRUE, new_card);
+  g_object_set_data(G_OBJECT(w), "thread", GUINT_TO_POINTER((guint)i));
+  g_autofree char *line = g_strndup(detail, dn);
+  g_strdelimit(line, "\r\n\t", ' ');
+  set(g_object_get_data(G_OBJECT(w), "title"), title, tn);
+  set(g_object_get_data(G_OBJECT(w), "detail"), line, strlen(line));
+  gtk_widget_set_visible(g_object_get_data(G_OBJECT(w), "busy"), busy);
+  gtk_widget_set_visible(g_object_get_data(G_OBJECT(w), "state"), busy || *line);
+  set_count(g_object_get_data(G_OBJECT(w), "unread"), conversation(i)->unread);
+  set_class(w, "selected", open);
+  set_class(g_object_get_data(G_OBJECT(w), "detail"), "muted", !waiting);
+  g_autofree char *spoken = g_strdup_printf("Thread, %.*s, %s", (int)tn, title, line);
+  accessible_name(w, spoken);
+  place(p, w, FALSE);
+}
 void window_message(bool mine, const char *s, size_t n) {
   Panel *p = current;
-  guint slot = p->rendered++;
-  Widget *l;
-  if (slot < p->bubbles->len) {
-    l = g_ptr_array_index(p->bubbles, slot);
-  } else {
-    l = label("", mine ? "mine" : "theirs");
-    gtk_label_set_selectable(GTK_LABEL(l), TRUE);
-    gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
-    gtk_label_set_line_wrap_mode(GTK_LABEL(l), PANGO_WRAP_WORD_CHAR);
-    gtk_label_set_max_width_chars(GTK_LABEL(l), 64);
-    gtk_label_set_xalign(GTK_LABEL(l), 0);
-    add(p->list, l, 0);
-    gtk_widget_show(l);
-    g_ptr_array_add(p->bubbles, l);
-  }
+  Widget *l = slot(p, FALSE, new_bubble);
   set(l, s, n);
-  GtkStyleContext *context = gtk_widget_get_style_context(l);
-  if (!gtk_style_context_has_class(context, mine ? "mine" : "theirs")) {
-    gtk_style_context_remove_class(context, mine ? "theirs" : "mine");
-    style(l, mine ? "mine" : "theirs");
-  }
+  set_class(l, "mine", mine);
+  set_class(l, "theirs", !mine);
   gtk_widget_set_halign(l, mine ? GTK_ALIGN_END : GTK_ALIGN_START);
   gtk_widget_set_margin_start(l, mine ? 48 : 0);
   gtk_widget_set_margin_end(l, mine ? 0 : 48);
-  gtk_widget_set_margin_top(l, slot && p->mine != mine ? 12 : 0);
-  p->mine = mine;
+  place(p, l, mine);
 }
 void window_activity(const char *activity, size_t n, const char *status,
                      size_t sn, const char *work_state, size_t wn,
@@ -1443,7 +1471,6 @@ int main(int argc, char **argv) {
   conversations = g_hash_table_new(g_direct_hash, g_direct_equal);
   models = g_ptr_array_new_with_free_func(g_free);
   bot_rows = g_ptr_array_new_with_free_func(g_free);
-  side_rows = g_ptr_array_new_with_free_func(g_free);
   memories = g_ptr_array_new_with_free_func(free_memory);
   connection = g_strdup("Connecting…");
   account = g_strdup("");
@@ -1482,19 +1509,6 @@ int main(int argc, char **argv) {
                                  GTK_POLICY_AUTOMATIC);
   gtk_container_add(GTK_CONTAINER(sc), bots);
   add(sidebar, sc, 1);
-  threads = box(GTK_ORIENTATION_VERTICAL, 4);
-  thread_list = box(GTK_ORIENTATION_VERTICAL, 4);
-  add(threads, thread_list, 0);
-  new_thread = button("New thread", G_CALLBACK(start_thread), NULL);
-  thread_name = gtk_entry_new();
-  gtk_entry_set_max_length(GTK_ENTRY(thread_name), 48);
-  gtk_entry_set_placeholder_text(GTK_ENTRY(thread_name), "New thread");
-  accessible_name(thread_name, "New thread");
-  style(thread_name, "thread");
-  gtk_widget_set_no_show_all(thread_name, TRUE);
-  g_signal_connect(thread_name, "activate", G_CALLBACK(create_thread), NULL);
-  g_signal_connect(thread_name, "key-press-event", G_CALLBACK(thread_key), NULL);
-  g_signal_connect(thread_name, "focus-out-event", G_CALLBACK(thread_blur), NULL);
   Widget *bot = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
   Widget *plus = gtk_image_new_from_icon_name("bloody-add-symbolic", GTK_ICON_SIZE_BUTTON);
   gtk_widget_set_size_request(plus, 32, 32);
@@ -1502,14 +1516,7 @@ int main(int argc, char **argv) {
   add(line, label("New bot", "label"), 0);
   gtk_container_add(GTK_CONTAINER(bot), line);
   g_signal_connect(bot, "clicked", G_CALLBACK(new_bot), NULL);
-  gtk_label_set_xalign(GTK_LABEL(gtk_bin_get_child(GTK_BIN(new_thread))), 0);
-  style(new_thread, "row");
-  style(new_thread, "thread");
-  style(new_thread, "quiet");
   style(bot, "row");
-  add(threads, new_thread, 0);
-  add(threads, thread_name, 0);
-  add(bots, threads, 0);
   add(sidebar, bot, 0);
   views = box(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_box_set_homogeneous(GTK_BOX(views), TRUE);

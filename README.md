@@ -12,7 +12,7 @@ make build
 
 1. Answer the chief’s two introductory questions. They cover what to call you, what you do and what you want the chief to take care of.
 2. Select **Choose model** and review the bot’s model and permission mode. New bots start with **Approve for me**. [Permission modes](docs/specs/03-providers.md#permissions)
-3. Press Enter to send a task or Shift+Enter for a new line. Use **New bot** for a specialist with its own instructions and preferences. **New thread**, listed under the open bot, starts a separate conversation with it. **Share result** copies the side thread’s latest completed reply into the main conversation.
+3. Press Enter to send a task or Shift+Enter for a new line. Use **New bot** for a specialist with its own instructions and preferences. When a request splits into separate work, the bot starts a thread and shows it as a card in the conversation. Click the card to open the thread beside it. **Share result** copies the side thread’s latest completed reply into the main conversation.
 4. Use the settings button at the top of a conversation, then **Memory**, to add or forget the selected bot’s preferences. [Saved memory](docs/specs/07-memory.md)
 5. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. One desktop connection is active at a time.
 

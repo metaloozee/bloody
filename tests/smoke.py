@@ -142,6 +142,8 @@ def provider(root):
     bindings = {}
     ongoing = {}
     approvals = {}
+    calls = {}
+    experimental = False
     output_lock = threading.Lock()
 
     def emit(**fields):
@@ -185,6 +187,7 @@ def provider(root):
         method = req.get("method")
         params = req.get("params", {})
         if method == "initialize":
+            experimental = params.get("capabilities", {}).get("experimentalApi", False)
             result(req, userAgent="codex/mock", codexHome=str(root),
                    platformFamily="unix", platformOs="linux")
         elif method == "initialized":
@@ -219,6 +222,7 @@ def provider(root):
             reviewer = params["approvalsReviewer"]
             if (root / "wrong-reviewer").exists():
                 reviewer = "auto_review" if reviewer == "user" else "user"
+            assert experimental or "dynamicTools" not in params
             bindings[session] = params
             result(req, model=params["model"], modelProvider="openai", cwd=cwd, sandbox=sandbox,
                    approvalPolicy=params["approvalPolicy"], approvalsReviewer=reviewer,
@@ -256,6 +260,15 @@ def provider(root):
                                  "startedAtMs": 1000, "command": "echo simulated", "cwd": os.getcwd(),
                                  "availableDecisions": ["accept", "decline", "cancel"]})
                 continue
+            if message.startswith("delegate "):
+                assert [t["name"] for t in bind["dynamicTools"]] == ["start_thread"]
+                call_id = f"call-{turn_id}"
+                calls[call_id] = (session, turn_id, message)
+                emit(id=call_id, method="item/tool/call",
+                     params={"threadId": session, "turnId": turn_id, "callId": call_id,
+                             "namespace": None, "tool": "start_thread",
+                             "arguments": json.loads(message.partition(" ")[2])})
+                continue
             finish(session, turn_id, f"Reply to {message}")
         elif method == "turn/interrupt":
             session = params["threadId"]
@@ -269,6 +282,10 @@ def provider(root):
         elif method is None and req["id"] in approvals:
             assert req["result"]["decision"] == "decline"
             approvals.pop(req["id"])
+        elif method is None and req["id"] in calls:
+            session, turn_id, message = calls.pop(req["id"])
+            assert req["result"]["contentItems"][0]["type"] == "inputText"
+            finish(session, turn_id, f"Reply to {message}")
         else:
             raise AssertionError(f"Unexpected provider method {method}")
 
@@ -361,6 +378,55 @@ def isolation(root, env):
         client.command("remember", "astronomy reference", index=1)
         added = client.thread(1, "new memory after restart", lambda t: len(t["memory"]) == 3)
         assert added["memory"][-1]["id"] > saved[-1]["id"]
+
+
+def bot_threads(root, env):
+    def delegate(title, task):
+        return "delegate " + json.dumps({"title": title, "task": task})
+
+    def tool_answers():
+        return [r["result"]["success"] for r in requests(root)
+                if str(r.get("id", "")).startswith("call-")]
+
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "AskMe")
+        client.command("send", delegate("Vendors", "compare vendors"))
+        done = client.wait("both conversations", lambda w: len(w["threads"]) == 2
+                           and all(t["state"] == "completed" for t in w["threads"]))
+        main, side = done["threads"]
+        assert side["name"] == "Vendors" and side["parent"] == 1
+        assert side["permission"] == "AskMe" and side["model"] == MODELS[0]
+        assert original_texts(side) == ["compare vendors", "Reply to compare vendors"]
+        assert not side["history"][0]["mine"]
+        card = main["history"][-2]
+        assert card == {"mine": False, "text": "Vendors", "thread": 2}
+        binds = [r["params"] for r in requests(root) if r.get("method") == "thread/start"]
+        assert "dynamicTools" in binds[0] and "dynamicTools" not in binds[1]
+
+        reply(client, "what did it find")
+        turns = [r["params"] for r in requests(root) if r.get("method") == "turn/start"]
+        context = json.loads(turns[-1]["input"][0]["text"])
+        assert context["sideThreadResults"].strip() == "Vendors\nReply to compare vendors"
+        reply(client, "and again")
+        last = [r["params"] for r in requests(root) if r.get("method") == "turn/start"][-1]
+        assert not json.loads(last["input"][0]["text"])["sideThreadResults"]
+
+        client.command("send", delegate("", "no title"))
+        client.thread(0, "a refused thread", lambda t: not t["busy"] and "no title" in t["history"][-1]["text"]
+                      and not t["history"][-1]["mine"])
+        assert len(client.last["threads"]) == 2
+        assert tool_answers() == [True, False]
+
+        for i in range(5):
+            text = delegate(f"Slow {i}", "wait side")
+            client.command("send", text)
+            client.thread(0, f"slow thread {i}", lambda t: not t["busy"] and t["history"][-1]["text"] == f"Reply to {text}")
+        assert len(client.last["threads"]) == 6
+        assert tool_answers()[-5:] == [True] * 4 + [False]
+    with Service(root, env) as service, service.connect() as client:
+        assert card in connected(client)["threads"][0]["history"]
 
 
 def permissions(root, env):
@@ -571,7 +637,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        for exercise in (isolation, permissions, reconnect, denied_binding, legacy_migration, invalid_migration):
+        for exercise in (isolation, bot_threads, permissions, reconnect, denied_binding, legacy_migration, invalid_migration):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:
                 root = Path(folder)
                 exercise(root, fake_env(root))

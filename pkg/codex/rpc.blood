@@ -4,10 +4,17 @@ pub fn request(id: u64, method: str, params: str) -> str {
     "{\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params}"
 }
 
+pub fn initialize(id: u64) -> str {
+    request(id,"initialize","{\"clientInfo\":{\"name\":\"bloody\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}")
+}
+
+priv const start_thread: str = "[{\"type\":\"function\",\"name\":\"start_thread\",\"description\":\"Start a side thread that works on one task in parallel. The user sees it as a card in this conversation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Two to five words naming the work\"},\"task\":{\"type\":\"string\",\"description\":\"The complete task, with every fact the thread needs\"}},\"required\":[\"title\",\"task\"],\"additionalProperties\":false}}]"
+
 pub fn bind(t: bots.Thread, instructions: str, id: u64) -> str {
     let method = if t.session.is_empty() { "thread/start" } else { "thread/resume" }
     let session = if t.session.is_empty() { "" } else { ",\"threadId\":${std.json.encode(t.session)},\"excludeTurns\":true" }
-    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session}"
+    let tools = if t.session.is_empty() && t.parent == 0 { ",\"dynamicTools\":$start_thread" } else { "" }
+    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session$tools}"
     request(id,method,params)
 }
 
@@ -15,6 +22,10 @@ pub fn send(t: bots.Thread, id: u64, text: str) -> str {
     let sandbox = if t.permission == .FullAccess { "{\"type\":\"dangerFullAccess\"}" } else { "{\"type\":\"workspaceWrite\",\"writableRoots\":[],\"networkAccess\":false,\"excludeTmpdirEnvVar\":true,\"excludeSlashTmp\":true}" }
     let params = "{\"threadId\":${std.json.encode(t.session)},\"model\":${std.json.encode(t.model)},\"serviceTierForTurn\":\"default\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"sandboxPolicy\":$sandbox,\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
     request(id,"turn/start",params)
+}
+
+pub fn tool_result(token: str, success: bool, text: str) -> str {
+    "{\"id\":$token,\"result\":{\"contentItems\":[{\"type\":\"inputText\",\"text\":${std.json.encode(text)}}],\"success\":$success}}"
 }
 
 pub fn interrupt(t: bots.Thread, id: u64) -> str {

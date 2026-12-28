@@ -31,7 +31,7 @@ priv fn connect(mut w: bots.Workspace, mut runtime: Runtime) -> str {
     w.connection = "Connecting to Codex…"
     runtime.phase = "initialize"
     runtime.connection_id = request_id(mut runtime)
-    codex.request(runtime.connection_id,"initialize","{\"clientInfo\":{\"name\":\"bloody\",\"version\":\"0.1.0\"}}")
+    codex.initialize(runtime.connection_id)
 }
 
 priv fn reconnect(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Host } {
