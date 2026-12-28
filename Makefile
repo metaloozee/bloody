@@ -19,8 +19,8 @@ build/desktop.a: $(wildcard apps/desktop/*.blood pkg/bots/*.blood) workspace.blo
 	mkdir -p build
 	blood build desktop --emit staticlib --emit-header build/desktop.h -o $@
 
-build/bloodyd: apps/daemon/host.c build/service.a
-	$(CC) $(CFLAGS) $^ $(SYS_LIBS) $(LDLIBS) -o $@
+build/bloodyd: apps/daemon/host.c apps/daemon/workspace_store.c apps/daemon/workspace_store.h build/service.a
+	$(CC) $(CFLAGS) $(filter-out %.h,$^) $(SYS_LIBS) $(LDLIBS) -o $@
 
 build/bloody: apps/desktop/gtk.c build/desktop.a
 	$(CC) $(CFLAGS) $^ $(GTK_LIBS) $(SYS_LIBS) $(LDLIBS) -o $@
