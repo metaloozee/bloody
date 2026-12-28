@@ -31,6 +31,8 @@ pub struct Thread {
     pub name: str
     pub instructions: str
     pub parent: u64 = 0
+    /// The portrait the user chose, counting from one. Zero is the one Bloody assigned.
+    pub face: u64 = 0
     /// Set when another bot asked for this work: the working bot's index plus one.
     pub owner: u64 = 0
     pub permission: Permission = .ApproveForMe

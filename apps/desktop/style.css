@@ -73,6 +73,10 @@ button.thread.selected { border-color: @ink; }
 .card button.filled, .card entry, .card .field, .card .pin { background-color: @ground; }
 .card button.plain:hover, .card button.icon:hover { background-color: @ground; }
 .card button.primary:disabled { background-color: @ground; }
+button.portrait { padding: 0; border-radius: 12px; }
+.group button.portrait { padding: 8px; }
+.card button.portrait:hover { background-color: @ground; }
+.card .group button.portrait:hover, .card .group button.portrait.selected { background-color: @surface; }
 .pin image { margin-right: 8px; }
 .card .pin:checked { background-color: @ink; color: @ground; }
 .group { padding: 4px; border-radius: 12px; background-color: @ground; }

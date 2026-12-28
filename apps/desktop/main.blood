@@ -3,7 +3,7 @@ namespace desktop
 extern service Window {
     fn begin(user: [u8], connection: [u8], account: [u8], memory_reserved: u64, connected: bool) = "window_begin"
     fn observe(index: u64, parent: u64, replies: u64, messages: u64, last_sent: [u8], visible: bool, busy: bool) = "window_observe"
-    fn bot(index: u64, name: [u8], busy: bool, selected: bool) = "window_bot"
+    fn bot(index: u64, name: [u8], look: u64, busy: bool, selected: bool) = "window_bot"
     fn model(name: [u8]) = "window_model"
     fn settings(model: [u8], mode: u64, active: bool, has_session: bool, pending: bool, next_model: [u8], next_mode: u64) = "window_settings"
     fn memory(id: u64, text: [u8], always: bool) = "window_memory"
@@ -140,7 +140,7 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
             for j in 0..w.threads.len() {
                 if w.threads[j].busy && bots.root(w,j) == i { working = true }
             }
-            Window.bot(i,item.name,working,i == selected)
+            Window.bot(i,item.name,item.face,working,i == selected)
         }
         if bots.chain(w,i).contains(selected) {
             if item.busy { active = true }

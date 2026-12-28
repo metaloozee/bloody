@@ -37,6 +37,7 @@ Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, grad
 ## Components
 
 - **Thread card.** Shows the title and one line of state: working dots, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card has an `ink` border.
+- **Portrait.** Bloody assigns one of twelve to each bot. Clicking it in **New bot** or in the bot’s settings opens all twelve. The choice applies everywhere the bot appears and doesn’t interrupt its work.
 - **Schedule card.** Has a clock in place of a portrait and shows when it runs, or that it is paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
 - **Exchange between bots.** The first message of each run has the speaker’s portrait. Cards line up with the words of the bot that asked.
 - **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. Escape or a click outside cancels. Confirmations focus **Cancel** first.

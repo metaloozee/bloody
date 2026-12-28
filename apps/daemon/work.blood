@@ -358,14 +358,19 @@ priv fn settings(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.jso
     rpc
 }
 
+/// Twelve portraits ship with the window. Anything else means the assigned one.
+priv fn portrait(face: u64) -> u64 { if face <= 12 { face } else { 0 } }
+
 priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) -> str fails { std.json.Bad } {
     let op = val(c,"op")
     let i = c.u64_or("index",0)?
     if i >= w.threads.len() { return "" }
     let text = val(c,"text").trim()
     if op == "new" && !text.is_empty() {
-        w.threads.push(bots.Thread { name: text, instructions: val(c,"role") })
+        w.threads.push(bots.Thread { name: text, instructions: val(c,"role"), face: portrait(c.u64_or("face",0)?) })
         runtime.runs.push(Run {})
+    } else if op == "portrait" && w.threads[i].parent == 0 {
+        w.threads[i].face = portrait(c.u64_or("face",0)?)
     } else if op == "side" && !text.is_empty() && w.threads[i].parent == 0 {
         let _ = bots.open_side(mut w,i,text)
         runtime.runs.push(Run {})

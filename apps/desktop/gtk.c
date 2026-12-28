@@ -29,6 +29,8 @@ typedef struct {
 } Panel;
 typedef struct {
   Widget *button, *name, *busy, *unread;
+  Widget *face;
+  guint look;
 } Row;
 typedef struct {
   Widget *layer, *shade, *card, *body, *actions, *cancel, *ok;
@@ -125,16 +127,30 @@ static Widget *icon_button(const char *icon, const char *name, GCallback cb,
   g_signal_connect(w, "clicked", cb, data);
   return w;
 }
-static void set_face(Widget *w, guint bot, int size) {
+/* Portraits in faces.png, left to right. A look is a position there plus one. */
+static const char *const portraits[] = {
+    "Blue helmet", "Winter hat", "Leaves", "Cap", "Wings", "Fins",
+    "Cat ears", "Wizard hat", "Bear ears", "Antlers", "Horns", "Halo"};
+static guint automatic_look(guint bot) {
+  static const guint looks[] = {11, 3, 4, 8, 6, 7, 1, 9, 10, 5, 2, 12};
+  return looks[bot ? 1 + (bot - 1) % (G_N_ELEMENTS(looks) - 1) : 0];
+}
+static guint look_of(guint bot) {
+  Row *row = bot < bot_ids->len ? g_ptr_array_index(bot_ids, bot) : NULL;
+  return row && row->look ? row->look : automatic_look(bot);
+}
+static void set_look(Widget *w, guint look, int size) {
   static GdkPixbuf *sheet;
-  static const int looks[] = {10, 2, 3, 7, 5, 6, 0, 8, 9, 4, 1, 11};
+  /* The widget remembers its look, so redrawing it costs nothing. */
+  if (g_object_get_data(G_OBJECT(w), "look") == GUINT_TO_POINTER(look))
+    return;
   if (!sheet)
     sheet = gdk_pixbuf_new_from_resource("/bloody/faces.png", NULL);
   if (!sheet)
     return;
-  int look = looks[bot ? 1 + (bot - 1) % (G_N_ELEMENTS(looks) - 1) : 0];
+  g_object_set_data(G_OBJECT(w), "look", GUINT_TO_POINTER(look));
   int scale = gtk_widget_get_scale_factor(window);
-  g_autoptr(GdkPixbuf) art = gdk_pixbuf_new_subpixbuf(sheet, look * 48, 0, 48, 48);
+  g_autoptr(GdkPixbuf) art = gdk_pixbuf_new_subpixbuf(sheet, (look - 1) * 48, 0, 48, 48);
   g_autoptr(GdkPixbuf) sized =
       gdk_pixbuf_scale_simple(art, size * scale, size * scale,
                               size * scale % 48 ? GDK_INTERP_HYPER : GDK_INTERP_NEAREST);
@@ -552,23 +568,78 @@ static Widget *text_area(const char *name, int height, Widget **scroll) {
 static void name_changed(GtkEntry *entry, Sheet *sheet) {
   gtk_widget_set_sensitive(sheet->ok, has_text(gtk_entry_get_text(entry)));
 }
+typedef struct {
+  Widget *button, *face;
+  guint look;
+  int size;
+} Portrait;
+static void show_portrait(Portrait *p, guint look) {
+  p->look = look;
+  set_look(p->face, look, p->size);
+  g_autofree char *spoken = g_strdup_printf("Portrait, %s", portraits[look - 1]);
+  accessible_name(p->button, spoken);
+}
+static void pick_portrait(Portrait *p) {
+  Sheet *sheet = new_sheet("Portrait", "Cancel", NULL);
+  Widget *grid = gtk_grid_new(), *focus = NULL;
+  gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
+  style(grid, "group");
+  add(sheet->body, wrapped("Portrait", "heading", 40), 0);
+  for (guint i = 0; i < G_N_ELEMENTS(portraits); i++) {
+    Widget *face = gtk_image_new(), *holder = box(GTK_ORIENTATION_HORIZONTAL, 0);
+    Widget *w = sheet_button(sheet, holder, "", "portrait", i + 1);
+    gtk_container_remove(GTK_CONTAINER(w), gtk_bin_get_child(GTK_BIN(w)));
+    set_look(face, i + 1, 48);
+    gtk_container_add(GTK_CONTAINER(w), face);
+    accessible_name(w, portraits[i]);
+    set_class(w, "selected", p->look == i + 1);
+    if (p->look == i + 1)
+      focus = w;
+    gtk_box_set_child_packing(GTK_BOX(holder), w, TRUE, TRUE, 0, GTK_PACK_START);
+    gtk_grid_attach(GTK_GRID(grid), holder, i % 4, i / 4, 1, 1);
+  }
+  add(sheet->body, grid, 0);
+  int picked = run_sheet(sheet, focus);
+  if (picked > 0)
+    show_portrait(p, picked);
+  free_sheet(sheet);
+}
+static void portrait_button(Portrait *p, Sheet *sheet, Widget *parent, int size, int response) {
+  p->size = size;
+  p->button = sheet_button(sheet, parent, "", "portrait", response);
+  p->face = gtk_image_new();
+  gtk_container_remove(GTK_CONTAINER(p->button), gtk_bin_get_child(GTK_BIN(p->button)));
+  gtk_container_add(GTK_CONTAINER(p->button), p->face);
+}
 static void new_bot(Widget *w, void *unused) {
   if (!ready)
     return;
   Sheet *sheet = new_sheet("New bot", "Cancel", "Create");
-  Widget *name = gtk_entry_new(), *face = gtk_image_new(), *scroll;
+  Widget *name = gtk_entry_new(), *scroll;
+  enum { PICK_PORTRAIT = 1 };
+  Portrait portrait;
+  guint assigned = automatic_look(g_hash_table_size(conversations));
   Widget *role = text_area("Instructions", 72, &scroll);
-  set_face(face, g_hash_table_size(conversations), 96);
-  add(sheet->body, face, 0);
+  portrait_button(&portrait, sheet, sheet->body, 96, PICK_PORTRAIT);
+  gtk_widget_set_halign(portrait.button, GTK_ALIGN_CENTER);
+  show_portrait(&portrait, assigned);
   gtk_entry_set_max_length(GTK_ENTRY(name), 48);
   field(sheet->body, "Name", name);
   field(sheet->body, "Instructions", scroll);
   g_signal_connect(name, "changed", G_CALLBACK(name_changed), sheet);
   g_signal_connect(name, "activate", G_CALLBACK(sheet_activated), sheet);
   name_changed(GTK_ENTRY(name), sheet);
-  if (run_sheet(sheet, name) == GTK_RESPONSE_OK) {
+  int response = run_sheet(sheet, name);
+  while (response == PICK_PORTRAIT && ready) {
+    pick_portrait(&portrait);
+    response = run_sheet(sheet, portrait.button);
+  }
+  if (response == GTK_RESPONSE_OK) {
     g_autofree char *instructions = buffer_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(role)));
-    submit("new", selected, gtk_entry_get_text(GTK_ENTRY(name)), "role", instructions);
+    struct json_object *o = request("new", selected, gtk_entry_get_text(GTK_ENTRY(name)));
+    json_object_object_add(o, "role", json_object_new_string(instructions));
+    json_object_object_add(o, "face", json_object_new_int(portrait.look));
+    send_request(o);
   }
   free_sheet(sheet);
 }
@@ -921,14 +992,19 @@ typedef struct {
   char *model;
   guint mode;
   gboolean editable;
+  Portrait portrait;
+  guint owner;
 } Settings;
 static gboolean model_available(const char *name) {
   return g_ptr_array_find_with_equal_func(models, name, g_str_equal, NULL);
 }
+static gboolean execution_changed(Settings *s) {
+  return !pending_settings && model_available(s->model) &&
+         (strcmp(model, s->model) || mode != s->mode);
+}
 static void settings_changed(Settings *s) {
-  gtk_widget_set_sensitive(
-      s->sheet->ok, !pending_settings && model_available(s->model) &&
-                        (strcmp(model, s->model) || mode != s->mode));
+  gtk_widget_set_sensitive(s->sheet->ok, execution_changed(s) ||
+                                             s->portrait.look != look_of(s->owner));
 }
 static void pick_mode(GtkToggleButton *w, Settings *s) {
   if (!gtk_toggle_button_get_active(w))
@@ -1014,15 +1090,16 @@ static void set_option(Widget *w, const char *name, const char *value) {
 static void settings(Widget *w, void *data) {
   if (!ready)
     return;
-  enum { PICK_MODEL = 1, OPEN_MEMORY, OPEN_SCHEDULES, RECONNECT };
+  enum { PICK_MODEL = 1, OPEN_MEMORY, OPEN_SCHEDULES, PICK_PORTRAIT, RECONNECT };
   Sheet *sheet = new_sheet("Settings", "Cancel", "Save");
-  Settings s = {sheet, g_strdup(model), mode, models->len && !pending_settings};
   guint owner = selected;
-  Widget *who = box(GTK_ORIENTATION_HORIZONTAL, 12), *face = gtk_image_new();
+  Settings s = {.sheet = sheet, .model = g_strdup(model), .mode = mode,
+                .editable = models->len && !pending_settings, .owner = owner};
+  Widget *who = box(GTK_ORIENTATION_HORIZONTAL, 12);
   Widget *name = label(gtk_label_get_text(GTK_LABEL(panels[0].title)), "heading");
   gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
-  set_face(face, owner, 48);
-  add(who, face, 0);
+  portrait_button(&s.portrait, sheet, who, 48, PICK_PORTRAIT);
+  show_portrait(&s.portrait, look_of(owner));
   add(who, name, 0);
   add(sheet->body, who, 0);
 
@@ -1071,12 +1148,14 @@ static void settings(Widget *w, void *data) {
       show_memory();
     if (response == OPEN_SCHEDULES)
       show_schedules();
+    if (response == PICK_PORTRAIT)
+      pick_portrait(&s.portrait);
   } while (response >= PICK_MODEL && response < RECONNECT && ready);
 
   if (response == RECONNECT && reconnect_available)
     reconnect();
-  if (response == GTK_RESPONSE_OK && !pending_settings && model_available(s.model)) {
-    gboolean ok = strcmp(model, s.model) || mode != s.mode;
+  if (response == GTK_RESPONSE_OK) {
+    gboolean execution = execution_changed(&s), ok = execution;
     if (ok && mode != s.mode && s.mode == 2)
       ok = confirm("Enable Full access?",
                    "Codex can run commands outside the workspace, without a sandbox.",
@@ -1089,6 +1168,11 @@ static void settings(Widget *w, void *data) {
       ok = confirm("Change settings?",
                    "This bot’s conversations will need a fresh session. Messages stay.",
                    "Change");
+    if ((ok || !execution) && s.portrait.look != look_of(owner)) {
+      struct json_object *o = request("portrait", owner, "");
+      json_object_object_add(o, "face", json_object_new_int(s.portrait.look));
+      send_request(o);
+    }
     if (ok && !pending_settings)
       submit("settings", owner, s.model, "mode", modes[s.mode]);
   }
@@ -1392,9 +1476,8 @@ static Row *new_row(Widget *parent, GCallback cb, guint i) {
   Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
   row->button = gtk_button_new();
   style(row->button, "row");
-  Widget *face = gtk_image_new();
-  set_face(face, i, 32);
-  add(line, face, 0);
+  row->face = gtk_image_new();
+  add(line, row->face, 0);
   row->name = label("", "label");
   gtk_label_set_xalign(GTK_LABEL(row->name), 0);
   gtk_label_set_ellipsize(GTK_LABEL(row->name), PANGO_ELLIPSIZE_END);
@@ -1432,16 +1515,18 @@ static void set_row(Row *row, const char *name, size_t n, gboolean busy,
   gtk_widget_set_tooltip_text(row->button, n > 20 ? title : NULL);
   g_string_free(hint, TRUE);
 }
-void window_bot(uint64_t i, const char *name, size_t n, bool busy,
+void window_bot(uint64_t i, const char *name, size_t n, uint64_t look, bool busy,
                 bool active) {
   guint slot = bot_count++;
   if (slot == bot_rows->len)
     g_ptr_array_add(bot_rows, new_row(bots, G_CALLBACK(switch_bot), i));
   if (i >= bot_ids->len)
     g_ptr_array_set_size(bot_ids, i + 1);
-  g_ptr_array_index(bot_ids, i) = g_ptr_array_index(bot_rows, slot);
+  Row *row = g_ptr_array_index(bot_ids, i) = g_ptr_array_index(bot_rows, slot);
+  row->look = look <= G_N_ELEMENTS(portraits) ? look : 0;
+  set_look(row->face, look_of(i), 32);
   Conversation *chat = conversation(i);
-  set_row(g_ptr_array_index(bot_rows, slot), name, n, busy,
+  set_row(row, name, n, busy,
           chat->unread + (active ? 0 : chat->unread_in_sides), active);
 }
 void window_model(const char *name, size_t n) {
@@ -1501,10 +1586,10 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
     clear(p->list);
     g_ptr_array_set_size(p->bubbles, 0);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(p->activity), FALSE);
-    if (!second)
-      set_face(p->avatar, i, 32);
     scroll_bounds(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->scroll)), p);
   }
+  if (!second)
+    set_look(p->avatar, look_of(i), 32);
   p->rendered = 0;
   p->author = 0;
   p->spoke = FALSE;
@@ -1585,10 +1670,8 @@ static Widget *new_attributed(void) {
 static void put_face(Widget *w, guint64 bot) {
   Widget *face = g_object_get_data(G_OBJECT(w), "face");
   gtk_widget_set_visible(face, bot > 0);
-  if (bot && g_object_get_data(G_OBJECT(face), "bot") != GUINT_TO_POINTER((guint)bot)) {
-    g_object_set_data(G_OBJECT(face), "bot", GUINT_TO_POINTER((guint)bot));
-    set_face(face, bot - 1, 32);
-  }
+  if (bot)
+    set_look(face, look_of(bot - 1), 32);
 }
 static const char *bot_name(guint64 bot) {
   Row *row = bot && bot - 1 < bot_ids->len ? g_ptr_array_index(bot_ids, bot - 1) : NULL;

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import math
 import shutil
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -861,7 +862,7 @@ class Clock:
 
     def set(self, *local):
         moment = datetime(*local, tzinfo=ZoneInfo("Europe/Berlin"))
-        self.file.write_text(str(round(moment.timestamp() - time.time())))
+        self.file.write_text(str(math.ceil(moment.timestamp() - time.time())))
 
 
 def repeat(title, task, at, days=None):
@@ -888,6 +889,7 @@ def schedules(root, env):
         for wrong in (repeat("Bad", "x", "25:00"), repeat("Bad", "x", "9"), repeat("Bad", "x", "09:00", ["Someday"]), repeat("", "x", "09:00")):
             reply(client, wrong)
             assert not requests(root)[-1].get("result", {}).get("success"), wrong
+        wait_for("news of the last reply", lambda: any("&quot;title&quot;: &quot;&quot;" in body for _, body in desktop.shown()))
         desktop.calls.clear()
 
         # Due work runs by itself once, and says how the previous run ended.
@@ -965,7 +967,7 @@ def clock_and_sleep(root, env):
         plan = client.thread(0, "missed runs", lambda t: len(t["schedules"][0]["runs"]) == 4)["schedules"][0]
         # 02:30 doesn't exist on Sunday, so it moves an hour.
         assert runs(plan) == [("Fri 26 Mar, 08:00", "Interrupted"), ("Sat 27 Mar, 02:30", "Missed"),
-                              ("Sun 28 Mar, 03:30", "Missed"), ("Mon 29 Mar, 02:30", "Missed")]
+                              ("Sun 28 Mar, 03:30", "Missed"), ("Mon 29 Mar, 02:30", "Missed")], runs(plan)
         wait_for("news of missed work", lambda: ("Bloody, Backup", "Missed Mon 29 Mar, 02:30") in desktop.shown())
         assert sum("Missed" in body for _, body in desktop.shown()) == 1
         turns = len(turn_inputs(root))
@@ -995,6 +997,29 @@ def clock_and_sleep(root, env):
         autumn = client.thread(0, "autumn", lambda t: t["schedules"][0]["next_at"] == "Tue 2 Nov, 02:30")
         assert [r["at"] for r in autumn["schedules"][0]["runs"]][-3:] == [
             "Sat 30 Oct, 02:30", "Sun 31 Oct, 02:30", "Mon 1 Nov, 02:30"]
+
+
+def portraits(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        client.command("new", "Atlas", role="Research", face=7)
+        client.command("new", "Forge", role="Code")
+        client.command("new", "Scout", role="Search", face=13)
+        client.wait("three bots", lambda w: [t["face"] for t in w["threads"]] == [0, 7, 0, 0])
+        # Changing a portrait leaves running work and the session alone.
+        client.command("send", "wait restart")
+        client.thread(0, "work", lambda t: t["draft"] == "Draft")
+        session = client.last["threads"][0]["session"]
+        client.command("portrait", "", face=12)
+        state = client.thread(0, "a new portrait", lambda t: t["face"] == 12)
+        assert state["busy"] and state["session"] == session and not state["fresh_required"]
+        client.command("stop")
+        client.thread(0, "the end of the work", lambda t: not t["busy"])
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        assert [t["face"] for t in client.last["threads"]] == [12, 7, 0, 0]
 
 
 def usage(root, env):
@@ -1222,7 +1247,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:
