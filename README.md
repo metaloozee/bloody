@@ -6,9 +6,10 @@ Bloody is a native Linux messenger for local bots. It uses the ChatGPT subscript
 
 ```sh
 codex login status
-make build
-./build/bloody
+make install
 ```
+
+Then open **Bloody** from the application menu. Opening it again brings the open window forward. `./build/bloody` runs a build without installing it.
 
 1. Answer the chief’s two introductory questions. They cover what to call you, what you do and what you want the chief to take care of.
 2. Select **Choose model** and review the bot’s model and permission mode. New bots start with **Approve for me**. [Permission modes](docs/specs/03-providers.md#permissions)
@@ -16,6 +17,7 @@ make build
 4. Use the settings button at the top of a conversation, then **Memory**, to add or forget the selected bot’s preferences. [Saved memory](docs/specs/07-memory.md)
 5. Ask a bot to do something every day or on certain weekdays at a set time. Open the schedule’s card to see its runs, pause it or stop it. [Schedules](docs/specs/06-schedules.md)
 6. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. A desktop notification tells you when a bot finishes, fails or needs a decision, and opens the right conversation. [Notifications](docs/specs/05-notifications.md) One desktop connection is active at a time.
+7. Switch between light, dark and your system’s setting at the bottom of the sidebar.
 
 ## Build and verify
 
@@ -25,7 +27,7 @@ Use the pinned Blood toolchain alongside Codex CLI, Clang, Make, Python 3 and th
 - After `make build`, run `python3 tests/live_codex.py --run` to verify two streamed replies and session resumption across a service restart. This sends two synthetic prompts from a temporary workspace using your signed-in ChatGPT subscription.
 - `python3 tests/live_codex.py --run --threads` checks side threads the same way. The model starts two threads, one is interrupted by a service restart, and the bot has to report on both by itself. It takes about six model turns and prints the bot’s conclusions and your remaining usage.
 - `python3 tests/live_codex.py --run --bots` has one bot ask another and report the answer, in about three model turns.
-- `make install` puts both binaries in `~/.local/bin`, adds Bloody to the application menu and starts the background service at login, so schedules run before you open the window. `codex` has to be on the PATH that starts Bloody. If the menu can’t find it, run `bloody` from a shell.
+- `make install` puts both binaries in `~/.local/bin`, adds Bloody to the application menu and starts the background service at login, so schedules run before you open the window. Both keep the PATH of the shell that ran `make install`, so run it from one where `codex` works.
 - For local headers outside the system paths, set `CFLAGS`, `GTK_LIBS` and `SYS_LIBS` in the optional untracked `build/local.mk`.
 
 ## Local data

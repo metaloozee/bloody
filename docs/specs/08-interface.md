@@ -6,9 +6,9 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 
 | Region | Contents |
 | --- | --- |
-| Sidebar, 240 px | One row per bot with its portrait, name, working dots and unread count, Bloody first. **New bot** and **Usage** stay at the bottom. |
-| Conversation | A message column up to 720 px wide, with the composer below. The header holds the sidebar toggle, the bot’s name and its settings. The bot’s portrait joins the name when the sidebar is hidden. |
-| Right pane | The open side thread with its own composer. Its header holds close, or back when it was opened from another thread, the title and **Share result** when there is a result to share. |
+| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, working dots and unread count, Bloody first. **New bot**, **Usage** and the appearance switch stay at the bottom. |
+| Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. The bot’s portrait and the sidebar toggle join it when the sidebar is hidden. |
+| Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. |
 
 | Window width | Behavior |
 | --- | --- |
@@ -16,11 +16,19 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | 640–1180 px | Opening a side thread hides the sidebar. The toggle brings it back. |
 | Under 640 px | One region shows at a time. Closing a side thread returns to its parent. |
 
+## Window
+
+- **Frame.** There is no separate title bar. Every header moves the window when dragged, maximizes it on a double click and opens the window menu on a right click. The window buttons sit in the header at the window’s edge, on the side and in the order the desktop sets.
+- **Opening.** The window appears once the workspace is loaded, usually within half a second, at its last size. After 1.5 seconds it opens anyway and says what it is waiting for. A second launch raises the open window.
+- **Appearance.** Light, Dark or System. System follows the desktop’s color scheme while the window is open. Desktops that don’t report one use their GTK theme.
+- **Preferences.** Appearance and size are in `$XDG_CONFIG_HOME/bloody/window.ini`. They belong to the computer, not to the workspace.
+
 ## Scale
 
 | Property | Values |
 | --- | --- |
 | Spacing | 4, 8, 12, 16, 24 px |
+| Typeface | Geist, with Geist Mono for commands. Both are built into the program, so nothing has to be installed. The license is in `apps/desktop/fonts/LICENSE`. |
 | Type | 12 px for counts, 14 px for the interface, 16 px for messages and headings |
 | Radius | 8 px for controls, 12 px for blocks and messages, 16 px for sheets |
 
@@ -32,7 +40,7 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | `muted` | `#5c5c5f` | `#a9a9ab` | State and times |
 | `accent` | `#cf1b36` | `#cf1b36` | The user’s messages, unread counts, low usage |
 
-Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows.
+Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows. The window’s own frame is the one exception.
 
 ## Components
 

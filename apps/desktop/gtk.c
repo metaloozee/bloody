@@ -1,5 +1,8 @@
+#define _GNU_SOURCE
 #include "desktop.h"
 #include <errno.h>
+#include <dlfcn.h>
+#include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <json-c/json.h>
 #include <signal.h>
@@ -56,7 +59,7 @@ typedef struct {
 } Schedule;
 
 static Panel panels[2], *current;
-static Widget *window, *stage, *sidebar, *views, *bots,
+static Widget *window, *stage, *sidebar, *show_sidebar, *views, *bots,
     *service_notice;
 static guint selected, side, rendered_selected, bot_count,
     memory_count, memory_reserved;
@@ -283,6 +286,98 @@ static void set_column(Panel *p, int margin) {
     gtk_widget_set_margin_end(column[i], margin);
   }
 }
+/* Window buttons sit in whichever header is at the window's edge, on the side the desktop puts them. */
+static Widget *controls[3][2];
+static void window_control(Widget *w, void *name) {
+  if (!strcmp(name, "close"))
+    gtk_window_close(GTK_WINDOW(window));
+  else if (!strcmp(name, "minimize"))
+    gtk_window_iconify(GTK_WINDOW(window));
+  else if (gtk_window_is_maximized(GTK_WINDOW(window)))
+    gtk_window_unmaximize(GTK_WINDOW(window));
+  else
+    gtk_window_maximize(GTK_WINDOW(window));
+}
+static void fill_controls(void) {
+  static const char *const known[][2] = {
+      {"minimize", "Minimize"}, {"maximize", "Maximize"}, {"close", "Close"}};
+  g_autofree char *layout = NULL;
+  g_object_get(gtk_settings_get_default(), "gtk-decoration-layout", &layout, NULL);
+  g_auto(GStrv) sides = g_strsplit(layout ? layout : ":close", ":", 2);
+  gboolean large = gtk_window_is_maximized(GTK_WINDOW(window));
+  for (guint region = 0; region < G_N_ELEMENTS(controls); region++)
+    for (guint right = 0; right < 2 && sides[0]; right++) {
+      Widget *holder = controls[region][right];
+      clear(holder);
+      g_auto(GStrv) names = g_strsplit(right && sides[1] ? sides[1] : right ? "" : sides[0], ",", -1);
+      for (guint i = 0; names[i]; i++)
+        for (guint k = 0; k < G_N_ELEMENTS(known); k++)
+          if (!strcmp(g_strstrip(names[i]), known[k][0])) {
+            gboolean restore = large && k == 1;
+            g_autofree char *icon = g_strdup_printf("bloody-%s-symbolic", restore ? "restore" : known[k][0]);
+            Widget *w = icon_button(icon, restore ? "Restore" : known[k][1],
+                                    G_CALLBACK(window_control), (void *)known[k][0]);
+            gtk_widget_set_can_focus(w, FALSE);
+            add(holder, w, 0);
+          }
+      for (GList *l = gtk_container_get_children(GTK_CONTAINER(holder)); l; l = g_list_delete_link(l, l))
+        gtk_widget_show_all(l->data);
+    }
+}
+static gboolean window_state(Widget *w, GdkEventWindowState *event, gpointer unused) {
+  if (event->changed_mask & GDK_WINDOW_STATE_MAXIMIZED)
+    fill_controls();
+  return FALSE;
+}
+static gboolean header_event(Widget *w, GdkEvent *event, gpointer unused) {
+  static double x, y;
+  static gboolean held;
+  if (event->type == GDK_2BUTTON_PRESS && event->button.button == 1) {
+    held = FALSE;
+    window_control(NULL, "maximize");
+  } else if (event->type == GDK_BUTTON_PRESS && event->button.button == 1) {
+    held = TRUE;
+    x = event->button.x_root;
+    y = event->button.y_root;
+  } else if (event->type == GDK_BUTTON_PRESS && event->button.button == 3) {
+    gdk_window_show_window_menu(gtk_widget_get_window(window), event);
+  } else if (event->type == GDK_BUTTON_RELEASE) {
+    held = FALSE;
+  } else if (event->type == GDK_MOTION_NOTIFY && held &&
+             gtk_drag_check_threshold(w, x, y, event->motion.x_root, event->motion.y_root)) {
+    held = FALSE;
+    gtk_window_begin_move_drag(GTK_WINDOW(window), 1, x, y, event->motion.time);
+  } else {
+    return FALSE;
+  }
+  return TRUE;
+}
+/* A header is also the window's title bar. */
+static Widget *header(Widget *parent, guint region) {
+  Widget *handle = gtk_event_box_new(), *bar = box(GTK_ORIENTATION_HORIZONTAL, 8);
+  style(bar, "header");
+  gtk_widget_add_events(handle, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_BUTTON1_MOTION_MASK);
+  g_signal_connect(handle, "event", G_CALLBACK(header_event), NULL);
+  for (guint right = 0; right < 2; right++) {
+    Widget *holder = controls[region][right] = box(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_no_show_all(holder, TRUE);
+    if (right)
+      gtk_box_pack_end(GTK_BOX(bar), holder, FALSE, FALSE, 0);
+    else
+      add(bar, holder, 0);
+  }
+  gtk_container_add(GTK_CONTAINER(handle), bar);
+  add(parent, handle, 0);
+  return bar;
+}
+static void place_controls(gboolean narrow, gboolean open) {
+  guint left = open ? 0 : narrow && has_side ? 2 : 1;
+  guint right = narrow && open ? 0 : has_side ? 2 : 1;
+  for (guint i = 0; i < G_N_ELEMENTS(controls); i++) {
+    gtk_widget_set_visible(controls[i][0], i == left);
+    gtk_widget_set_visible(controls[i][1], i == right);
+  }
+}
 static void update_layout(void) {
   int width = gtk_widget_get_allocated_width(window);
   gboolean narrow = width < NARROW;
@@ -299,6 +394,8 @@ static void update_layout(void) {
       set_column(&panels[i], 16);
   gtk_widget_set_visible(panels[1].box, has_side);
   gtk_widget_set_visible(panels[0].avatar, !open);
+  gtk_widget_set_visible(show_sidebar, !open);
+  place_controls(narrow, open);
 }
 static gboolean layout_later(gpointer unused) {
   update_layout();
@@ -518,18 +615,22 @@ static void free_sheet(Sheet *sheet) {
   g_main_loop_unref(sheet->loop);
   g_free(sheet);
 }
+static void remember_size(void);
 /* Sheets run nested loops, so each has to finish before the window can go. */
 static gboolean close_window(gpointer unused) {
   for (GList *l = sheets; l; l = l->next)
     respond(l->data, GTK_RESPONSE_CANCEL);
   if (sheets)
     return G_SOURCE_CONTINUE;
+  remember_size();
   gtk_widget_destroy(window);
   return G_SOURCE_REMOVE;
 }
 static gboolean closing(Widget *w, GdkEvent *event, gpointer unused) {
-  if (!sheets)
+  if (!sheets) {
+    remember_size();
     return FALSE;
+  }
   g_idle_add(close_window, NULL);
   return TRUE;
 }
@@ -1251,8 +1352,7 @@ static void panel(Panel *p, gboolean second) {
   p->box = box(GTK_ORIENTATION_VERTICAL, 0);
   style(p->box, "pane");
 
-  Widget *bar = box(GTK_ORIENTATION_HORIZONTAL, 8);
-  style(bar, "header");
+  Widget *bar = header(p->box, 1 + second);
   Widget *name = box(GTK_ORIENTATION_HORIZONTAL, 8);
   p->avatar = gtk_image_new();
   gtk_widget_set_no_show_all(p->avatar, second);
@@ -1262,17 +1362,18 @@ static void panel(Panel *p, gboolean second) {
   add(name, p->title, 0);
   gtk_box_set_center_widget(GTK_BOX(bar), name);
   if (second) {
-    p->leave = icon_button("bloody-close-symbolic", "Close thread", G_CALLBACK(leave_side), NULL);
+    p->leave = icon_button("bloody-back-symbolic", "Close thread", G_CALLBACK(leave_side), NULL);
     add(bar, p->leave, 0);
     p->share = button("Share result", G_CALLBACK(report), NULL);
     gtk_box_pack_end(GTK_BOX(bar), p->share, FALSE, FALSE, 0);
   } else {
-    add(bar, icon_button("bloody-sidebar-symbolic", "Show or hide bots", G_CALLBACK(toggle), NULL), 0);
+    show_sidebar = icon_button("bloody-sidebar-symbolic", "Show bots", G_CALLBACK(toggle), NULL);
+    gtk_widget_set_no_show_all(show_sidebar, TRUE);
+    add(bar, show_sidebar, 0);
     gtk_box_pack_end(GTK_BOX(bar),
                      icon_button("bloody-settings-symbolic", "Settings", G_CALLBACK(settings), NULL),
                      FALSE, FALSE, 0);
   }
-  add(p->box, bar, 0);
 
   p->scroll = gtk_scrolled_window_new(NULL, NULL);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(p->scroll),
@@ -1598,9 +1699,6 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
   p->stopping = stopping;
   if (p->leave && p->back != back) {
     const char *does = back ? "Back" : "Close thread";
-    gtk_image_set_from_icon_name(GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(p->leave))),
-                                 back ? "bloody-back-symbolic" : "bloody-close-symbolic",
-                                 GTK_ICON_SIZE_BUTTON);
     gtk_widget_set_tooltip_text(p->leave, does);
     accessible_name(p->leave, does);
   }
@@ -1891,6 +1989,7 @@ static void report_focus(void) {
   if (submit("focus", shown, now ? "active" : "", NULL, NULL))
     told = now;
 }
+static gboolean appear(gpointer waited);
 static gboolean poll_state(gpointer unused) {
   char buf[65536];
   ssize_t n;
@@ -1910,6 +2009,7 @@ static gboolean poll_state(gpointer unused) {
   }
   if (changed)
     redraw();
+  appear(NULL);
   report_focus();
   if (disconnected) {
     close(fd);
@@ -1957,9 +2057,21 @@ static void sidebar_link(Widget *parent, const char *icon, const char *text, GCa
   style(w, "row");
   add(parent, w, 0);
 }
+static enum { SYSTEM, LIGHT, DARK } appearance;
+static const char *const appearances[] = {"system", "light", "dark"};
+/* What the desktop asks for: 1 is dark, 2 is light, 0 leaves it to the theme. */
+static guint desktop_scheme;
+static gboolean scheme_known;
+static gboolean desktop_is_dark(void) {
+  GdkRGBA text;
+  if (desktop_scheme)
+    return desktop_scheme == 1;
+  return gtk_style_context_lookup_color(gtk_widget_get_style_context(window),
+                                        "theme_text_color", &text) &&
+         text.red + text.green + text.blue > 1.5;
+}
 static void load_style(void) {
   static GtkCssProvider *css;
-  GdkRGBA text;
   g_autoptr(GBytes) sheet =
       g_resources_lookup_data("/bloody/style.css", G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
   if (css) {
@@ -1968,9 +2080,7 @@ static void load_style(void) {
     g_object_unref(css);
   }
   css = gtk_css_provider_new();
-  gboolean found = gtk_style_context_lookup_color(gtk_widget_get_style_context(window),
-                                                  "theme_text_color", &text);
-  gboolean dark = found && text.red + text.green + text.blue > 1.5;
+  gboolean dark = appearance == DARK || (appearance == SYSTEM && desktop_is_dark());
   g_autofree char *rules = g_strconcat(
       dark ? "@define-color ground #19191a; @define-color surface #2a2a2b;"
              "@define-color ink #f3f3f4; @define-color muted #a9a9ab;"
@@ -1983,6 +2093,144 @@ static void load_style(void) {
   gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
                                             GTK_STYLE_PROVIDER(css),
                                             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
+static void take_scheme(GVariant *value) {
+  while (g_variant_is_of_type(value, G_VARIANT_TYPE_VARIANT)) {
+    g_autoptr(GVariant) outer = value;
+    value = g_variant_get_variant(outer);
+  }
+  if (g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32))
+    desktop_scheme = MIN(g_variant_get_uint32(value), 2);
+  g_variant_unref(value);
+  load_style();
+}
+static void scheme_read(GObject *bus, GAsyncResult *result, gpointer unused) {
+  g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, NULL);
+  scheme_known = TRUE;
+  if (reply)
+    take_scheme(g_variant_get_child_value(reply, 0));
+}
+static void scheme_changed(GDBusConnection *bus, const char *sender, const char *path,
+                           const char *interface, const char *signal, GVariant *args, gpointer unused) {
+  const char *space, *key;
+  GVariant *value;
+  if (!g_variant_is_of_type(args, G_VARIANT_TYPE("(ssv)")))
+    return;
+  g_variant_get(args, "(&s&s@v)", &space, &key, &value);
+  if (!strcmp(space, "org.freedesktop.appearance") && !strcmp(key, "color-scheme"))
+    take_scheme(value);
+  else
+    g_variant_unref(value);
+}
+static void follow_desktop(void) {
+  g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+  if (!bus) {
+    scheme_known = TRUE;
+    return;
+  }
+  static const char *const name = "org.freedesktop.portal.Desktop",
+                    *const path = "/org/freedesktop/portal/desktop",
+                    *const interface = "org.freedesktop.portal.Settings";
+  g_dbus_connection_signal_subscribe(bus, name, interface, "SettingChanged", path, NULL,
+                                     G_DBUS_SIGNAL_FLAGS_NONE, scheme_changed, NULL, NULL);
+  g_dbus_connection_call(bus, name, path, interface, "Read",
+                         g_variant_new("(ss)", "org.freedesktop.appearance", "color-scheme"),
+                         NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, scheme_read, NULL);
+}
+/* Window preferences belong to this computer, so they stay out of the workspace. */
+static GKeyFile *preferences;
+static char *preferences_path(void) {
+  return g_build_filename(g_get_user_config_dir(), "bloody", "window.ini", NULL);
+}
+static void load_preferences(void) {
+  g_autofree char *path = preferences_path();
+  preferences = g_key_file_new();
+  g_key_file_load_from_file(preferences, path, G_KEY_FILE_KEEP_COMMENTS, NULL);
+  g_autofree char *chosen = g_key_file_get_string(preferences, "window", "appearance", NULL);
+  for (guint i = 0; chosen && i < G_N_ELEMENTS(appearances); i++)
+    if (!strcmp(chosen, appearances[i]))
+      appearance = i;
+}
+static void save_preferences(void) {
+  g_autofree char *path = preferences_path(), *folder = g_path_get_dirname(path);
+  g_mkdir_with_parents(folder, 0700);
+  g_key_file_save_to_file(preferences, path, NULL);
+}
+static void pick_appearance(GtkToggleButton *w, void *choice) {
+  if (!gtk_toggle_button_get_active(w))
+    return;
+  appearance = GPOINTER_TO_UINT(choice);
+  g_key_file_set_string(preferences, "window", "appearance", appearances[appearance]);
+  save_preferences();
+  load_style();
+}
+static Widget *appearance_switch(void) {
+  static const struct { guint value; const char *icon, *name; } choices[] = {
+      {LIGHT, "bloody-light-symbolic", "Light"},
+      {DARK, "bloody-dark-symbolic", "Dark"},
+      {SYSTEM, "bloody-system-symbolic", "System"}};
+  Widget *group = box(GTK_ORIENTATION_HORIZONTAL, 0), *first = NULL;
+  style(group, "segments");
+  accessible_name(group, "Appearance");
+  for (guint i = 0; i < G_N_ELEMENTS(choices); i++) {
+    Widget *w = gtk_radio_button_new_from_widget(first ? GTK_RADIO_BUTTON(first) : NULL);
+    first = first ? first : w;
+    gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(w), FALSE);
+    gtk_container_add(GTK_CONTAINER(w), gtk_image_new_from_icon_name(choices[i].icon, GTK_ICON_SIZE_BUTTON));
+    accessible_name(w, choices[i].name);
+    gtk_widget_set_tooltip_text(w, choices[i].name);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w), choices[i].value == appearance);
+    g_signal_connect(w, "toggled", G_CALLBACK(pick_appearance), GUINT_TO_POINTER(choices[i].value));
+    add(group, w, 1);
+  }
+  return group;
+}
+/* Geist ships with the window, so it looks the same whatever fonts are installed.
+   GTK already loads fontconfig, so look the call up instead of linking it again. */
+static void load_fonts(void) {
+  int (*add_font)(void *, const unsigned char *) = NULL;
+  *(void **)&add_font = dlsym(RTLD_DEFAULT, "FcConfigAppFontAddFile");
+  g_autofree char *folder = g_build_filename(g_get_user_cache_dir(), "bloody", NULL);
+  static const char *const names[] = {"Geist-Regular.ttf", "Geist-SemiBold.ttf",
+                                      "GeistMono-Regular.ttf"};
+  g_mkdir_with_parents(folder, 0700);
+  for (guint i = 0; add_font && i < G_N_ELEMENTS(names); i++) {
+    g_autofree char *path = g_build_filename(folder, names[i], NULL);
+    g_autofree char *source = g_strconcat("/bloody/fonts/", names[i], NULL);
+    g_autoptr(GBytes) font = g_resources_lookup_data(source, G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+    GStatBuf there;
+    if (font && (g_stat(path, &there) || (gsize)there.st_size != g_bytes_get_size(font)))
+      g_file_set_contents(path, g_bytes_get_data(font, NULL), g_bytes_get_size(font), NULL);
+    add_font(NULL, (const unsigned char *)path);
+  }
+}
+/* The window appears once it has something to show, not as an empty frame. */
+static gboolean appear(gpointer waited) {
+  if (gtk_widget_get_visible(window) || (!waited && (!ready || !scheme_known)))
+    return G_SOURCE_REMOVE;
+  if (!ready)
+    set_notice(fd >= 0 ? "Connecting to the local service…" :
+                         "Could not reach the local service. Reopen Bloody to reconnect.");
+  gtk_window_present(GTK_WINDOW(window));
+  update_layout();
+  gtk_widget_grab_focus(panels[side != 0].entry);
+  return G_SOURCE_REMOVE;
+}
+/* Opening Bloody again brings the open window forward. */
+static void raise_window(GApplication *app, gpointer unused) {
+  if (window && gtk_widget_get_visible(window))
+    gtk_window_present(GTK_WINDOW(window));
+}
+static void remember_size(void) {
+  gboolean large = gtk_window_is_maximized(GTK_WINDOW(window));
+  int width, height;
+  gtk_window_get_size(GTK_WINDOW(window), &width, &height);
+  if (!large) {
+    g_key_file_set_integer(preferences, "window", "width", width);
+    g_key_file_set_integer(preferences, "window", "height", height);
+  }
+  g_key_file_set_boolean(preferences, "window", "maximized", large);
+  save_preferences();
 }
 /* GTK 3 CSS cannot tell keyboard focus from a click, so mark the window. */
 static void track_input(GdkEvent *event, gpointer unused) {
@@ -1997,7 +2245,17 @@ static void track_input(GdkEvent *event, gpointer unused) {
 }
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
+  load_fonts();
   gtk_init(&argc, &argv);
+  g_autoptr(GApplication) app = g_application_new("io.github.metaloozee.bloody", G_APPLICATION_DEFAULT_FLAGS);
+  g_signal_connect(app, "activate", G_CALLBACK(raise_window), NULL);
+  if (g_application_register(app, NULL, NULL) && g_application_get_is_remote(app)) {
+    g_application_activate(app);
+    g_dbus_connection_flush_sync(g_application_get_dbus_connection(app), NULL, NULL);
+    gdk_notify_startup_complete();
+    return 0;
+  }
+  load_preferences();
   if (argc == 4 && !strcmp(argv[1], "--open")) {
     selected = strtoul(argv[2], NULL, 10);
     side = strtoul(argv[3], NULL, 10);
@@ -2017,6 +2275,7 @@ int main(int argc, char **argv) {
   window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   gtk_icon_theme_add_resource_path(gtk_icon_theme_get_default(), "/bloody/icons");
   load_style();
+  follow_desktop();
   GtkSettings *desktop = gtk_settings_get_default();
   g_signal_connect(desktop, "notify::gtk-theme-name", G_CALLBACK(load_style), NULL);
   g_signal_connect(desktop, "notify::gtk-application-prefer-dark-theme",
@@ -2024,7 +2283,18 @@ int main(int argc, char **argv) {
   gdk_event_handler_set(track_input, NULL, NULL);
   gtk_window_set_title(GTK_WINDOW(window), "Bloody");
   gtk_window_set_default_icon_name("bloody");
-  gtk_window_set_default_size(GTK_WINDOW(window), 1080, 740);
+  int width = g_key_file_get_integer(preferences, "window", "width", NULL);
+  int height = g_key_file_get_integer(preferences, "window", "height", NULL);
+  gtk_window_set_default_size(GTK_WINDOW(window), width > 0 ? width : 1080, height > 0 ? height : 740);
+  if (g_key_file_get_boolean(preferences, "window", "maximized", NULL))
+    gtk_window_maximize(GTK_WINDOW(window));
+  /* An empty title bar makes GTK draw the frame and leaves the headers to do the rest. */
+  Widget *none = box(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_window_set_titlebar(GTK_WINDOW(window), none);
+  gtk_widget_set_no_show_all(none, TRUE);
+  gtk_widget_hide(none);
+  g_signal_connect(window, "window-state-event", G_CALLBACK(window_state), NULL);
+  g_signal_connect(desktop, "notify::gtk-decoration-layout", G_CALLBACK(fill_controls), NULL);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
   g_signal_connect(window, "delete-event", G_CALLBACK(closing), NULL);
   g_signal_connect(window, "key-press-event", G_CALLBACK(sheet_key), NULL);
@@ -2035,23 +2305,29 @@ int main(int argc, char **argv) {
   gtk_container_add(GTK_CONTAINER(window), stage);
   service_notice = wrapped("", "notice", 95);
   gtk_label_set_selectable(GTK_LABEL(service_notice), TRUE);
-  add(body, service_notice, 0);
+  gtk_widget_set_no_show_all(service_notice, TRUE);
   Widget *root = box(GTK_ORIENTATION_HORIZONTAL, 0);
   add(body, root, 1);
-  sidebar = box(GTK_ORIENTATION_VERTICAL, 8);
+  add(body, service_notice, 0);
+  sidebar = box(GTK_ORIENTATION_VERTICAL, 0);
   style(sidebar, "sidebar");
   gtk_widget_set_size_request(sidebar, 240, -1);
   gtk_box_pack_start(GTK_BOX(root), sidebar, FALSE, TRUE, 0);
+  add(header(sidebar, 0), icon_button("bloody-sidebar-symbolic", "Hide bots", G_CALLBACK(toggle), NULL), 0);
+  Widget *list = box(GTK_ORIENTATION_VERTICAL, 8);
+  style(list, "bots");
+  add(sidebar, list, 1);
   bots = box(GTK_ORIENTATION_VERTICAL, 4);
   Widget *sc = gtk_scrolled_window_new(NULL, NULL);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sc), GTK_POLICY_NEVER,
                                  GTK_POLICY_AUTOMATIC);
   gtk_container_add(GTK_CONTAINER(sc), bots);
-  add(sidebar, sc, 1);
+  add(list, sc, 1);
   Widget *links = box(GTK_ORIENTATION_VERTICAL, 4);
   sidebar_link(links, "bloody-add-symbolic", "New bot", G_CALLBACK(new_bot));
   sidebar_link(links, "bloody-usage-symbolic", "Usage", G_CALLBACK(show_usage));
-  add(sidebar, links, 0);
+  add(list, links, 0);
+  add(list, appearance_switch(), 0);
   views = box(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_box_set_homogeneous(GTK_BOX(views), TRUE);
   add(root, views, 1);
@@ -2059,9 +2335,8 @@ int main(int argc, char **argv) {
     panel(&panels[i], i);
     add(views, panels[i].box, 1);
   }
-  gtk_widget_show_all(window);
-  set_notice(fd >= 0 ? "Connecting to the local service…" :
-                       "Could not reach the local service. Reopen Bloody to reconnect.");
+  fill_controls();
+  gtk_widget_show_all(stage);
   for (guint i = 0; i < G_N_ELEMENTS(panels); i++) {
     Panel *p = &panels[i];
     Widget *hidden[] = {p->status_row, p->detail, p->approval, p->recover, p->choose};
@@ -2069,10 +2344,9 @@ int main(int argc, char **argv) {
       gtk_widget_hide(hidden[j]);
     update_composer(p);
   }
-  update_layout();
-  gtk_widget_grab_focus(panels[0].entry);
   if (fd >= 0)
     g_timeout_add(60, poll_state, NULL);
+  g_timeout_add(fd >= 0 ? 1500 : 0, appear, GINT_TO_POINTER(1));
   gtk_main();
   return 0;
 }

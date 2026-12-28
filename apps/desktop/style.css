@@ -8,7 +8,15 @@
   -gtk-icon-shadow: none;
 }
 window { background-color: @ground; color: @ink; }
-window, menu, tooltip { font-size: 14px; }
+window, menu, tooltip { font-family: "Geist"; font-size: 14px; }
+/* The window draws its own frame. Only this frame has a shadow, and it is also where resizing starts. */
+decoration { margin: 12px; border-radius: 12px; background-color: transparent; box-shadow: 0 4px 12px alpha(black, 0.3), 0 0 0 1px alpha(black, 0.2); }
+window.csd, .csd .shade, .csd .clear { border-radius: 12px; }
+.maximized decoration, .fullscreen decoration, .tiled decoration { margin: 0; border-radius: 0; box-shadow: none; }
+window.maximized, window.fullscreen, window.tiled,
+.maximized .shade, .fullscreen .shade, .tiled .shade { border-radius: 0; }
+window.solid-csd { border-radius: 0; }
+.solid-csd decoration { margin: 0; padding: 4px; border-radius: 0; background-color: @surface; box-shadow: none; }
 scrolledwindow, viewport, textview, textview text { background-color: transparent; color: @ink; }
 textview text selection, label selection, entry selection { background-color: @ink; color: @ground; }
 
@@ -30,7 +38,8 @@ button.primary { background-color: @ink; color: @ground; }
 button.primary:disabled { background-color: @surface; color: @muted; }
 button.icon { min-width: 24px; padding: 4px; }
 
-.sidebar { padding: 8px 8px 16px; background-color: @ground; border-right: 1px solid @surface; }
+.sidebar { background-color: transparent; border-right: 1px solid @surface; }
+.bots { padding: 0 8px 16px; }
 .row { padding: 4px 8px; }
 .dot { min-width: 4px; min-height: 4px; border-radius: 4px; background-color: @ink; animation: dot 1.2s ease-in-out infinite; }
 .dot:nth-child(2) { animation-delay: 0.15s; }
@@ -51,7 +60,7 @@ button.icon { min-width: 24px; padding: 4px; }
 .title { font-size: 14px; font-weight: 600; }
 .heading { font-size: 16px; font-weight: 600; }
 .muted { color: @muted; }
-.notice { padding: 8px 16px; background-color: @surface; }
+.notice { margin: 0 8px 8px; padding: 8px 12px; border-radius: 12px; background-color: @surface; }
 
 .messages { padding: 16px 0 24px; }
 .mine, .theirs { padding: 8px 12px; border-radius: 12px; font-size: 16px; }
@@ -63,7 +72,7 @@ button.thread { padding: 12px; border-color: @surface; border-radius: 12px; }
 button.thread.selected { border-color: @ink; }
 
 .block { padding: 12px; border-radius: 12px; background-color: @surface; }
-.command { font-family: monospace; }
+.command { font-family: "Geist Mono", monospace; }
 .block button.filled { background-color: @ground; }
 
 /* Sheets */
@@ -93,6 +102,8 @@ button.portrait { padding: 0; border-radius: 12px; }
 .segments { padding: 4px; border-radius: 12px; background-color: @ground; }
 .segments button { padding: 0 4px; }
 .segments button:hover { background-color: transparent; }
+.sidebar .segments { background-color: @surface; }
+.sidebar .segments button:checked { background-color: @ground; }
 .segments button:checked { background-color: @surface; font-weight: 600; }
 .composer { padding: 4px; border-radius: 12px; background-color: @surface; }
 .composer textview, .composer .placeholder { font-size: 16px; }
