@@ -42,6 +42,11 @@ pub fn record_command(mut t: Thread, command: Command) {
     t.commands = move kept
 }
 
+pub fn command_line(t: Thread, id: str) -> str {
+    for c in t.commands { if c.id == id { return c.line.clone() } }
+    ""
+}
+
 pub fn add_output(mut t: Thread, id: str, text: str) {
     for i in 0..t.commands.len() {
         if t.commands[i].id == id && t.commands[i].state == "inProgress" {

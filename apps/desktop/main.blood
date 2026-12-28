@@ -1,24 +1,25 @@
 namespace desktop
 
 extern service Window {
-    fn begin(user: [u8], connection: [u8], account: [u8], memory_reserved: u64, connected: bool) = "window_begin"
-    fn observe(index: u64, parent: u64, replies: u64, messages: u64, last_sent: [u8], visible: bool, busy: bool) = "window_observe"
+    fn begin(user: [u8], connection: [u8], memory_reserved: u64, connected: bool) = "window_begin"
+    fn observe(index: u64, parent: u64, replies: u64, messages: u64, last_sent: [u8], visible: bool) = "window_observe"
     fn bot(index: u64, name: [u8], look: u64, busy: bool, selected: bool) = "window_bot"
-    fn model(name: [u8]) = "window_model"
-    fn settings(model: [u8], mode: u64, active: bool, has_session: bool, pending: bool, next_model: [u8], next_mode: u64) = "window_settings"
+    fn provider(which: u64, account: [u8], connection: [u8], connected: bool, installed: bool, usage: [u8], reason: [u8], credits: [u8]) = "window_provider"
+    fn providers_end() = "window_providers_end"
+    fn model(provider: u64, id: [u8], name: [u8]) = "window_model"
+    fn settings(provider: u64, model: [u8], mode: u64, active: bool, has_session: bool, pending: bool) = "window_settings"
     fn memory(id: u64, text: [u8], always: bool) = "window_memory"
     fn schedule(id: u64, title: [u8], task: [u8], cadence: [u8], next: [u8], paused: bool, stopped: bool, running: bool) = "window_schedule"
     fn occurrence(at: [u8], outcome: [u8]) = "window_occurrence"
     fn schedule_card(id: u64, title: [u8], detail: [u8], busy: bool, problem: bool) = "window_schedule_card"
-    fn limit(name: [u8], left: u64, minutes: u64, resets_at: u64) = "window_limit"
-    fn usage(state: [u8], reason: [u8], credits: [u8]) = "window_usage"
+    fn limit(provider: u64, name: [u8], left: u64, minutes: u64, resets_at: u64) = "window_limit"
     fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool, back: u64) = "window_panel"
     fn message(mine: bool, face: u64, text: [u8]) = "window_message"
     fn files(paths: [u8], count: u64) = "window_files"
     fn command(line: [u8], output: [u8], state: [u8], exit: [u8]) = "window_command"
     fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], busy: bool, waiting: bool, open: bool) = "window_card"
     fn activity(command: [u8], status: [u8], state: [u8], token: [u8], action: [u8], can_answer: bool, fresh: bool, can_recover: bool, retry: bool) = "window_activity"
-    fn end(has_side: bool, can_reconnect: bool) = "window_end"
+    fn end(has_side: bool, can_reconnect: bool, stops_work: bool) = "window_end"
 }
 
 priv fn mode(p: bots.Permission) -> u64 {
@@ -27,6 +28,18 @@ priv fn mode(p: bots.Permission) -> u64 {
         .ApproveForMe => 1,
         .FullAccess => 2,
     }
+}
+
+priv fn slot(p: bots.Provider) -> u64 {
+    match p {
+        .Codex => 0,
+        .Claude => 1,
+    }
+}
+
+priv fn show_provider(p: bots.Provider, account: str, connection: str, connected: bool, installed: bool, usage: bots.Usage) needs { Window } {
+    Window.provider(slot(p),account,connection,connected,installed,usage.state,usage.reason,usage.credits)
+    for limit in usage.limits { Window.limit(slot(p),limit.name,limit.left,limit.minutes,limit.resets_at) }
 }
 
 /// Names what an idle thread is waiting on: another bot, or its own side thread.
@@ -74,7 +87,7 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
     let side = t.parent != 0
     let subtitle = if side { "Side thread" } else if index == 0 { "Chief of staff" } else { t.instructions.clone() }
     let onboarding = index == 0 && w.onboarding < 2
-    let available = w.connected && w.models.contains(t.model)
+    let available = bots.available(w,t)
     let enabled = !pending && !t.busy && (onboarding || available)
     let can_share = side && t.owner == 0 && !pending && !t.busy && !w.threads[t.parent - 1].busy &&
         t.state == "completed" && t.status.is_empty() && !t.history.is_empty() && !t.history[t.history.len() - 1].mine
@@ -93,8 +106,8 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
         t.status.clone()
     } else if pending {
         "Waiting for the execution settings to take effect."
-    } else if !enabled && !t.busy && !w.connected {
-        w.connection.clone()
+    } else if !enabled && !t.busy && !bots.reachable(w,t) {
+        bots.blocker(w,t)
     } else { "" }
     for c in t.commands { Window.command(c.line,c.output,c.state,c.exit) }
     let details = t.activity.clone()
@@ -102,7 +115,7 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
         if !details.is_empty() { details.push("\n") }
         details.push("${decision.tool} · ${decision.outcome}")
     }
-    Window.activity(details,status,t.state,t.approval,t.action,w.connected && !t.stopping && !pending,t.fresh_required,enabled && available,t.retry_pending)
+    Window.activity(details,status,t.state,t.approval,t.action,(w.connected || t.provider == .Claude) && !t.stopping && !pending,t.fresh_required,enabled && available,t.retry_pending)
 }
 
 @export("bloody_desktop")
@@ -115,14 +128,19 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
     let t = w.threads[selected]
     let has_side = side > 0 && side < w.threads.len() && side != selected && bots.root(w,side) == selected
     let memory_reserved: u64 = if selected == 0 && w.onboarding < 2 { 2 - w.onboarding.to_u64() } else { 0 }
-    Window.begin(bots.user_name(w),w.connection,w.account,memory_reserved,w.connected)
-    for m in w.models { Window.model(m) }
-    for limit in w.usage.limits { Window.limit(limit.name,limit.left,limit.minutes,limit.resets_at) }
-    Window.usage(w.usage.state,w.usage.reason,w.usage.credits)
-    let reconnect = !w.connected
+    Window.begin(bots.user_name(w),bots.blocker(w,t),memory_reserved,bots.reachable(w,t))
+    // Without either program, both rows say what to install.
+    let neither = w.missing && w.claude.missing
+    show_provider(.Codex,w.account,w.connection,w.connected,!w.missing || neither,w.usage)
+    for m in w.models { Window.model(0,m,m) }
+    show_provider(.Claude,w.claude.account,w.claude.connection,w.claude.connected,!w.claude.missing || neither,w.claude.usage)
+    for m in w.claude.models { Window.model(1,m.id,m.name) }
+    Window.providers_end()
+    let stops_work = w.threads.any({ item => item.busy && item.provider == .Codex })
+    let reconnect = !w.connected || !stops_work
     for i in 0..w.threads.len() {
         let item = w.threads[i]
-        if item.busy && (item.stopping || item.status.starts_with("Stop unconfirmed.")) { reconnect = true }
+        if item.provider == .Codex && item.busy && (item.stopping || item.status.starts_with("Stop unconfirmed.")) { reconnect = true }
         let replies: u64 = 0
         let last_sent: u64 = item.history.len()
         for j in 0..item.history.len() {
@@ -131,9 +149,9 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
         let top = if item.parent > 0 { bots.root(w,i) + 1 } else { 0 }
         let visible = i == selected || (has_side && i == side)
         if last_sent < item.history.len() {
-            Window.observe(i,top,replies,item.history.len(),item.history[last_sent].text,visible,item.busy)
+            Window.observe(i,top,replies,item.history.len(),item.history[last_sent].text,visible)
         } else {
-            Window.observe(i,top,replies,item.history.len(),"",visible,item.busy)
+            Window.observe(i,top,replies,item.history.len(),"",visible)
         }
     }
     let active = t.busy
@@ -152,7 +170,7 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
             if !item.session.is_empty() || item.fresh_required { has_session = true }
         }
     }
-    Window.settings(t.model,mode(t.permission),active,has_session,t.pending_settings,t.pending_model,mode(t.pending_permission))
+    Window.settings(slot(t.provider),t.model,mode(t.permission),active,has_session,t.pending_settings)
     for item in t.memory { Window.memory(item.id,item.text,item.always) }
     for s in t.schedules {
         Window.schedule(s.id,s.title,s.task,bots.cadence(s),s.next_at,s.state == .Paused,s.state == .Stopped,bots.running(s))
@@ -166,6 +184,6 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
         let held = bots.chain(w,side).any({ bot => w.threads[bot].pending_settings })
         draw(w,w.threads[side],side,held,w.threads.len())
     }
-    Window.end(has_side,reconnect)
+    Window.end(has_side,reconnect,stops_work)
     1
 }

@@ -11,8 +11,8 @@ When a time comes, the bot starts a turn in the same conversation with the botâ€
 | Outcome | Meaning |
 | --- | --- |
 | Completed | The bot gave its result. |
-| Failed | Codex or the task failed. |
-| Interrupted | The user stopped it, or the service or Codex stopped. The task may have been partly done. |
+| Failed | The provider or the task failed. |
+| Interrupted | The user stopped it, or the service or provider stopped. The task may have been partly done. |
 | Missed | It never started. |
 
 - **A due time is handled once.** The next one is always later than the last one recorded, even if the clock is set back.

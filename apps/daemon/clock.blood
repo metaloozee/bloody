@@ -48,11 +48,12 @@ priv fn tick(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Host } 
                 } else {
                     let end = s.next + bots.grace + 1
                     if alarm == 0 || end < alarm { alarm = end }
-                    // Codex may have been unreachable at login or after sleep.
-                    if !w.connected && runtime.phase.is_empty() {
+                    // The provider may have been unreachable at login or after sleep.
+                    let provider = w.threads[i].provider
+                    if !bots.linked(w,provider) && idle(runtime,provider) {
                         if now >= runtime.retry_at {
                             runtime.retry_at = now + 60
-                            append(mut rpc,reconnect(mut w,mut runtime))
+                            append(mut rpc,link(mut w,mut runtime,provider))
                         }
                         alarm = std.num.min(alarm,runtime.retry_at)
                     }

@@ -1,0 +1,514 @@
+/// Runs a bot's turns with the user's installed Claude Code: one process for each turn.
+namespace daemon
+
+/// The channel of the process that reports the account, models and usage. Threads use their index.
+const hub: u64 = 1000000000
+
+/// Something to do with a Claude process. It waits until the workspace is saved, like Codex requests do.
+priv struct Order {
+    channel: u64
+    kind: str
+    text: str = ""
+}
+
+/// How a turn ended, kept until its process has saved the session and exited.
+priv struct Outcome {
+    state: str
+    reason: str = ""
+    kind: str = ""
+}
+
+priv fn order(mut runtime: Runtime, channel: u64, kind: str, text: str) {
+    runtime.orders.push(Order { channel: channel, kind: kind.clone(), text: text.clone() })
+}
+
+priv fn send(mut runtime: Runtime, i: u64, line: str) { order(mut runtime,i,"send",line) }
+
+priv fn carry_out(mut runtime: Runtime) needs { Host } {
+    let orders = std.mem.take(mut runtime.orders)
+    for o in orders {
+        match o.kind {
+            "start" => Host.agent(o.channel,o.text),
+            "send" => Host.agent_send(o.channel,o.text),
+            "close" => Host.agent_close(o.channel),
+            "kill" => Host.agent_kill(o.channel),
+            _ => Host.agent_expire(o.channel,if o.kind == "expire long" { 30 } else { 5 }),
+        }
+    }
+}
+
+/// Asks Claude Code who is signed in and which models it has. Work in progress goes on.
+priv fn check_claude(mut w: bots.Workspace, mut runtime: Runtime, usage: bool) {
+    runtime.claude_usage = usage
+    runtime.claude_busy = true
+    if !w.claude.connected { w.claude.connection = "Connecting to Claude…" }
+    order(mut runtime,hub,"kill","")
+    order(mut runtime,hub,"start",claude.check())
+    order(mut runtime,hub,"expire long","")
+    send(mut runtime,hub,claude.initialize(""))
+}
+
+priv fn claude_down(mut w: bots.Workspace, reason: str) {
+    w.claude.connected = false
+    w.claude.models = []
+    w.claude.usage = bots.Usage {}
+    w.claude.connection = reason.clone()
+}
+
+/// The account a process would use. Empty when nobody is signed in.
+priv fn claude_account(reply: std.json.Cursor) -> str {
+    let account = reply.field("account") ?? { return "" }
+    let key = val(account,"apiKeySource")
+    if !key.is_empty() && key != "none" { return "API key" }
+    let service = val(account,"apiProvider")
+    if !service.is_empty() && service != "firstParty" { return service }
+    let email = val(account,"email")
+    if !email.is_empty() { return email }
+    let plan = val(account,"subscriptionType")
+    if !plan.is_empty() { return plan }
+    let token = val(account,"tokenSource")
+    if token.is_empty() || token == "none" { "" } else { "Access token" }
+}
+
+/// Bloody keeps to one account, so a new sign-in can't quietly change who pays. Returns why it can't be used.
+priv fn claude_blocker(mut w: bots.Workspace, account: str) -> str {
+    if account.is_empty() { return "Sign in with claude auth login, then reconnect." }
+    if w.claude.account.is_empty() { w.claude.account = account.clone() }
+    if w.claude.account == account {
+        w.claude.offered = ""
+        return ""
+    }
+    w.claude.offered = account.clone()
+    "Claude Code now uses another account: $account. Reconnect to switch to it."
+}
+
+priv fn claude_models(mut w: bots.Workspace, reply: std.json.Cursor) {
+    let list = reply.field("models") ?? { return }
+    let models: Vec<bots.Model> = []
+    let fallback: Vec<bots.Model> = []
+    while (list.next_elem() ?? .None) is .Some(entry) {
+        let id = val(entry,"value")
+        let name = val(entry,"displayName")
+        if id.is_empty() || id.contains("\n") { continue }
+        let model = bots.Model { id: id.clone(), name: if name.is_empty() { id.clone() } else { name }, full: val(entry,"resolvedModel") }
+        // "default" only repeats one of the others.
+        if id == "default" { fallback.push(move model) } else { models.push(move model) }
+    }
+    w.claude.models = if models.is_empty() { move fallback } else { move models }
+}
+
+priv fn hub_event(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) needs { Host } {
+    if val(c,"type") != "control_response" { return }
+    let response = c.field("response") ?? { return }
+    let reply = response.field("response") ?? std.json.Cursor.new("{}")
+    let id = val(response,"request_id")
+    if id == "initialize" {
+        let problem = if val(response,"subtype") == "success" { claude_blocker(mut w,claude_account(reply)) } else { "Couldn’t verify Claude. Update Claude Code, then reconnect." }
+        if problem.is_empty() {
+            claude_models(mut w,reply)
+            w.claude.connected = !w.claude.models.is_empty()
+            w.claude.connection = if w.claude.connected { "" } else { "Claude didn’t provide a model list. Reconnect to try again." }
+            w.claude.missing = false
+        } else {
+            claude_down(mut w,problem)
+            w.claude.missing = false
+        }
+        if runtime.claude_usage && w.claude.connected {
+            send(mut runtime,hub,claude.usage())
+            return
+        }
+    } else if id == "usage" {
+        w.claude.usage = claude_usage(response,reply)
+    } else { return }
+    runtime.claude_busy = false
+    order(mut runtime,hub,"kill","")
+}
+
+priv fn hub_ended(mut w: bots.Workspace, mut runtime: Runtime, code: str) {
+    if !runtime.claude_busy { return }
+    runtime.claude_busy = false
+    if runtime.claude_usage && w.claude.connected {
+        w.claude.usage = bots.Usage { state: "failed", reason: "Couldn’t load usage from Claude." }
+        return
+    }
+    claude_down(mut w,if code == "127" { "Install Claude Code, then reconnect." } else { "Couldn’t start Claude Code. Run claude in a terminal to check it, then reconnect." })
+    w.claude.missing = code == "127"
+}
+
+/// Starts a turn's process. The message follows once the process has shown its account.
+priv fn begin_claude(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
+    runtime.runs[i].bind_id = request_id(mut runtime)
+    order(mut runtime,i,"start",claude.turn(w.threads[i]))
+    send(mut runtime,i,claude.initialize(bots.brief(w,i)))
+}
+
+/// Ends a turn at once. The process can't do anything more.
+priv fn abandon(mut w: bots.Workspace, mut runtime: Runtime, i: u64, state: str, reason: str) {
+    let early = runtime.runs[i].bind_id != 0 && runtime.runs[i].cause != .Schedule
+    order(mut runtime,i,"kill","")
+    finish(mut w.threads[i],mut runtime.runs[i],state,reason)
+    // Nothing is left to wait for, so another try would only fail again.
+    if early && can_dispatch(w,i) { w.threads[i].wake = false }
+}
+
+priv fn stop_claude(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
+    runtime.runs[i].stop_id = request_id(mut runtime)
+    runtime.runs[i].queued = []
+    clear_approval(mut w.threads[i],mut runtime.runs[i],"dismissed")
+    send(mut runtime,i,claude.interrupt())
+    order(mut runtime,i,"expire","")
+}
+
+/// Claude Code checked its account. Sends the message if everything still matches.
+priv fn claude_ready(mut w: bots.Workspace, mut runtime: Runtime, i: u64, response: std.json.Cursor) {
+    if runtime.runs[i].bind_id == 0 { return }
+    let reply = response.field("response") ?? std.json.Cursor.new("{}")
+    let problem = if val(response,"subtype") == "success" { claude_blocker(mut w,claude_account(reply)) } else { "Couldn’t verify Claude. Update Claude Code, then reconnect." }
+    if !problem.is_empty() {
+        claude_down(mut w,problem)
+        abandon(mut w,mut runtime,i,"waiting",problem)
+        return
+    }
+    send(mut runtime,i,claude.say(start_message(mut w,mut runtime,i)))
+}
+
+/// The turn is about to run. Checks that it runs as the user chose.
+priv fn claude_started(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) {
+    let session = val(c,"session_id")
+    let wanted = claude.mode(w.threads[i].permission)
+    let mode = val(c,"permissionMode")
+    if mode != wanted && !(wanted == "default" && mode == "manual") {
+        let reason = match w.threads[i].permission {
+            .ApproveForMe => "Claude can’t use Approve for me with this account or model. Choose another permission or model in Settings.",
+            _ => "Claude didn’t apply the chosen permission. Review Settings, then try again.",
+        }
+        abandon(mut w,mut runtime,i,"waiting",reason)
+        return
+    }
+    let running = val(c,"model")
+    for m in w.claude.models {
+        if m.id == w.threads[i].model && !m.full.is_empty() && running != m.id && !running.starts_with(m.full) && !m.full.starts_with(running) {
+            abandon(mut w,mut runtime,i,"waiting","Claude chose another model, $running. Pick a model in Settings, then try again.")
+            return
+        }
+    }
+    if session.is_empty() || (!w.threads[i].session.is_empty() && w.threads[i].session != session) {
+        abandon(mut w,mut runtime,i,"waiting","Claude opened a different session. Try again.")
+        return
+    }
+    if !w.threads[i].turn.is_empty() { return }
+    w.threads[i].session = session.clone()
+    w.threads[i].turn = val(c,"uuid")
+    if w.threads[i].turn.is_empty() { w.threads[i].turn = session.clone() }
+    if runtime.runs[i].fresh { w.threads[i].tools = bots.tool_version }
+    let sent = runtime.runs[i].shared_bytes
+    let later = w.threads[i].shared[sent..w.threads[i].shared.len()].clone()
+    w.threads[i].shared = move later
+}
+
+/// What a permission request would do, in the user's terms.
+priv fn claude_action(request: std.json.Cursor) -> str {
+    let input = request.field("input") ?? { return "" }
+    let tool = val(request,"tool_name")
+    let what = if tool == "Bash" { val(input,"command") } else if tool == "Write" {
+        "${val(input,"file_path")}\n\n${val(input,"content")}"
+    } else if tool == "Edit" {
+        "${val(input,"file_path")}\n\nReplace:\n${val(input,"old_string")}\n\nWith:\n${val(input,"new_string")}"
+    } else if tool == "WebFetch" { val(input,"url") } else if tool == "WebSearch" { val(input,"query") } else { raw(input) }
+    if what.trim().is_empty() { what = raw(input) }
+    let blocked = val(request,"blocked_path")
+    let reason = val(request,"decision_reason")
+    if !blocked.is_empty() && tool == "Bash" { what.push("\nPath: $blocked") }
+    if !reason.is_empty() { what.push("\n$reason") }
+    what
+}
+
+priv fn claude_permission(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) {
+    let id = val(c,"request_id")
+    let request = c.field("request") ?? { return }
+    if !w.threads[i].approval.is_empty() && !w.threads[i].stopping {
+        // Claude can ask about several calls at once. The user answers one at a time.
+        if runtime.runs[i].queued.len() < 16 { runtime.runs[i].queued.push(raw(c)) } else { send(mut runtime,i,claude.deny(id,"Too many requests are waiting.")) }
+        return
+    }
+    let title = val(request,"display_name")
+    let tool = if title.is_empty() { val(request,"tool_name") } else { title }
+    let action = claude_action(request)
+    let input = raw(request.field("input") ?? std.json.Cursor.new("{}"))
+    let asks_user = request.bool_or("requires_user_interaction",false) ?? true
+    if w.threads[i].stopping || held(w,i) || asks_user || action.is_empty() || action.len() > 16384 {
+        w.threads[i].decisions.push(bots.ApprovalRecord { tool: tool.clone(), outcome: "unavailable" })
+        if !w.threads[i].stopping { w.threads[i].activity = "Claude requested an action Bloody couldn’t present for approval." }
+        send(mut runtime,i,claude.deny(id,"Bloody couldn’t show this request to the user, so it was not approved."))
+        return
+    }
+    let number = request_id(mut runtime)
+    runtime.runs[i].approval_id = id.clone()
+    runtime.runs[i].approval_kind = tool.clone()
+    runtime.runs[i].approval_accept = claude.allow(id,input)
+    runtime.runs[i].approval_decline = claude.deny(id,"The user declined this action.")
+    w.threads[i].approval = "$number:${w.threads[i].session}:${w.threads[i].turn}"
+    w.threads[i].action = "$tool\n$action"
+    w.threads[i].state = "waiting"
+    w.threads[i].status = "Waiting for your approval"
+}
+
+/// Shows the next waiting request, if there is one.
+priv fn next_permission(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
+    while w.threads[i].approval.is_empty() && !runtime.runs[i].queued.is_empty() {
+        let next = runtime.runs[i].queued.try_remove(0) ?? { return }
+        claude_permission(mut w,mut runtime,i,std.json.Cursor.new(next))
+    }
+}
+
+priv fn claude_withdrew(mut w: bots.Workspace, mut runtime: Runtime, i: u64, id: str) {
+    let kept: Vec<str> = []
+    for entry in runtime.runs[i].queued {
+        if val(std.json.Cursor.new(entry),"request_id") != id { kept.push(entry.clone()) }
+    }
+    runtime.runs[i].queued = move kept
+    if runtime.runs[i].approval_id != id || id.is_empty() { return }
+    clear_approval(mut w.threads[i],mut runtime.runs[i],"dismissed")
+    if !w.threads[i].stopping {
+        w.threads[i].state = "running"
+        w.threads[i].status = "Working…"
+    }
+    next_permission(mut w,mut runtime,i)
+}
+
+/// Bloody's own tools reach Claude as an MCP server that this service answers for.
+priv fn claude_tools(mut w: bots.Workspace, mut runtime: Runtime, i: u64, id: str, message: std.json.Cursor) {
+    let method = val(message,"method")
+    let call = raw(message.field("id") ?? std.json.Cursor.new("0"))
+    let params = message.field("params") ?? std.json.Cursor.new("{}")
+    if method == "tools/call" {
+        let args = params.field("arguments") ?? std.json.Cursor.new("{}")
+        if w.threads[i].stopping || w.threads[i].turn.is_empty() {
+            send(mut runtime,i,claude.tool_answer(id,call,claude.result(false,"The user stopped this work.")))
+            return
+        }
+        let rpc = tool_call(mut w,mut runtime,i,val(params,"name"),args,"$id\n$call")
+        append(mut runtime.codex_later,rpc)
+        return
+    }
+    let result = match method {
+        "initialize" => claude.hello(val(params,"protocolVersion")),
+        "tools/list" => claude.tools(w.threads[i].parent == 0),
+        _ => "{}",
+    }
+    send(mut runtime,i,claude.tool_answer(id,call,result))
+}
+
+priv fn claude_text(mut content: std.json.Cursor) -> str {
+    let out = content.as_str() ?? ""
+    if !out.is_empty() { return out }
+    while (content.next_elem() ?? .None) is .Some(block) {
+        if val(block,"type") != "text" { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(val(block,"text"))
+    }
+    out
+}
+
+/// Claude said something or used a tool. Words before a tool are progress, not the reply.
+priv fn claude_spoke(mut t: bots.Thread, mut run: Run, message: std.json.Cursor) {
+    let content = message.field("content") ?? { return }
+    while (content.next_elem() ?? .None) is .Some(block) {
+        if val(block,"type") != "tool_use" { continue }
+        let id = val(block,"id")
+        let tool = val(block,"name")
+        let input = block.field("input") ?? std.json.Cursor.new("{}")
+        t.draft = ""
+        if tool == "Bash" {
+            let line = val(input,"command")
+            t.activity = line.clone()
+            if !id.is_empty() && !line.is_empty() { bots.record_command(mut t,bots.Command { id: id, line: line }) }
+            continue
+        }
+        let path = val(input,"file_path")
+        if path.is_empty() { path = val(input,"notebook_path") }
+        if !path.is_empty() && !id.is_empty() && (tool == "Write" || tool == "Edit" || tool == "NotebookEdit") { run.proposals.insert(id,path.clone()) }
+        t.activity = if path.is_empty() { tool.replace("mcp__bloody__","") } else { "$tool · $path" }
+    }
+}
+
+/// Results of the tools Claude used.
+priv fn claude_results(mut t: bots.Thread, mut run: Run, c: std.json.Cursor) {
+    let message = c.field("message") ?? { return }
+    let content = message.field("content") ?? { return }
+    let details = c.field("tool_result_meta") ?? std.json.Cursor.new("[]")
+    while (content.next_elem() ?? .None) is .Some(block) {
+        if val(block,"type") != "tool_result" { continue }
+        let id = val(block,"tool_use_id")
+        let failed = block.bool_or("is_error",false) ?? false
+        let refused = false
+        let at: u64 = 0
+        loop {
+            let detail = details.index(at) ?? { break }
+            let decision = detail.field("permission_decision") ?? std.json.Cursor.new("{}")
+            if val(detail,"id") == id && val(decision,"decision") == "reject" { refused = true }
+            at += 1
+        }
+        let path = run.proposals.lookup(id) ?? ""
+        if !path.is_empty() {
+            if !failed && path.starts_with("/") { bots.note_file(mut run.files,path,false) }
+            continue
+        }
+        if !t.commands.any({ command => command.id == id }) { continue }
+        let said = block.field("content") ?? std.json.Cursor.new("[]")
+        let output = claude_text(mut said)
+        // It says this instead of leaving the output empty.
+        if refused || output == "(Bash completed with no output)" { output = "" }
+        let exit = if failed { "" } else { "0" }
+        if failed && output.starts_with("Exit code ") {
+            let end = output.find("\n") ?? output.len()
+            exit = output["Exit code ".len()..end].clone()
+            output = if end < output.len() { output[end + 1..output.len()].clone() } else { "" }
+        }
+        bots.record_command(mut t,bots.Command { id: id, line: bots.command_line(t,id), output: output, state: if refused { "declined" } else if failed { "failed" } else { "completed" }, exit: exit })
+    }
+}
+
+priv fn claude_error(kind: str, text: str) -> str {
+    let words = if text.is_empty() || text.len() > 512 { "" } else { text.trim() }
+    match kind {
+        "authentication_failed" | "oauth_org_not_allowed" | "account_on_hold" | "verification_required" => "Claude’s sign-in expired or was rejected. Run claude auth login, then reconnect.",
+        "model_not_found" => "The selected Claude model is unavailable. Choose an available model in Settings.",
+        "rate_limit" | "billing_error" => if words.is_empty() { "Claude hit an account or usage limit. Check your allowance and try again when it resets." } else { words },
+        _ => if words.is_empty() { "Claude reported a failure. Check the last action before trying again." } else { words },
+    }
+}
+
+priv fn signed_out(kind: str) -> bool {
+    kind == "authentication_failed" || kind == "oauth_org_not_allowed" || kind == "account_on_hold" || kind == "verification_required"
+}
+
+/// The turn's last word. The process then saves its session and exits.
+priv fn claude_result(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) {
+    if runtime.runs[i].outcome is .Some(_) { return }
+    let text = val(c,"result")
+    let kind = runtime.runs[i].error.clone()
+    let missing = val(c,"startup_failure_reason") == "resume_target_not_found"
+    if text.is_empty() && (c.bool_or("is_error",false) ?? true) {
+        let errors = c.field("errors") ?? std.json.Cursor.new("[]")
+        let first = errors.index(0) ?? std.json.Cursor.new("\"\"")
+        text = first.as_str() ?? ""
+        if text.starts_with("No conversation found") { missing = true }
+        if text.starts_with("[") { text = "" }
+    }
+    let outcome = if w.threads[i].stopping {
+        Outcome { state: "interrupted", reason: "Interrupted. Check the last action before trying again." }
+    } else if missing {
+        Outcome { state: "missing", reason: "The session is no longer on this computer." }
+    } else if c.bool_or("is_error",false) ?? true {
+        let blocked = signed_out(kind) || kind == "model_not_found" || kind == "rate_limit" || kind == "billing_error"
+        Outcome { state: if blocked { "waiting" } else { "failed" }, reason: claude_error(kind,text), kind: kind }
+    } else if text.trim().is_empty() {
+        Outcome { state: "failed", reason: "Claude finished without a reply. Review activity before trying again." }
+    } else {
+        runtime.runs[i].reply = text.trim()
+        Outcome { state: "completed" }
+    }
+    runtime.runs[i].outcome = .Some(outcome)
+    runtime.runs[i].queued = []
+    order(mut runtime,i,"close","")
+    order(mut runtime,i,"expire","")
+}
+
+priv fn claude_ended(mut w: bots.Workspace, mut runtime: Runtime, i: u64, code: str) {
+    if !w.threads[i].busy || w.threads[i].provider != .Claude { return }
+    let early = runtime.runs[i].bind_id != 0
+    let known = std.mem.take(mut runtime.runs[i].outcome)
+    let .Some(outcome) = known else {
+        if code == "127" {
+            claude_down(mut w,"Install Claude Code, then reconnect.")
+            w.claude.missing = true
+        }
+        let reason = if code == "127" { "Claude Code isn’t installed any more. Install it, then reconnect." } else if early { "Couldn’t start Claude Code. Run claude in a terminal to check it, then try again." } else { "Interrupted. Check the last action before trying again." }
+        abandon(mut w,mut runtime,i,if early { "failed" } else { "interrupted" },reason)
+        return
+    }
+    if outcome.state == "missing" {
+        // The bot still has outcomes to report once the user allows a fresh session.
+        if runtime.runs[i].cause == .Outcome { w.threads[i].wake = true }
+        resume_failed(mut w,mut runtime,i,outcome.reason)
+        return
+    }
+    if outcome.state == "completed" && !w.threads[i].stopping {
+        let reply = runtime.runs[i].reply.clone()
+        show_files(mut w.threads[i],mut runtime.runs[i])
+        w.threads[i].history.push(bots.Message { mine: false, text: move reply })
+        finish(mut w.threads[i],mut runtime.runs[i],"completed","")
+        return
+    }
+    if signed_out(outcome.kind) { claude_down(mut w,outcome.reason) }
+    if outcome.kind == "model_not_found" {
+        let model = w.threads[i].model.clone()
+        let kept: Vec<bots.Model> = []
+        for m in w.claude.models { if m.id != model { kept.push(m.clone()) } }
+        w.claude.models = move kept
+    }
+    let state = if w.threads[i].stopping { "interrupted" } else { outcome.state.clone() }
+    abandon(mut w,mut runtime,i,state,outcome.reason)
+}
+
+/// Most of what streams in is a tool's input or bookkeeping, which changes nothing on screen.
+priv fn streams_nothing(c: std.json.Cursor) -> bool {
+    if val(c,"type") != "stream_event" { return false }
+    let event = c.field("event") ?? { return true }
+    let delta = event.field("delta") ?? { return true }
+    val(delta,"type") != "text_delta"
+}
+
+priv fn claude_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) {
+    if i >= w.threads.len() || !w.threads[i].busy || w.threads[i].provider != .Claude { return }
+    let kind = val(c,"type")
+    if kind == "control_response" {
+        let response = c.field("response") ?? { return }
+        if val(response,"request_id") == "initialize" { claude_ready(mut w,mut runtime,i,response) }
+    } else if kind == "control_request" {
+        let id = val(c,"request_id")
+        let request = c.field("request") ?? { return }
+        match val(request,"subtype") {
+            "can_use_tool" => claude_permission(mut w,mut runtime,i,c),
+            "mcp_message" => claude_tools(mut w,mut runtime,i,id,request.field("message") ?? std.json.Cursor.new("{}")),
+            _ => send(mut runtime,i,claude.refuse(id)),
+        }
+    } else if kind == "control_cancel_request" {
+        claude_withdrew(mut w,mut runtime,i,val(c,"request_id"))
+    } else if kind == "result" {
+        claude_result(mut w,mut runtime,i,c)
+    } else if w.threads[i].stopping || runtime.runs[i].outcome is .Some(_) || !val(c,"parent_tool_use_id").is_empty() {
+        return
+    } else if kind == "system" {
+        let subtype = val(c,"subtype")
+        if subtype == "init" { claude_started(mut w,mut runtime,i,c) }
+        if subtype == "api_retry" {
+            let error = val(c,"error")
+            if signed_out(error) {
+                claude_down(mut w,claude_error(error,""))
+                abandon(mut w,mut runtime,i,"waiting",claude_error(error,""))
+            } else { w.threads[i].status = "Claude is busy. Trying again…" }
+        }
+    } else if kind == "stream_event" {
+        let event = c.field("event") ?? { return }
+        let delta = event.field("delta") ?? { return }
+        w.threads[i].draft.push(val(delta,"text"))
+        if w.threads[i].approval.is_empty() { w.threads[i].status = "Working…" }
+    } else if kind == "assistant" {
+        let error = val(c,"error")
+        if !error.is_empty() { runtime.runs[i].error = error }
+        claude_spoke(mut w.threads[i],mut runtime.runs[i],c.field("message") ?? std.json.Cursor.new("{}"))
+    } else if kind == "user" {
+        claude_results(mut w.threads[i],mut runtime.runs[i],c)
+    }
+}
+
+/// Handles one event of a Claude process: `A` with a line it wrote, or `E` with its exit code.
+priv fn agent(mut w: bots.Workspace, mut runtime: Runtime, channel: u64, line: str, ended: bool) needs { Host } {
+    if channel == hub {
+        if ended { hub_ended(mut w,mut runtime,line) } else { hub_event(mut w,mut runtime,std.json.Cursor.new(line)) }
+    } else if channel < w.threads.len() {
+        if ended { claude_ended(mut w,mut runtime,channel,line) } else { claude_event(mut w,mut runtime,channel,std.json.Cursor.new(line)) }
+    }
+}

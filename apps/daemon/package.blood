@@ -1,5 +1,5 @@
 Package {
     name: "daemon"
     ffi: Ffi { symbols: ["bloody_service", "host_*"] }
-    deps: [Dep { name: "bots", caps: [] }, Dep { name: "codex", caps: [] }]
+    deps: [Dep { name: "bots", caps: [] }, Dep { name: "codex", caps: [] }, Dep { name: "claude", caps: [] }]
 }

@@ -38,6 +38,7 @@ pub struct Thread {
     /// Set when another bot asked for this work: the working bot's index plus one.
     pub owner: u64 = 0
     pub permission: Permission = .ApproveForMe
+    pub provider: Provider = .Codex
     pub model: str = ""
     pub session: str = ""
     pub history: Vec<Message> = []
@@ -66,6 +67,7 @@ pub struct Thread {
     pub fresh_required: bool = false
     pub retry_pending: bool = false
     pub stopping: bool = false
+    pub pending_provider: Provider = .Codex
     pub pending_model: str = ""
     pub pending_permission: Permission = .ApproveForMe
     pub pending_settings: bool = false
@@ -107,6 +109,9 @@ pub struct Workspace {
     pub connection: str = ""
     pub connected: bool = false
     pub usage: Usage = Usage {}
+    /// Codex isn't installed.
+    pub missing: bool = false
+    pub claude: Link = Link {}
 }
 
 pub fn fresh() -> Workspace {
@@ -126,7 +131,7 @@ pub fn onboard(mut w: Workspace, raw_answer: str) {
         "Hi, ${user_name(w)}. What do you do, and what would you like me to take care of here?"
     } else {
         remember_purpose(mut w,answer)
-        if w.threads[0].model.is_empty() { "Choose a Codex model in Settings, then send me your first task." } else { "What should I start with?" }
+        if w.threads[0].model.is_empty() { "Choose a model in Settings, then send me your first task." } else { "What should I start with?" }
     }
     w.onboarding += 1
     w.threads[0].history.push(Message { mine: true, text: answer.clone() })
@@ -206,7 +211,7 @@ Examples of tone, never facts about this conversation:
 pub fn open_request(mut w: Workspace, sender: u64, bot: u64, title: str, request: str, shared: str) -> u64 {
     let from = owner_of(w,sender) + 1
     let worker = w.threads[bot]
-    let t = Thread { name: title.clone(), parent: sender + 1, owner: bot + 1, instructions: worker.instructions.clone(), model: worker.model.clone() }
+    let t = Thread { name: title.clone(), parent: sender + 1, owner: bot + 1, instructions: worker.instructions.clone(), provider: worker.provider, model: worker.model.clone() }
     t.history.push(Message { mine: false, text: request.clone(), from: from })
     if !shared.is_empty() { t.history.push(Message { mine: false, text: shared.clone(), from: from }) }
     w.threads.push(move t)
@@ -218,7 +223,7 @@ pub fn open_request(mut w: Workspace, sender: u64, bot: u64, title: str, request
 
 pub fn open_side(mut w: Workspace, parent: u64, title: str) -> u64 {
     let owner = w.threads[parent]
-    let t = Thread { name: title.clone(), parent: parent + 1, instructions: owner.instructions.clone(), model: owner.model.clone(), permission: owner.permission }
+    let t = Thread { name: title.clone(), parent: parent + 1, instructions: owner.instructions.clone(), provider: owner.provider, model: owner.model.clone(), permission: owner.permission }
     w.threads.push(move t)
     w.threads[parent].history.push(Message { mine: false, text: title.clone(), thread: w.threads.len() })
     w.threads.len() - 1

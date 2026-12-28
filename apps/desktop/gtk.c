@@ -66,16 +66,26 @@ static guint selected, side, rendered_selected, bot_count,
 static GPtrArray *models, *bot_rows, *bot_ids, *memories;
 static GHashTable *conversations;
 static GList *sheets;
-static GPtrArray *limits;
-static char *usage_state, *usage_reason, *usage_credits;
+/* The programs that run bots, each with the account signed in to it. */
+typedef struct {
+  const char *name;
+  char *account, *connection, *usage, *reason, *credits;
+  GPtrArray *limits;
+  gboolean connected, installed;
+} Provider;
+static Provider providers[] = {{.name = "Codex"}, {.name = "Claude"}};
+typedef struct {
+  guint provider;
+  char *id, *name;
+} Model;
 static Widget *usage_list;
 static gboolean usage_asked;
 static Widget *memory_list, *memory_add;
 static GPtrArray *schedules;
 static void (*schedules_changed)(void);
-static char *model, *account, *connection, *state, *pending_model;
-static guint mode, pending_mode;
-static gboolean ready, owner_active, workspace_active, has_session,
+static char *model, *connection, *state;
+static guint provider, mode;
+static gboolean ready, owner_active, stops_work, has_session,
     pending_settings, memory_changed, has_side, reconnect_available, connected;
 static enum { SIDEBAR_AUTO, SIDEBAR_OPEN, SIDEBAR_CLOSED } sidebar_choice;
 static const char *permission_names[] = {"Ask me", "Approve for me", "Full access"};
@@ -275,8 +285,6 @@ static gboolean submit(const char *op, guint i, const char *text,
   struct json_object *o = request(op, i, text);
   if (key)
     json_object_object_add(o, key, json_object_new_string(value));
-  if (!strcmp(op, "settings"))
-    json_object_object_add(o, "model", json_object_new_string(text));
   return send_request(o);
 }
 static void set_column(Panel *p, int margin) {
@@ -1147,7 +1155,7 @@ static char *reset_time(gint64 at) {
   return g_date_time_format(then, today ? "Resets at %H:%M"
                                         : week ? "Resets %A at %H:%M" : "Resets %-d %B");
 }
-static Widget *usage_row(const char *name, const char *value) {
+static Widget *usage_row(Widget *parent, const char *name, const char *value) {
   Widget *row = box(GTK_ORIENTATION_VERTICAL, 8), *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
   Widget *left = label(name, "title"), *right = label(value, "label");
   gtk_label_set_xalign(GTK_LABEL(left), 0);
@@ -1156,31 +1164,34 @@ static Widget *usage_row(const char *name, const char *value) {
   add(line, right, 0);
   add(row, line, 0);
   style(row, "limit");
-  add(usage_list, row, 0);
+  add(parent, row, 0);
   return row;
 }
-static void fill_usage(void) {
-  clear(usage_list);
-  const char *note = !connected ? connection : usage_reason;
-  if (connected && !*usage_state) {
+static void fill_provider(Provider *p) {
+  Widget *section = box(GTK_ORIENTATION_VERTICAL, 8), *name = label(p->name, "label");
+  gtk_label_set_xalign(GTK_LABEL(name), 0);
+  add(section, name, 0);
+  add(usage_list, section, 0);
+  const char *note = !p->connected ? p->connection : p->reason;
+  if (p->connected && !*p->usage) {
     Widget *busy = dots();
     gtk_widget_set_halign(busy, GTK_ALIGN_CENTER);
     /* Two windows is the usual report, so hold their space. */
     Widget *space = box(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_size_request(space, -1, 176);
     add(space, busy, 1);
-    add(usage_list, space, 0);
-  } else if (connected && !strcmp(usage_state, "ready") && !limits->len &&
-             !*usage_credits && !*usage_reason) {
-    note = "Codex didn’t report any limits for this account.";
+    add(section, space, 0);
+  } else if (p->connected && !strcmp(p->usage, "ready") && !p->limits->len &&
+             !*p->credits && !*p->reason) {
+    note = "No limits reported for this account.";
   }
   if (*note)
-    add(usage_list, wrapped(note, "muted", 40), 0);
-  for (guint i = 0; connected && i < limits->len; i++) {
-    Limit *l = g_ptr_array_index(limits, i);
+    add(section, wrapped(note, "muted", 40), 0);
+  for (guint i = 0; p->connected && i < p->limits->len; i++) {
+    Limit *l = g_ptr_array_index(p->limits, i);
     g_autofree char *name = limit_name(l), *when = reset_time(l->resets_at);
     g_autofree char *left = g_strdup_printf("%u%% left", l->left);
-    Widget *row = usage_row(name, left), *bar = gtk_level_bar_new_for_interval(0, 100);
+    Widget *row = usage_row(section, name, left), *bar = gtk_level_bar_new_for_interval(0, 100);
     gtk_level_bar_set_value(GTK_LEVEL_BAR(bar), l->left);
     accessible_name(bar, left);
     add(row, bar, 0);
@@ -1191,13 +1202,19 @@ static void fill_usage(void) {
     }
     set_class(row, "low", l->left <= 10);
   }
-  if (connected && *usage_credits)
-    usage_row("Credits", usage_credits);
+  if (p->connected && *p->credits)
+    usage_row(section, "Credits", p->credits);
+}
+static void fill_usage(void) {
+  clear(usage_list);
+  for (guint i = 0; i < G_N_ELEMENTS(providers); i++)
+    if (providers[i].installed)
+      fill_provider(&providers[i]);
   gtk_widget_show_all(usage_list);
   fit_height(usage_list, sheet_width() - 32, 400);
 }
 static void ask_usage(void) {
-  if (connected && !usage_asked)
+  if ((providers[0].connected || providers[1].connected) && !usage_asked)
     usage_asked = submit("usage", 0, "", NULL, NULL);
 }
 static gboolean refresh_usage(gpointer unused) {
@@ -1208,9 +1225,9 @@ static gboolean refresh_usage(gpointer unused) {
 static void show_usage(Widget *w, void *unused) {
   if (!ready)
     return;
-  Sheet *sheet = new_sheet("Codex usage", NULL, "Done");
-  add(sheet->body, wrapped("Codex usage", "heading", 40), 0);
-  usage_list = box(GTK_ORIENTATION_VERTICAL, 8);
+  Sheet *sheet = new_sheet("Usage", NULL, "Done");
+  add(sheet->body, wrapped("Usage", "heading", 40), 0);
+  usage_list = box(GTK_ORIENTATION_VERTICAL, 24);
   add(sheet->body, detail_scroll(usage_list, 400), 0);
   fill_usage();
   refresh_usage(NULL);
@@ -1220,27 +1237,37 @@ static void show_usage(Widget *w, void *unused) {
   usage_list = NULL;
   free_sheet(sheet);
 }
-static void reconnect(void) {
-  gboolean ok = !workspace_active || confirm(
+/* Reaching Claude again leaves its work alone. Codex runs all of its work in one process. */
+static void reconnect(const char *name) {
+  if (!strcmp(name, "Claude")) {
+    submit("reconnect", 0, name, NULL, NULL);
+    return;
+  }
+  gboolean ok = !stops_work || confirm(
       "Stop all active work and reconnect?",
       "Check what each bot last did before you retry.", "Stop and reconnect");
   if (ok && reconnect_available)
-    submit("reconnect", 0, "", NULL, NULL);
+    submit("reconnect", 0, name, NULL, NULL);
 }
 typedef struct {
   Sheet *sheet;
   char *model;
-  guint mode;
+  guint provider, mode;
   gboolean editable;
   Portrait portrait;
   guint owner;
 } Settings;
-static gboolean model_available(const char *name) {
-  return g_ptr_array_find_with_equal_func(models, name, g_str_equal, NULL);
+static Model *find_model(guint from, const char *id) {
+  for (guint i = 0; i < models->len; i++) {
+    Model *m = g_ptr_array_index(models, i);
+    if (m->provider == from && !strcmp(m->id, id))
+      return m;
+  }
+  return NULL;
 }
 static gboolean execution_changed(Settings *s) {
-  return !pending_settings && model_available(s->model) &&
-         (strcmp(model, s->model) || mode != s->mode);
+  return !pending_settings && find_model(s->provider, s->model) &&
+         (strcmp(model, s->model) || provider != s->provider || mode != s->mode);
 }
 static void settings_changed(Settings *s) {
   gtk_widget_set_sensitive(s->sheet->ok, execution_changed(s) ||
@@ -1298,28 +1325,45 @@ static void show_schedules(void) {
       show_schedule(picked);
   } while (picked > 0 && ready);
 }
+static void free_model(gpointer data) {
+  Model *m = data;
+  g_free(m->id);
+  g_free(m->name);
+  g_free(m);
+}
 static void pick_model(Settings *s) {
   Sheet *sheet = new_sheet("Model", "Cancel", NULL);
-  Widget *group = box(GTK_ORIENTATION_VERTICAL, 0), *focus = NULL;
-  style(group, "group");
+  Widget *list = box(GTK_ORIENTATION_VERTICAL, 16), *focus = NULL;
   add(sheet->body, wrapped("Model", "heading", 40), 0);
-  for (guint i = 0; i < models->len; i++) {
-    const char *name = g_ptr_array_index(models, i);
-    gboolean current_model = !strcmp(name, s->model);
-    Widget *w = option(sheet, group, name, "",
-                       current_model ? "bloody-check-symbolic" : NULL, i + 1);
-    if (current_model || !focus)
-      focus = w;
+  /* The list can change while the sheet is open, so keep what it showed. */
+  g_autoptr(GPtrArray) shown = g_ptr_array_new_with_free_func(free_model);
+  for (guint from = 0; from < G_N_ELEMENTS(providers); from++) {
+    if (!providers[from].connected)
+      continue;
+    Widget *group = box(GTK_ORIENTATION_VERTICAL, 0);
+    style(group, "group");
+    for (guint i = 0; i < models->len; i++) {
+      Model *m = g_ptr_array_index(models, i);
+      if (m->provider != from)
+        continue;
+      Model *copy = g_new0(Model, 1);
+      *copy = (Model){from, g_strdup(m->id), g_strdup(m->name)};
+      g_ptr_array_add(shown, copy);
+      gboolean current_model = from == s->provider && !strcmp(m->id, s->model);
+      Widget *w = option(sheet, group, m->name, "",
+                         current_model ? "bloody-check-symbolic" : NULL, shown->len);
+      if (current_model || !focus)
+        focus = w;
+    }
+    field(list, providers[from].name, group);
   }
-  add(sheet->body, detail_scroll(group, 320), 0);
-  /* The list can change while the sheet is open, so keep the names it showed. */
-  g_autoptr(GPtrArray) shown = g_ptr_array_new_with_free_func(g_free);
-  for (guint i = 0; i < models->len; i++)
-    g_ptr_array_add(shown, g_strdup(g_ptr_array_index(models, i)));
+  add(sheet->body, detail_scroll(list, 400), 0);
   int picked = run_sheet(sheet, focus);
-  if (picked > 0)
-    replace(&s->model, g_ptr_array_index(shown, picked - 1),
-            strlen(g_ptr_array_index(shown, picked - 1)));
+  if (picked > 0) {
+    Model *m = g_ptr_array_index(shown, picked - 1);
+    s->provider = m->provider;
+    replace(&s->model, m->id, strlen(m->id));
+  }
   free_sheet(sheet);
 }
 static void set_option(Widget *w, const char *name, const char *value) {
@@ -1330,10 +1374,12 @@ static void set_option(Widget *w, const char *name, const char *value) {
 static void settings(Widget *w, void *data) {
   if (!ready)
     return;
-  enum { PICK_MODEL = 1, OPEN_MEMORY, OPEN_SCHEDULES, PICK_PORTRAIT, RECONNECT };
+  enum { PICK_MODEL = 1, OPEN_MEMORY, OPEN_SCHEDULES, PICK_PORTRAIT, RECONNECT,
+         LAST = RECONNECT + G_N_ELEMENTS(providers) };
   Sheet *sheet = new_sheet("Settings", "Cancel", "Save");
   guint owner = selected;
-  Settings s = {.sheet = sheet, .model = g_strdup(model), .mode = mode,
+  Settings s = {.sheet = sheet, .model = g_strdup(model),
+                .provider = provider, .mode = mode,
                 .editable = models->len && !pending_settings, .owner = owner};
   Widget *who = box(GTK_ORIENTATION_HORIZONTAL, 12);
   Widget *name = label(gtk_label_get_text(GTK_LABEL(panels[0].title)), "heading");
@@ -1364,18 +1410,25 @@ static void settings(Widget *w, void *data) {
   Widget *models_row = option(sheet, group, "Model", "–", "bloody-next-symbolic", PICK_MODEL);
   Widget *memory = option(sheet, group, "Memory", "–", "bloody-next-symbolic", OPEN_MEMORY);
   Widget *planned = option(sheet, group, "Schedules", "–", "bloody-next-symbolic", OPEN_SCHEDULES);
-  Widget *renew = option(sheet, group, connected && *account ? account : "Codex",
-                         "Reconnect", NULL, RECONNECT);
   gtk_widget_set_sensitive(models_row, s.editable);
-  gtk_widget_set_sensitive(renew, reconnect_available);
   add(sheet->body, group, 0);
-  if (!connected)
-    add(sheet->body, wrapped(connection, "muted", 40), 0);
+  for (guint i = 0; i < G_N_ELEMENTS(providers); i++) {
+    Provider *p = &providers[i];
+    if (!p->installed)
+      continue;
+    g_autofree char *who = *p->account ? g_strdup_printf("%s · %s", p->name, p->account)
+                                       : g_strdup(p->name);
+    Widget *renew = option(sheet, group, who, "Reconnect", NULL, RECONNECT + i);
+    gtk_widget_set_sensitive(renew, i || reconnect_available);
+    if (!p->connected && *p->connection)
+      add(sheet->body, wrapped(p->connection, "muted", 40), 0);
+  }
 
   int response;
   do {
     g_autofree char *count = g_strdup_printf("%u", memories->len);
-    set_option(models_row, "Model", *s.model ? s.model : "None");
+    Model *chosen = find_model(s.provider, s.model);
+    set_option(models_row, "Model", chosen ? chosen->name : *s.model ? s.model : "None");
     set_option(memory, "Memory", count);
     g_autofree char *plans = g_strdup_printf("%u", live_schedules());
     set_option(planned, "Schedules", plans);
@@ -1392,13 +1445,13 @@ static void settings(Widget *w, void *data) {
       pick_portrait(&s.portrait);
   } while (response >= PICK_MODEL && response < RECONNECT && ready);
 
-  if (response == RECONNECT && reconnect_available)
-    reconnect();
+  if (response >= RECONNECT && response < LAST)
+    reconnect(providers[response - RECONNECT].name);
   if (response == GTK_RESPONSE_OK) {
     gboolean execution = execution_changed(&s), ok = execution;
     if (ok && mode != s.mode && s.mode == 2)
       ok = confirm("Enable Full access?",
-                   "Codex can run commands outside the workspace, without a sandbox.",
+                   "This bot can run commands outside the workspace, without a sandbox.",
                    "Enable");
     if (ok && owner_active)
       ok = confirm("Stop this bot’s work and change settings?",
@@ -1413,8 +1466,13 @@ static void settings(Widget *w, void *data) {
       json_object_object_add(o, "face", json_object_new_int(s.portrait.look));
       send_request(o);
     }
-    if (ok && !pending_settings)
-      submit("settings", owner, s.model, "mode", modes[s.mode]);
+    if (ok && !pending_settings) {
+      struct json_object *o = request("settings", owner, s.model);
+      json_object_object_add(o, "model", json_object_new_string(s.model));
+      json_object_object_add(o, "provider", json_object_new_string(providers[s.provider].name));
+      json_object_object_add(o, "mode", json_object_new_string(modes[s.mode]));
+      send_request(o);
+    }
   }
   free_sheet(sheet);
   g_free(s.model);
@@ -1423,7 +1481,7 @@ static void unblock(Widget *w, void *unused) {
   if (connected)
     settings(w, NULL);
   else if (ready)
-    reconnect();
+    reconnect(*model ? providers[provider].name : "");
 }
 static void recover(Widget *w, Panel *p) {
   const char *title = p->retry ? "Retry your last message in a fresh session?"
@@ -1659,11 +1717,9 @@ static Conversation *conversation(guint i) {
   return chat;
 }
 void window_begin(const char *user, size_t n, const char *status, size_t sn,
-                  const char *email, size_t en, uint64_t reserved,
-                  bool is_connected) {
+                  uint64_t reserved, bool is_connected) {
   ready = TRUE;
   set_notice("");
-  replace(&account, email, en);
   replace(&connection, status, sn);
   connected = is_connected;
   if (memory_reserved != reserved)
@@ -1677,38 +1733,48 @@ void window_begin(const char *user, size_t n, const char *status, size_t sn,
   memory_count = 0;
   g_ptr_array_set_size(schedules, 0);
   g_string_truncate(viewer.output, 0);
-  workspace_active = FALSE;
   GHashTableIter it;
   gpointer value;
   g_hash_table_iter_init(&it, conversations);
   while (g_hash_table_iter_next(&it, NULL, &value))
     ((Conversation *)value)->unread_in_sides = 0;
   g_ptr_array_set_size(models, 0);
-  g_ptr_array_set_size(limits, 0);
 }
-void window_limit(const char *name, size_t n, uint64_t left, uint64_t minutes,
+void window_provider(uint64_t which, const char *account, size_t an, const char *status,
+                     size_t sn, bool is_connected, bool installed, const char *usage,
+                     size_t un, const char *reason, size_t rn, const char *credits, size_t cn) {
+  Provider *p = &providers[which];
+  replace(&p->account, account, an);
+  replace(&p->connection, status, sn);
+  replace(&p->usage, usage, un);
+  replace(&p->reason, reason, rn);
+  replace(&p->credits, credits, cn);
+  if (p->connected != is_connected)
+    usage_asked = FALSE;
+  p->connected = is_connected;
+  p->installed = installed;
+  g_ptr_array_set_size(p->limits, 0);
+}
+void window_limit(uint64_t which, const char *name, size_t n, uint64_t left, uint64_t minutes,
                   uint64_t resets_at) {
   Limit *l = g_new0(Limit, 1);
   l->name = g_strndup(name, n);
   l->left = MIN(left, 100);
   l->minutes = MIN(minutes, G_MAXUINT);
   l->resets_at = MIN(resets_at, G_MAXINT64);
-  g_ptr_array_add(limits, l);
+  g_ptr_array_add(providers[which].limits, l);
 }
-void window_usage(const char *status, size_t n, const char *reason, size_t rn,
-                  const char *credits, size_t cn) {
-  replace(&usage_state, status, n);
-  replace(&usage_reason, reason, rn);
-  replace(&usage_credits, credits, cn);
-  if (!connected)
-    usage_asked = FALSE;
+void window_providers_end(void) {
   g_autoptr(GString) now = g_string_new(NULL);
-  g_string_printf(now, "%d\n%s\n%s\n%s\n%s", connected, connection, usage_state,
-                  usage_reason, usage_credits);
-  for (guint i = 0; i < limits->len; i++) {
-    Limit *l = g_ptr_array_index(limits, i);
-    g_string_append_printf(now, "\n%s %u %u %" G_GINT64_FORMAT, l->name, l->left,
-                           l->minutes, l->resets_at);
+  for (guint i = 0; i < G_N_ELEMENTS(providers); i++) {
+    Provider *p = &providers[i];
+    g_string_append_printf(now, "%d %d\n%s\n%s\n%s\n%s", p->installed, p->connected,
+                           p->connection, p->usage, p->reason, p->credits);
+    for (guint j = 0; j < p->limits->len; j++) {
+      Limit *l = g_ptr_array_index(p->limits, j);
+      g_string_append_printf(now, "\n%s %u %u %" G_GINT64_FORMAT, l->name, l->left,
+                             l->minutes, l->resets_at);
+    }
   }
   static char *shown;
   gboolean changed = g_strcmp0(shown, now->str) != 0;
@@ -1722,7 +1788,7 @@ void window_usage(const char *status, size_t n, const char *reason, size_t rn,
 }
 void window_observe(uint64_t index, uint64_t parent, uint64_t replies,
                     uint64_t messages, const char *last_sent, size_t length,
-                    bool visible, bool busy) {
+                    bool visible) {
   Conversation *chat = conversation(index);
   if (chat->seen && replies > chat->replies)
     chat->unread += replies - chat->replies;
@@ -1732,8 +1798,6 @@ void window_observe(uint64_t index, uint64_t parent, uint64_t replies,
   chat->replies = replies;
   if (parent)
     conversation(parent - 1)->unread_in_sides += chat->unread;
-  if (busy)
-    workspace_active = TRUE;
   if (chat->pending && messages > chat->messages) {
     g_autofree char *expected = g_strdup(chat->pending);
     if (same(g_strstrip(expected), last_sent, length)) {
@@ -1804,12 +1868,14 @@ void window_bot(uint64_t i, const char *name, size_t n, uint64_t look, bool busy
   set_row(row, name, n, busy,
           chat->unread + (active ? 0 : chat->unread_in_sides), active);
 }
-void window_model(const char *name, size_t n) {
-  g_ptr_array_add(models, g_strndup(name, n));
+void window_model(uint64_t which, const char *id, size_t n, const char *name, size_t nn) {
+  Model *m = g_new0(Model, 1);
+  *m = (Model){which, g_strndup(id, n), g_strndup(name, nn)};
+  g_ptr_array_add(models, m);
 }
-void window_settings(const char *name, size_t n, uint64_t value, bool busy,
-                     bool needs_session, bool pending, const char *next,
-                     size_t next_size, uint64_t next_mode) {
+void window_settings(uint64_t which, const char *name, size_t n, uint64_t value, bool busy,
+                     bool needs_session, bool pending) {
+  provider = which;
   replace(&model, name, n);
   mode = value;
   if (owner_active != busy || pending_settings != pending)
@@ -1817,8 +1883,6 @@ void window_settings(const char *name, size_t n, uint64_t value, bool busy,
   owner_active = busy;
   has_session = needs_session;
   pending_settings = pending;
-  replace(&pending_model, next, next_size);
-  pending_mode = next_mode;
 }
 void window_memory(uint64_t id, const char *text, size_t n, bool always) {
   guint slot = memory_count++;
@@ -2170,12 +2234,12 @@ void window_activity(const char *activity, size_t n, const char *status,
   gtk_widget_set_visible(p->recover, fresh);
   gtk_widget_set_sensitive(p->choose, TRUE);
   gboolean blocked = !p->enabled && !p->busy && !fresh && !pending_settings;
-  gboolean no_model = !model_available(model);
+  gboolean no_model = !find_model(provider, model);
   gtk_button_set_label(GTK_BUTTON(p->choose), connected ? "Choose model" : "Reconnect");
   gtk_widget_set_visible(p->choose, blocked && (connected ? no_model
                                                 : !g_str_has_suffix(connection, "…")));
 }
-void window_end(bool second_visible, bool can_reconnect) {
+void window_end(bool second_visible, bool can_reconnect, bool would_stop) {
   while (memories->len > memory_count) {
     g_ptr_array_remove_index(memories, memories->len - 1);
     memory_changed = TRUE;
@@ -2185,7 +2249,8 @@ void window_end(bool second_visible, bool can_reconnect) {
   memory_changed = FALSE;
   if (schedules_changed)
     schedules_changed();
-  reconnect_available = !workspace_active || can_reconnect;
+  reconnect_available = can_reconnect;
+  stops_work = would_stop;
   has_side = second_visible;
   if (viewer.kind == PREVIEW)
     load_preview();
@@ -2520,14 +2585,21 @@ int main(int argc, char **argv) {
   }
   fd = connect_service();
   conversations = g_hash_table_new(g_direct_hash, g_direct_equal);
-  models = g_ptr_array_new_with_free_func(g_free);
-  limits = g_ptr_array_new_with_free_func(free_limit);
+  models = g_ptr_array_new_with_free_func(free_model);
+  for (guint i = 0; i < G_N_ELEMENTS(providers); i++) {
+    Provider *p = &providers[i];
+    p->limits = g_ptr_array_new_with_free_func(free_limit);
+    p->account = g_strdup("");
+    p->connection = g_strdup("");
+    p->usage = g_strdup("");
+    p->reason = g_strdup("");
+    p->credits = g_strdup("");
+  }
   bot_rows = g_ptr_array_new_with_free_func(g_free);
   bot_ids = g_ptr_array_new();
   memories = g_ptr_array_new_with_free_func(free_memory);
   schedules = g_ptr_array_new_with_free_func(free_schedule);
   connection = g_strdup("Connecting…");
-  account = g_strdup("");
   model = g_strdup("");
   incoming = g_string_new(NULL);
   window = gtk_window_new(GTK_WINDOW_TOPLEVEL);

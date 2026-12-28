@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "agent.h"
+#include "child.h"
 #include "notify.h"
 #include "service.h"
 #include "workspace_store.h"
@@ -11,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -146,47 +147,14 @@ static void open_conversation(uint64_t root, uint64_t thread, const char *token)
 void host_rpc(const char *p, size_t n) { send_line(outgoing, p, n); }
 
 static int launch(void) {
-  int in[2], out[2];
-  if (pipe2(in, O_CLOEXEC))
+  static char *const args[] = {"codex", "app-server", "--listen", "stdio://",
+                               "--forced-login-method", "chatgpt", NULL};
+  Child child;
+  if (!child_start(args, workdir, environ, &child))
     return 0;
-  if (pipe2(out, O_CLOEXEC)) {
-    close(in[0]);
-    close(in[1]);
-    return 0;
-  }
-  pid_t parent = getpid();
-  pid_t pid = fork();
-  if (!pid) {
-    sigset_t signals;
-    sigemptyset(&signals);
-    signal(SIGPIPE, SIG_DFL);
-    if (setpgid(0, 0) || prctl(PR_SET_PDEATHSIG, SIGTERM) ||
-        getppid() != parent || sigprocmask(SIG_SETMASK, &signals, NULL) ||
-        chdir(workdir) || dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0)
-      _exit(126);
-    execlp("codex", "codex", "app-server", "--listen", "stdio://",
-           "--forced-login-method", "chatgpt", NULL);
-    _exit(127);
-  }
-  close(in[0]);
-  close(out[1]);
-  if (pid < 0) {
-    close(in[1]);
-    close(out[0]);
-    return 0;
-  }
-  if (setpgid(pid, pid) < 0 && errno != EACCES && errno != ESRCH) {
-    kill(pid, SIGKILL);
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-    close(in[1]);
-    close(out[0]);
-    return 0;
-  }
-  provider_pid = pid;
-  reader = out[0];
-  writer = in[1];
-  fcntl(reader, F_SETFL, O_NONBLOCK);
-  fcntl(writer, F_SETFL, O_NONBLOCK);
+  provider_pid = child.pid;
+  reader = child.reader;
+  writer = child.writer;
   return 1;
 }
 
@@ -208,9 +176,17 @@ static void stop_provider(void) {
   g_string_truncate(incoming, 0);
 }
 
+/* 1 if it started, 2 if Codex isn't installed. */
 int32_t host_restart(void) {
+  g_autofree char *program = g_find_program_in_path("codex");
   stop_provider();
-  return launch();
+  return program ? launch() : 2;
+}
+
+uint64_t host_epoch(const char *text, size_t n) {
+  g_autofree char *stamp = g_strndup(text, n);
+  g_autoptr(GDateTime) at = g_date_time_new_from_iso8601(stamp, NULL);
+  return at ? MAX(0, g_date_time_to_unix(at)) : 0;
 }
 
 static int flush(int fd, GString *s) {
@@ -260,11 +236,14 @@ int32_t host_next(char *p, size_t n) {
       snapshot = next_snapshot;
       next_snapshot = tmp;
     }
-    /* GLib runs the notifications. Its descriptors join the poll below. */
+    /* GLib runs the notifications and Claude Code. Its descriptors join the poll below. */
     GMainContext *context = g_main_context_default();
-    GPollFD extra[16];
+    GPollFD extra[512];
     int priority, wait;
     while (g_main_context_iteration(context, FALSE)) {}
+    len = agents_next(p, n);
+    if (len)
+      return len;
     if (snapshot->len == 0 && next_snapshot->len)
       continue;
     g_main_context_prepare(context, &priority);
@@ -368,9 +347,9 @@ int main(void) {
   if (!g_main_context_acquire(g_main_context_default()))
     return 1;
   notify_start(open_conversation);
-  if (!launch())
-    return 1;
+  agents_start(workdir);
   int result = bloody_service();
+  agents_stop();
   stop_provider();
   sqlite3_close(db);
   unlink(addr.sun_path);

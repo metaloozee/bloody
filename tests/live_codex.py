@@ -167,6 +167,7 @@ def run(root, binary, requested, exercise):
         env.pop(variable, None)
     for name in ("codex-logs", "codex-state"):
         (root / name).mkdir()
+    # This also puts a signed-out stand-in in place of Claude Code.
     env = install_provider(root, Path(__file__).resolve(), env)
 
     def prepare(client):

@@ -130,10 +130,13 @@ def wait_for(description, predicate, timeout=5):
 def install_provider(root, filename, env):
     bin_dir = root / "bin"
     bin_dir.mkdir()
-    launcher = bin_dir / "codex"
-    command = shlex.join([sys.executable, str(filename)])
-    launcher.write_text(f"#!/bin/sh\nexec {command} \"$@\"\n")
-    launcher.chmod(0o700)
+    # Claude Code gets a stand-in too, so no test can reach a real account. It starts signed out.
+    fake = Path(__file__).resolve().with_name("fake_claude.py")
+    for name, command in (("codex", [filename]), ("claude", [fake, root])):
+        launcher = bin_dir / name
+        line = shlex.join([sys.executable, *map(str, command)])
+        launcher.write_text(f"#!/bin/sh\nexec {line} \"$@\"\n")
+        launcher.chmod(0o700)
     # Test work must not reach the notifications of whoever runs it.
     return dict(env, PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""),
                 DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-bus")
@@ -1085,6 +1088,213 @@ def usage(root, env):
         assert connected(client)["usage"]["state"] == ""
 
 
+def claude_log(root):
+    filename = root / "claude.jsonl"
+    return [json.loads(line) for line in filename.read_text().splitlines()] if filename.exists() else []
+
+
+def claude_ready(client, account="claude@example.org"):
+    def ready(w):
+        return w["claude"]["connected"] and w["claude"]["account"] == account
+
+    # Codex may have been slower, in which case nothing more is coming.
+    return client.last if client.last and ready(client.last) else client.wait("Claude discovery", ready)
+
+
+def use_claude(client, index, mode, model="large"):
+    client.command("settings", index=index, model=model, mode=mode, provider="Claude")
+    return client.thread(index, f"Claude with {mode}", lambda t: t["provider"] == "Claude" and t["model"] == model
+                         and t["permission"] == mode and not t["pending_settings"])
+
+
+def answered(client, index, word, choice):
+    waiting = client.thread(index, f"approval of {word}", lambda t: t["approval"] and word in t["action"])
+    client.command("answer", choice, index=index, token=waiting["approval"])
+    client.thread(index, f"{word} answered", lambda t: t["approval"] != waiting["approval"])
+    return waiting["action"]
+
+
+def claude_turns(root, env):
+    (root / "claude-account").write_text("claude@example.org")
+    with Service(root, env) as service:
+        with service.connect() as client:
+            connected(client)
+            state = claude_ready(client)
+            assert [m["name"] for m in state["claude"]["models"]] == ["Large", "Small"]
+            onboard(client)
+            # An existing bot stays on Codex until the user picks a Claude model for it.
+            configure(client, 0, "AskMe")
+            assert reply(client, "first")["provider"] == "Codex"
+            use_claude(client, 0, "AskMe")
+            acknowledge_fresh(client, 0, client.last["threads"][0])
+            first = reply(client, "hello")
+            assert first["session"] and not first["draft"] and not first["status"]
+            again = reply(client, "again")
+            assert again["session"] == first["session"]
+
+            client.command("send", "build")
+            assert answered(client, 0, "make", "accept") == "Bash\nmake"
+            answered(client, 0, "make all", "decline")
+            assert "Notes" in answered(client, 0, "notes.md", "accept")
+            answered(client, 0, "missing.md", "accept")
+            built = client.thread(0, "build", lambda t: not t["busy"])
+            shown = [(c["line"], c["output"], c["state"], c["exit"]) for c in built["commands"]]
+            assert shown[0] == ("make", "compiling\nno rule", "failed", "2")
+            assert shown[1][0] == "make all" and shown[1][2] == "declined"
+            assert [m["files"] for m in built["history"] if m.get("files")] == [[str(root / "notes.md")]]
+            assert built["history"][-1]["text"] == "Reply to build"
+
+            client.command("send", "two at once")
+            answered(client, 0, "echo 1", "accept")
+            answered(client, 0, "echo 2", "decline")
+            client.thread(0, "both calls", lambda t: not t["busy"] and t["history"][-1]["text"] == "Reply to two at once")
+            reply(client, "question")
+
+            configured = use_claude(client, 0, "ApproveForMe", "small")
+            acknowledge_fresh(client, 0, configured)
+            client.command("send", "build")
+            client.thread(0, "build without questions", lambda t: not t["busy"] and len(t["history"]) > 1
+                          and t["history"][-1]["text"] == "Reply to build")
+    turns = [e["flags"] for e in claude_log(root) if e.get("type") == "user"]
+    modes = [f[f.index("--permission-mode") + 1] for f in turns]
+    assert modes == ["default"] * 5 + ["auto"]
+    assert "--resume" not in turns[0] and turns[1][turns[1].index("--resume") + 1] == first["session"]
+    briefs = [e["request"].get("appendSystemPrompt", "") for e in claude_log(root)
+              if e.get("request", {}).get("subtype") == "initialize"]
+    assert any("Bloody" in b for b in briefs)
+    # A restart keeps the choice and the session.
+    with Service(root, env) as service, service.connect() as client:
+        claude_ready(client)
+        assert reply(client, "after restart")["provider"] == "Claude"
+
+
+def claude_team(root, env):
+    (root / "claude-account").write_text("claude@example.org")
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        claude_ready(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        client.command("new", "Atlas", role="Research")
+        client.command("new", "Nova", role="Writing")
+        client.wait("three bots", lambda w: len(w["threads"]) == 3)
+        use_claude(client, 1, "ApproveForMe")
+        configure(client, 2, "AskMe")
+        # Codex asks Claude, which reports back.
+        client.command("remember", "a secret of Atlas", index=1)
+        client.command("send", "ask " + json.dumps(dict(bot=2, title="Look", request="look into it")))
+        client.wait("report from Claude", lambda w: len(w["threads"]) == 4 and w["threads"][3]["report"] == "Settled"
+                    and not w["threads"][0]["busy"])
+        done = client.last["threads"]
+        assert done[3]["provider"] == "Claude" and done[3]["history"][-1]["text"] == "Reply to look into it"
+        assert done[0]["history"][-1]["text"] == "Reply to event"
+        assert all("a secret of Atlas" not in json.dumps(r) for r in requests(root))
+        # Claude asks Codex, whose tighter permission still applies to its part.
+        client.command("send", "ask " + json.dumps(dict(bot=3, title="Write", request="write it")), index=1)
+        client.wait("report from Codex", lambda w: len(w["threads"]) == 5 and w["threads"][4]["report"] == "Settled"
+                    and not w["threads"][1]["busy"])
+        done = client.last["threads"]
+        assert done[4]["provider"] == "Codex" and done[4]["permission"] == "AskMe"
+        assert done[1]["history"][-1]["text"] == "Reply to event"
+        client.command("send", "ask " + json.dumps(dict(bot=2, title="Self", request="loop")), index=1)
+        client.thread(1, "refused circle", lambda t: not t["busy"] and "Self" in t["history"][-1]["text"])
+        assert any(e.get("failed") and "circle" in e["tool"] for e in claude_log(root))
+        client.command("send", "repeat " + json.dumps(dict(title="Daily", task="check", time="09:00")), index=1)
+        client.thread(1, "schedule from Claude", lambda t: not t["busy"] and t["schedules"])
+        client.command("schedule", "run", index=1, id=1)
+        client.thread(1, "scheduled Claude turn", lambda t: not t["busy"] and t["schedules"][0]["runs"]
+                      and t["schedules"][0]["runs"][-1]["outcome"] == "Completed")
+
+
+def claude_troubles(root, env):
+    (root / "claude-account").write_text("claude@example.org")
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        claude_ready(client)
+        onboard(client)
+        use_claude(client, 0, "AskMe")
+        first = reply(client, "hello")
+
+        def ends(message, state, words):
+            client.command("send", message)
+            return client.thread(0, message, lambda t: not t["busy"] and t["state"] == state and words in t["status"])
+
+        client.command("send", "wait")
+        client.thread(0, "draft", lambda t: t["draft"] == "Working on it")
+        client.command("stop")
+        client.thread(0, "stopped", lambda t: not t["busy"] and t["state"] == "interrupted")
+        client.command("send", "build")
+        client.thread(0, "approval to stop at", lambda t: t["approval"])
+        client.command("stop")
+        client.thread(0, "stopped at approval", lambda t: not t["busy"] and not t["approval"] and t["state"] == "interrupted")
+        client.command("send", "ignore stop")
+        client.thread(0, "busy", lambda t: t["draft"] == "Busy")
+        client.command("stop")
+        client.thread(0, "stopped by force", lambda t: not t["busy"] and t["state"] == "interrupted", 9)
+        ends("vanish", "interrupted", "Interrupted")
+        ends("limit", "waiting", "resets at 5pm")
+        assert reply(client, "still here")["session"] == first["session"]
+
+        (root / "claude-mode").write_text("acceptEdits")
+        ends("wrong mode", "waiting", "permission")
+        (root / "claude-mode").unlink()
+
+        (root / "expired-session").touch()
+        client.command("send", "recover this")
+        client.thread(0, "lost session", lambda t: not t["busy"] and t["fresh_required"])
+        (root / "expired-session").unlink()
+        client.command("fresh")
+        fresh = client.thread(0, "recovered", lambda t: not t["busy"] and t["history"][-1]["text"] == "Reply to recover this")
+        assert fresh["session"] != first["session"] and original_texts(fresh).count("recover this") == 1
+
+        # Another account needs the user's word before it can be used.
+        (root / "claude-account").write_text("other@example.org")
+        ends("must wait", "waiting", "other@example.org")
+        assert client.last["connected"] and not client.last["claude"]["connected"]
+        before = len([e for e in claude_log(root) if e.get("type") == "user"])
+        client.command("send", "blocked")
+        client.command("reconnect", "Claude")
+        claude_ready(client, "other@example.org")
+        assert len([e for e in claude_log(root) if e.get("type") == "user"]) == before
+        reply(client, "with the new account")
+
+        ends("expired login", "waiting", "claude auth login")
+        assert not client.last["claude"]["connected"]
+        (root / "claude-account").write_text("ANTHROPIC_API_KEY")
+        client.command("reconnect", "Claude")
+        client.wait("an API key is another account", lambda w: w["claude"]["offered"] == "API key")
+        client.command("reconnect", "Claude")
+        claude_ready(client, "API key")
+        reply(client, "on a key")
+        with sqlite3.connect(root / "bloody/workspace.sqlite") as db:
+            assert [row[0] for row in db.execute(
+                "SELECT c.account_ref FROM sessions s JOIN connections c ON c.id=s.connection_id"
+                " WHERE s.thread_id=1 AND s.current=1 AND c.provider='claude'")] == ["API key"]
+        client.command("usage")
+        client.wait("no plan limits", lambda w: w["claude"]["usage"]["state"] == "ready" and "bills" in w["claude"]["usage"]["reason"])
+
+
+def claude_only(root, env):
+    (root / "bin/codex").unlink()
+    (root / "claude-account").write_text("claude@example.org")
+    with Service(root, dict(env, PATH=str(root / "bin"))) as service, service.connect() as client:
+        state = claude_ready(client)
+        assert state["missing"] and not state["connected"]
+        onboard(client)
+        use_claude(client, 0, "ApproveForMe")
+        reply(client, "hello")
+        client.command("usage")
+        shown = client.wait("Claude usage", lambda w: w["claude"]["usage"]["state"] == "ready")["claude"]["usage"]
+        assert [(l["name"], l["left"], l["minutes"], l["resets_at"]) for l in shown["limits"]] == [
+            ("", 74, 300, 2000000000), ("", 40, 10080, 0), ("Large", 0, 10080, 0)]
+        (root / "no-usage").touch()
+        client.command("usage")
+        client.wait("failed usage", lambda w: w["claude"]["usage"]["state"] == "failed" and w["claude"]["connected"])
+        (root / "bin/claude").unlink()
+        client.command("reconnect", "Claude")
+        client.wait("missing Claude", lambda w: w["claude"]["missing"] and "Install" in w["claude"]["connection"])
+
+
 def permissions(root, env):
     with Service(root, env) as service, service.connect() as client:
         connected(client)
@@ -1293,7 +1503,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:

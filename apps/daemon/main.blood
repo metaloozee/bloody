@@ -9,6 +9,15 @@ extern service Host {
     fn rpc(data: [u8]) = "host_rpc"
     fn notify(root: u64, thread: u64, focused: bool, title: [u8], text: [u8]) = "host_notify"
     fn withdraw(thread: u64) = "host_withdraw"
+    /// Starts Claude Code on a channel, with one argument on each line. Replaces what ran there.
+    fn agent(channel: u64, arguments: [u8]) = "host_agent"
+    fn agent_send(channel: u64, line: [u8]) = "host_agent_send"
+    /// Says that no more input comes, so it saves its session and exits.
+    fn agent_close(channel: u64) = "host_agent_close"
+    fn agent_expire(channel: u64, seconds: u64) = "host_agent_expire"
+    fn agent_kill(channel: u64) = "host_agent_kill"
+    /// Seconds since 1970 for an ISO 8601 time.
+    fn epoch(text: [u8]) -> u64 = "host_epoch"
     /// Seconds since 1970.
     fn now() -> u64 = "host_now"
     /// The first local day and minute after a time. Zero if there is none.
@@ -46,19 +55,39 @@ priv fn connect(mut w: bots.Workspace, mut runtime: Runtime) -> str {
 priv fn reconnect(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Host } {
     let stop_blocked = false
     for t in w.threads {
-        if t.busy && (t.stopping || t.status.starts_with("Stop unconfirmed.")) { stop_blocked = true }
+        if t.provider == .Codex && t.busy && (t.stopping || t.status.starts_with("Stop unconfirmed.")) { stop_blocked = true }
     }
     if w.connected && !stop_blocked {
         for t in w.threads {
-            if t.busy { return "" }
+            if t.busy && t.provider == .Codex { return "" }
         }
     }
-    if Host.restart() == 1 {
+    let started = Host.restart()
+    w.missing = started == 2
+    if started == 1 {
         disconnected(mut w,mut runtime,"Codex restarted.")
         return connect(mut w,mut runtime)
     }
-    disconnected(mut w,mut runtime,"Couldn’t start Codex. Check the CLI and reconnect.")
+    disconnected(mut w,mut runtime,if w.missing { "Install Codex CLI, then reconnect." } else { "Couldn’t start Codex. Check the CLI and reconnect." })
     ""
+}
+
+/// Reaches a provider again.
+priv fn link(mut w: bots.Workspace, mut runtime: Runtime, provider: bots.Provider) -> str needs { Host } {
+    if provider == .Codex { return reconnect(mut w,mut runtime) }
+    check_claude(mut w,mut runtime,false)
+    ""
+}
+
+/// The user chose Reconnect, which also accepts a different Claude account.
+priv fn relink(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) -> str needs { Host } {
+    let which = val(c,"text")
+    if which == "Codex" { return link(mut w,mut runtime,.Codex) }
+    if which == "Claude" || !w.claude.connected {
+        if !w.claude.offered.is_empty() { w.claude.account = std.mem.take(mut w.claude.offered) }
+        let _ = link(mut w,mut runtime,.Claude)
+    }
+    if which == "Claude" || w.connected { "" } else { link(mut w,mut runtime,.Codex) }
 }
 
 /// The window says whether the user is looking at it and what it shows. Seeing a conversation clears its notification.
@@ -82,29 +111,43 @@ pub fn serve() -> i32 needs { Host } {
     for t in w.threads { runtime.runs.push(Run {}) }
     let running = before(w,runtime)
     disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.")
-    let initialize = connect(mut w,mut runtime)
+    cut_off(mut w,mut runtime,.Claude)
+    claude_down(mut w,"")
+    let initialize = reconnect(mut w,mut runtime)
+    check_claude(mut w,mut runtime,false)
     let startup = std.json.encode(w)
     if Host.save(startup) == 0 { return 4 }
     tell_news(w,runtime,running)
-    Host.rpc(initialize)
+    if !initialize.is_empty() { Host.rpc(initialize) }
+    carry_out(mut runtime)
     loop {
         let n = Host.next(mut buffer.items.slice_mut(0,buffer.len()))
         if n < 1 { return 3 }
         let tag = buffer[0]
         let c = std.json.Cursor.new(buffer.view_of()[1..n.to_u64()])
         let seen = before(w,runtime)
+        let streamed = tag == 80 && (val(c,"method").ends_with("/delta") || val(c,"method").ends_with("/outputDelta"))
         if tag == 67 { runtime.focused = false }
         let rpc = if tag == 85 && val(c,"op") == "focus" {
             focus(w,mut runtime,c)
             continue
         } else if tag == 85 && val(c,"op") == "reconnect" {
-            reconnect(mut w,mut runtime)
+            relink(mut w,mut runtime,c)
         } else if tag == 85 && val(c,"op") == "schedule" {
             schedule_command(mut w,mut runtime,c)
         } else if tag == 85 {
             handle(mut w,mut runtime,c) ?? ""
         } else if tag == 80 {
             provider(mut w,mut runtime,c) ?? ""
+        } else if tag == 65 || tag == 69 {
+            let text = std.text.from_utf8_slice(buffer.view_of()[1..n.to_u64()]) ?? ""
+            let space = text.find(" ") ?? { continue }
+            let line = text[space + 1..text.len()]
+            let event = std.json.Cursor.new(line)
+            if tag == 65 && streams_nothing(event) { continue }
+            streamed = tag == 65 && val(event,"type") == "stream_event"
+            agent(mut w,mut runtime,text[0..space].parse_u64() ?? { continue },line,tag == 69)
+            std.mem.take(mut runtime.codex_later)
         } else {
             if tag == 88 { disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.") }
             ""
@@ -117,9 +160,9 @@ pub fn serve() -> i32 needs { Host } {
         append(mut rpc,tick(mut w,mut runtime))
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }
-        let transient = tag == 80 && (val(c,"method").ends_with("/delta") || val(c,"method").ends_with("/outputDelta"))
-        if !transient && Host.save(state) == 0 { return 4 }
+        if !streamed && Host.save(state) == 0 { return 4 }
         Host.publish(state)
         if !rpc.is_empty() { Host.rpc(rpc) }
+        carry_out(mut runtime)
     }
 }

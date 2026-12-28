@@ -129,6 +129,8 @@ static const char staging[] =
     " coalesce(data->>'$.permission','ApproveForMe') AS permission,"
     " coalesce(data->>'$.session','') AS session, coalesce(data->>'$.next_memory_id',1) AS next_memory_id"
     " FROM incoming_threads t JOIN ancestry a ON a.id=t.id;"
+    /* Filled for each save. A view of connections would stop the upgrades from renaming tables. */
+    "CREATE TEMP TABLE thread_sessions (id INTEGER PRIMARY KEY, session TEXT, model TEXT, connection_id INTEGER);"
     "CREATE TEMP TABLE snapshot_valid ("
     " valid INTEGER CHECK(valid = 1)"
     ");";
@@ -149,6 +151,9 @@ static const char store_snapshot[] =
     "INSERT INTO connections(provider,billing_route,account_ref,account_user_id,account_workspace_id)"
     " SELECT 'codex','chatgpt',account_ref,account_user_id,account_workspace_id"
     " FROM incoming_workspace WHERE account_ref <> '' ON CONFLICT DO NOTHING;"
+    "INSERT INTO connections(provider,billing_route,account_ref,account_user_id,account_workspace_id)"
+    " SELECT 'claude','claude',data->>'$.claude.account','',''"
+    " FROM incoming_snapshot WHERE coalesce(data->>'$.claude.account','') <> '' ON CONFLICT DO NOTHING;"
     "INSERT INTO bots(id,name,instructions,permission,model,next_memory_id)"
     " SELECT id,name,instructions,permission,model,next_memory_id FROM thread_values WHERE parent_id IS NULL"
     " ON CONFLICT(id) DO UPDATE SET name=excluded.name, instructions=excluded.instructions,"
@@ -183,16 +188,22 @@ static const char store_snapshot[] =
     " threads.turn,threads.approval,threads.action,threads.state,threads.extra) IS NOT"
     " (excluded.title,excluded.instructions_override,excluded.permission_override,excluded.model_override,"
     " excluded.turn,excluded.approval,excluded.action,excluded.state,excluded.extra);"
+    /* A session belongs to the account of the program that holds it. */
+    "INSERT INTO thread_sessions(id,session,model,connection_id)"
+    " SELECT t.id,t.session,t.model,CASE WHEN t.data->>'$.provider'='Claude' THEN ("
+    "   SELECT c.id FROM connections c, incoming_snapshot i"
+    "   WHERE c.provider='claude' AND c.account_ref=i.data->>'$.claude.account'"
+    " ) ELSE w.connection_id END FROM thread_values t, workspace w;"
     "UPDATE sessions SET current=0 WHERE current=1 AND NOT EXISTS ("
-    " SELECT 1 FROM thread_values t, workspace w"
-    " WHERE t.id=sessions.thread_id AND t.session=sessions.remote_ref AND w.connection_id IS sessions.connection_id"
+    " SELECT 1 FROM thread_sessions t"
+    " WHERE t.id=sessions.thread_id AND t.session=sessions.remote_ref AND t.connection_id IS sessions.connection_id"
     ");"
     "UPDATE sessions SET current=1 WHERE current=0 AND EXISTS ("
-    " SELECT 1 FROM thread_values t, workspace w"
-    " WHERE t.id=sessions.thread_id AND t.session=sessions.remote_ref AND w.connection_id IS sessions.connection_id"
+    " SELECT 1 FROM thread_sessions t"
+    " WHERE t.id=sessions.thread_id AND t.session=sessions.remote_ref AND t.connection_id IS sessions.connection_id"
     ");"
     "INSERT INTO sessions(thread_id,connection_id,remote_ref,model,current)"
-    " SELECT t.id,w.connection_id,t.session,t.model,1 FROM thread_values t, workspace w"
+    " SELECT t.id,t.connection_id,t.session,t.model,1 FROM thread_sessions t"
     " WHERE t.session <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.thread_id=t.id AND s.current=1);"
     "INSERT INTO snapshot_valid VALUES (NOT EXISTS ("
     " SELECT 1 FROM messages m JOIN incoming_threads t ON t.id=m.thread_id"
@@ -229,7 +240,7 @@ static const char store_snapshot[] =
     "DELETE FROM memories AS m WHERE NOT EXISTS ("
     " SELECT 1 FROM incoming_threads i, json_each(i.data,'$.memory') j WHERE i.id=m.bot_id AND (j.value->>'$.id')=m.id"
     ");"
-    "DELETE FROM incoming_threads; DELETE FROM incoming_snapshot; DELETE FROM snapshot_valid;";
+    "DELETE FROM thread_sessions; DELETE FROM incoming_threads; DELETE FROM incoming_snapshot; DELETE FROM snapshot_valid;";
 
 static const char load_snapshot[] =
     "SELECT json_set(w.extra,'$.user',w.user_name,'$.purpose',w.purpose,'$.onboarding',w.onboarding,"

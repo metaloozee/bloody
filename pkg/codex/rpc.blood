@@ -8,40 +8,13 @@ pub fn initialize(id: u64) -> str {
     request(id,"initialize","{\"clientInfo\":{\"name\":\"bloody\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}")
 }
 
-/// Raise this when the tools change. Sessions opened with fewer tools are replaced before their next turn.
-pub const tool_version: u64 = 3
-
-priv struct Tool {
-    priv name: str
-    priv description: str
-    priv properties: str = ""
-    priv required: str = ""
-}
-
-priv fn tool(t: Tool) -> str {
-    "{\"type\":\"function\",\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":{\"type\":\"object\",\"properties\":{${t.properties}},\"required\":[${t.required}],\"additionalProperties\":false}}"
-}
-
-priv fn text_property(name: str, description: str) -> str {
-    "${std.json.encode(name)}:{\"type\":\"string\",\"description\":${std.json.encode(description)}}"
-}
-
 priv fn tools(main: bool) -> str {
-    let title = text_property("title","Two to five words naming the work")
-    let task = text_property("task","The complete task, with every fact the thread needs")
-    let request = text_property("request","What you need, with the outcome and form you expect")
-    let shared = text_property("context","Facts the bot needs for this. It sees nothing else of this conversation")
-    let start = tool(Tool { name: "start_thread", description: "Start a side thread that works on one task in parallel. The user sees it as a card in this conversation.", properties: "$title,$task", required: "\"title\",\"task\"" })
-    let list = tool(Tool { name: "list_bots", description: "List the other bots you can ask, with their roles." })
-    let bot = "\"bot\":{\"type\":\"integer\",\"description\":\"The bot's number from list_bots\"}"
-    let ask = tool(Tool { name: "ask_bot", description: "Ask another bot to do part of the work. Its reply comes back to you. The user sees the exchange as a card in this conversation.", properties: "$bot,$title,$request,$shared", required: "\"bot\",\"title\",\"request\"" })
-    let time = text_property("time","Local time as HH:MM")
-    let days = "\"days\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\",\"Sun\"]},\"description\":\"Leave out for every day\"}"
-    let schedule = tool(Tool { name: "schedule", description: "Repeat a task at a time of day, daily or on given weekdays. Only when the user asked for recurring work. Each run posts its result in this conversation.", properties: "$title,$task,$time,$days", required: "\"title\",\"task\",\"time\"" })
-    let schedules = tool(Tool { name: "list_schedules", description: "List this conversation's schedules with their state, next run and latest outcomes." })
-    let state = "\"id\":{\"type\":\"integer\"},\"state\":{\"type\":\"string\",\"enum\":[\"Active\",\"Paused\",\"Stopped\"]}"
-    let change = tool(Tool { name: "change_schedule", description: "Pause, resume or permanently stop a schedule. To change a task or time, stop it and make a new one.", properties: state, required: "\"id\",\"state\"" })
-    if main { "[$start,$list,$ask,$schedule,$schedules,$change]" } else { "[$list,$ask]" }
+    let out = ""
+    for t in bots.abilities(main) {
+        if !out.is_empty() { out.push(",") }
+        out.push("{\"type\":\"function\",\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.schema}}")
+    }
+    "[$out]"
 }
 
 pub fn bind(t: bots.Thread, instructions: str, id: u64) -> str {

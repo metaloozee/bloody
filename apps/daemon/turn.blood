@@ -265,7 +265,7 @@ priv fn turn_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.j
         return ""
     }
     if val(p,"turnId") != w.threads[i].turn { return if token.is_empty() { "" } else { deny_request(method,token) } }
-    if method == "item/tool/call" { return tool_call(mut w,mut runtime,i,p,token) }
+    if method == "item/tool/call" { return tool_call(mut w,mut runtime,i,val(p,"tool"),p.field("arguments") ?? std.json.Cursor.new("{}"),token) }
     if !token.is_empty() {
         return approval(mut w,mut runtime,i,p,method,token)
     }

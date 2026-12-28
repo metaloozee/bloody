@@ -24,7 +24,7 @@ Bloody is a native desktop messenger for people who want to delegate work on the
 | ID | As a user, I want to… | Complete when |
 | --- | --- | --- |
 | U1 | Get started by talking to Bloody | First launch opens the chief’s conversation. Bloody asks what to call me, what I do and how I want to use the workspace. My answers inform future conversations without repeating onboarding. |
-| U2 | Use my existing subscription | Bloody detects a signed-in Codex CLI, shows the connection and available models, and lets me select one without re-entering credentials. If sign-in is missing or expires, I see how to reconnect and keep my history. |
+| U2 | Use my existing subscription | Bloody detects a signed-in Codex CLI or Claude Code, shows the connection and available models, and lets me select one without re-entering credentials. If sign-in is missing or expires, I see how to reconnect and keep my history. |
 | U3 | Choose how each bot acts | I can see and change the provider, model and permission mode for each bot. Before a change affects active work, I can see what will continue, pause or require a new session. |
 
 ### Work with a team
@@ -57,12 +57,12 @@ Bloody is a native desktop messenger for people who want to delegate work on the
 
 ## Authority and data
 
-**The upstream provider controls access to the computer, shell, files, network and connected tools.** Bloody exposes only capabilities the active provider supports. Codex is the first provider. Each new bot defaults to **Approve for me**.
+**The upstream provider controls access to the computer, shell, files, network and connected tools.** Bloody exposes only capabilities the active provider supports. Codex and Claude are the supported providers. Each new bot defaults to **Approve for me**.
 
-| Codex mode | Who reviews actions that need escalation |
+| Mode | Who reviews actions that need escalation |
 | --- | --- |
 | Ask me | The user sees the requested action and can approve or deny it. |
-| Approve for me | Codex reviews eligible actions automatically. Requests that still require user input surface in the conversation. |
+| Approve for me | The provider reviews eligible actions automatically. Requests that still require user input surface in the conversation. |
 | Full access | The user explicitly enables the provider’s broadest execution access. Provider restrictions and remaining consent prompts still apply. |
 
 - Apply the current permission choice before starting or resuming work. If the provider cannot honor it, pause and explain the available choices. A permission reduction must cover active work before the UI reports it as effective.
@@ -87,7 +87,7 @@ Provider adapters ────────── Installed provider clients
 | Native desktop | Presents conversations, settings, approvals and live views. Reconnects to the service without starting duplicate work. |
 | Background service | Owns bot and thread lifecycles, routes messages, coordinates delegation, tracks goals, schedules work and delivers notifications. Continues independently of the window while the machine is awake. |
 | Local workspace | Preserves profiles, instructions, memory, conversation history, thread relationships, assignments, decisions, schedules and provider session references. |
-| Provider adapters | Discover authentication and models, translate permissions, start or resume sessions, stream events and interrupt work. The Codex adapter uses the local Codex app server. |
+| Provider adapters | Discover authentication and models, translate permissions, start or resume sessions, stream events and interrupt work. The Codex adapter uses the local Codex app server. The Claude adapter runs the user’s installed Claude Code. |
 | Provider clients | Authenticate the user, account for subscription usage and enforce access to tools and the host. |
 
 **Continuity belongs to Bloody.** A bot is a persistent identity. A thread is a conversation owned by one bot. A provider session supplies execution context for a thread. A goal can span many threads and sessions. Replacing a provider session must preserve these relationships.

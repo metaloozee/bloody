@@ -1,0 +1,82 @@
+namespace claude
+
+/// Tools of Claude Code that fit one turn in a conversation. Bloody has its own for threads, schedules and questions.
+const built_in: str = "Bash,Edit,Glob,Grep,NotebookEdit,Read,Skill,ToolSearch,WebFetch,WebSearch,Write"
+const server: str = "bloody"
+
+/// The permission mode a process has to report before it may work.
+pub fn mode(permission: bots.Permission) -> str {
+    match permission {
+        .AskMe => "default",
+        .ApproveForMe => "auto",
+        .FullAccess => "bypassPermissions",
+    }
+}
+
+const stream: str = "-p\n--input-format\nstream-json\n--output-format\nstream-json\n--verbose"
+
+/// Arguments for a process that only reports the account, models and usage.
+pub fn check() -> str {
+    "$stream\n--no-session-persistence\n--setting-sources\nuser\n--strict-mcp-config\n--tools\n\n--settings\n{\"disableAllHooks\":true}"
+}
+
+/// Arguments for one turn. The user's own settings apply. Those of a folder it works in don't.
+pub fn turn(t: bots.Thread) -> str {
+    let resume = if t.session.is_empty() { "" } else { "\n--resume\n${t.session}" }
+    "$stream\n--include-partial-messages\n--permission-prompt-tool\nstdio\n--setting-sources\nuser\n--tools\n$built_in\n--allowedTools\nmcp__$server\n--permission-mode\n${mode(t.permission)}\n--model\n${t.model}$resume"
+}
+
+/// Asks the process for something. Its answer carries the same ID.
+pub fn request(id: str, body: str) -> str {
+    "{\"type\":\"control_request\",\"request_id\":${std.json.encode(id)},\"request\":$body}"
+}
+
+pub fn initialize(brief: str) -> str {
+    let tools = if brief.is_empty() { "" } else { ",\"sdkMcpServers\":[\"$server\"],\"appendSystemPrompt\":${std.json.encode(brief)}" }
+    request("initialize","{\"subtype\":\"initialize\"$tools}")
+}
+
+pub fn usage() -> str { request("usage","{\"subtype\":\"get_usage\",\"skip_behaviors\":true}") }
+
+pub fn interrupt() -> str { request("interrupt","{\"subtype\":\"interrupt\"}") }
+
+pub fn say(text: str) -> str {
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]},\"parent_tool_use_id\":null,\"session_id\":\"\"}"
+}
+
+/// Answers a request from the process.
+pub fn answer(id: str, body: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${std.json.encode(id)},\"response\":$body}}"
+}
+
+pub fn refuse(id: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":${std.json.encode(id)},\"error\":\"Bloody can’t do this\"}}"
+}
+
+/// `input` is the JSON the user saw, so nothing else can run.
+pub fn allow(id: str, input: str) -> str { answer(id,"{\"behavior\":\"allow\",\"updatedInput\":$input}") }
+
+pub fn deny(id: str, reason: str) -> str { answer(id,"{\"behavior\":\"deny\",\"message\":${std.json.encode(reason)}}") }
+
+/// Answers a message to Bloody's tool server. `call` is the ID inside that message.
+pub fn tool_answer(id: str, call: str, result: str) -> str {
+    let number = if call.is_empty() { "0" } else { call.clone() }
+    answer(id,"{\"mcp_response\":{\"jsonrpc\":\"2.0\",\"id\":$number,\"result\":$result}}")
+}
+
+pub fn hello(version: str) -> str {
+    "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$server\",\"version\":\"0.1.0\"}}"
+}
+
+pub fn tools(main: bool) -> str {
+    let out = ""
+    for t in bots.abilities(main) {
+        if !out.is_empty() { out.push(",") }
+        out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.schema},\"_meta\":{\"anthropic/alwaysLoad\":true}}")
+    }
+    "{\"tools\":[$out]}"
+}
+
+pub fn result(success: bool, text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":${!success}}"
+}

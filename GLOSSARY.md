@@ -132,7 +132,7 @@ A choice the bot brings to the user to resolve, such as which vendor to pursue. 
 
 **Provider**
 
-The service through which a bot uses models and tools under the user’s account. Codex is Bloody’s first supported provider.
+The service through which a bot uses models and tools under the user’s account. Bloody supports Codex and Claude.
 
 **Subscription**
 
@@ -190,17 +190,17 @@ Permission granted for a proposed action by the user or an authorized provider r
 
 **Ask me**
 
-The Codex permission mode in which the user reviews escalations and can approve or deny them.
+The permission mode in which the user reviews escalations and can approve or deny them.
 
 **Approve for me**
 
-The default permission mode for new bots. Codex reviews eligible escalations automatically and leaves decisions requiring personal input to the user.
+The default permission mode for new bots. The provider reviews eligible escalations automatically and leaves decisions requiring personal input to the user.
 
 _Avoid_ — Auto-approve, unrestricted access
 
 **Full access**
 
-The explicitly selected Codex mode that grants the broadest access the provider offers. Provider restrictions and any remaining consent requirements still apply.
+The explicitly selected mode that grants the broadest access the provider offers. Provider restrictions and any remaining consent requirements still apply.
 
 _Avoid_ — Unlimited access
 

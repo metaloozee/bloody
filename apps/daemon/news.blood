@@ -9,10 +9,18 @@ priv struct Before {
     priv approval: str = ""
 }
 
+/// Nothing is being done to reach a provider.
+priv fn idle(runtime: Runtime, provider: bots.Provider) -> bool {
+    match provider {
+        .Codex => runtime.phase.is_empty(),
+        .Claude => !runtime.claude_busy,
+    }
+}
+
 /// Outcomes are waiting for this bot, but it can't report them by itself.
 priv fn stuck(w: bots.Workspace, runtime: Runtime, i: u64) -> bool {
     let t = w.threads[i]
-    t.wake && !t.busy && (t.fresh_required || (!w.connected && runtime.phase.is_empty()))
+    t.wake && !t.busy && (t.fresh_required || (!bots.linked(w,t.provider) && idle(runtime,t.provider)))
 }
 
 priv fn before(w: bots.Workspace, runtime: Runtime) -> Vec<Before> {
@@ -44,7 +52,7 @@ priv fn tell_news(w: bots.Workspace, runtime: Runtime, seen: Vec<Before>) needs 
             }
         }
         if stuck(w,runtime,i) && !was.stuck {
-            if t.fresh_required { tell(w,runtime,i,title,t.status) } else { tell(w,runtime,i,title,w.connection) }
+            if t.fresh_required { tell(w,runtime,i,title,t.status) } else { tell(w,runtime,i,title,bots.blocker(w,t)) }
         } else if was.busy && !t.busy && !was.owed && !was.stopping {
             if t.state != "completed" {
                 if t.status.is_empty() { tell(w,runtime,i,title,t.state) } else { tell(w,runtime,i,title,t.status) }
