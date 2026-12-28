@@ -1,13 +1,13 @@
 /* Colours: ground, surface, ink, muted, accent. gtk.c defines them for light and dark.
-   Spacing: 4 8 12 16 24. Type: 12 14 16. Radius: 8 for controls, 12 for blocks. */
+   Spacing: 4 8 12 16 24. Type: 12 14 16. Radius: 8 for controls, 12 for blocks, 16 for sheets. */
 * {
   background-image: none;
   box-shadow: none;
   text-shadow: none;
   -gtk-icon-shadow: none;
 }
-window, dialog, messagedialog, headerbar, .titlebar { background-color: @ground; color: @ink; }
-window, dialog, menu, tooltip { font-size: 14px; }
+window { background-color: @ground; color: @ink; }
+window, menu, tooltip { font-size: 14px; }
 scrolledwindow, viewport, textview, textview text { background-color: transparent; color: @ink; }
 textview text selection, label selection, entry selection { background-color: @ink; color: @ground; }
 
@@ -21,7 +21,8 @@ button {
   font-weight: 400;
 }
 button:hover, button.selected, button:checked { background-color: @surface; }
-button:focus { outline: none; border-color: @ink; }
+button:focus, entry:focus { outline: none; }
+.keys button:focus { border-color: @ink; }
 button:disabled { color: @muted; }
 button.filled { background-color: @surface; }
 button.primary { background-color: @ink; color: @ground; }
@@ -31,6 +32,11 @@ button.icon { min-width: 24px; padding: 4px; }
 .sidebar { padding: 8px 8px 16px; background-color: @ground; border-right: 1px solid @surface; }
 .row { padding: 4px 8px; }
 .row.thread { padding-left: 48px; }
+entry.thread { padding: 4px 8px; margin-left: 40px; }
+.dot { min-width: 4px; min-height: 4px; border-radius: 4px; background-color: @ink; animation: dot 1.2s ease-in-out infinite; }
+.dot:nth-child(2) { animation-delay: 0.15s; }
+.dot:nth-child(3) { animation-delay: 0.3s; }
+@keyframes dot { 0% { opacity: 0.3; } 30% { opacity: 1; } 60% { opacity: 0.3; } 100% { opacity: 0.3; } }
 .row.quiet { color: @muted; }
 .count {
   min-width: 12px;
@@ -44,7 +50,8 @@ button.icon { min-width: 24px; padding: 4px; }
 
 .pane + .pane { border-left: 1px solid @surface; }
 .header { min-height: 32px; padding: 8px; }
-.title, headerbar .title { font-size: 14px; font-weight: 600; }
+.title { font-size: 14px; font-weight: 600; }
+.heading { font-size: 16px; font-weight: 600; }
 .muted { color: @muted; }
 .notice { padding: 8px 16px; background-color: @surface; }
 
@@ -57,6 +64,25 @@ button.icon { min-width: 24px; padding: 4px; }
 .block { padding: 12px; border-radius: 12px; background-color: @surface; }
 .command { font-family: monospace; }
 .block button.filled { background-color: @ground; }
+
+/* Sheets */
+.shade { background-color: alpha(@ground, 0.7); }
+.clear { background-color: transparent; }
+.card { padding: 16px; border-radius: 16px; background-color: @surface; }
+.card button.filled, .card entry, .card .field, .card .pin { background-color: @ground; }
+.card button.plain:hover, .card button.icon:hover { background-color: @ground; }
+.card button.primary:disabled { background-color: @ground; }
+.pin image { margin-right: 8px; }
+.card .pin:checked { background-color: @ink; color: @ground; }
+.group { padding: 4px; border-radius: 12px; background-color: @ground; }
+.option { min-height: 32px; padding: 0 8px; }
+.card entry, .card .field { border-color: @ground; }
+.card entry:focus { border-color: @ink; }
+.card .option:hover { background-color: alpha(@ink, 0.08); }
+.segments { padding: 4px; border-radius: 12px; background-color: @ground; }
+.segments button { padding: 0 4px; }
+.segments button:hover { background-color: transparent; }
+.segments button:checked { background-color: @surface; font-weight: 600; }
 .composer { padding: 4px; border-radius: 12px; background-color: @surface; }
 .composer textview, .composer .placeholder { font-size: 16px; }
 .composer scrollbar slider { min-height: 0; }
@@ -71,15 +97,9 @@ entry, .field {
   color: @ink;
 }
 entry:focus { border-color: @ink; }
-combobox button { background-color: @surface; }
 menu, .menu { padding: 4px; border: 1px solid @surface; background-color: @ground; color: @ink; }
 menuitem { padding: 4px 8px; border-radius: 8px; color: @ink; }
 menuitem:hover { background-color: @surface; }
-check { border: 1px solid @muted; background-color: transparent; color: @ground; }
-check:checked { border-color: @ink; background-color: @ink; }
-headerbar { min-height: 32px; padding: 8px 16px; border: none; }
-.dialog-action-area { margin-top: 8px; }
-decoration { padding: 4px; background-color: @ground; border: 1px solid @muted; border-radius: 0; }
 tooltip { border-radius: 8px; background-color: @ink; }
 tooltip * { background-color: transparent; color: @ground; }
 scrollbar, scrollbar trough { border: none; background-color: transparent; }

@@ -22,7 +22,7 @@ build/desktop.a: $(wildcard apps/desktop/*.blood pkg/bots/*.blood) workspace.blo
 build/bloodyd: apps/daemon/host.c apps/daemon/workspace_store.c apps/daemon/workspace_store.h build/service.a
 	$(CC) $(CFLAGS) $(filter-out %.h,$^) $(SYS_LIBS) $(LDLIBS) -o $@
 
-build/resources.c: apps/desktop/resources.xml apps/desktop/style.css apps/desktop/faces.png apps/desktop/bloody-send-symbolic.svg
+build/resources.c: apps/desktop/resources.xml apps/desktop/style.css apps/desktop/faces.png $(wildcard apps/desktop/icons/*.svg)
 	mkdir -p build
 	glib-compile-resources --sourcedir=apps/desktop --generate-source --target=$@ $<
 

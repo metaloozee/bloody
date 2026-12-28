@@ -4,6 +4,17 @@
     <file>style.css</file>
     <!-- Twelve 48px Hoodie portraits from metaloozee/ditto (MIT). -->
     <file>faces.png</file>
-    <file alias="icons/scalable/actions/bloody-send-symbolic.svg">bloody-send-symbolic.svg</file>
+    <!-- Phosphor icons (MIT, see icons/LICENSE). GTK recolours symbolic icons itself. -->
+    <file alias="icons/scalable/actions/bloody-add-symbolic.svg">icons/bloody-add-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-check-symbolic.svg">icons/bloody-check-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-close-symbolic.svg">icons/bloody-close-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-down-symbolic.svg">icons/bloody-down-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-next-symbolic.svg">icons/bloody-next-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-pin-symbolic.svg">icons/bloody-pin-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-send-symbolic.svg">icons/bloody-send-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-settings-symbolic.svg">icons/bloody-settings-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-sidebar-symbolic.svg">icons/bloody-sidebar-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-stop-symbolic.svg">icons/bloody-stop-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-up-symbolic.svg">icons/bloody-up-symbolic.svg</file>
   </gresource>
 </gresources>
