@@ -1,6 +1,6 @@
 # Bloody
 
-Bloody is a native messenger for local bots. This Linux preview uses the ChatGPT account signed into Codex CLI. Sending a task consumes that account’s allowance.
+Bloody is a native Linux messenger for local bots. It uses the ChatGPT subscription signed into Codex CLI. Model requests draw on that account’s allowance.
 
 ## Run
 
@@ -10,27 +10,31 @@ make build
 ./build/bloody
 ```
 
-1. Answer the chief’s two introductory questions. These answers stay local until the chief receives a model-backed request.
-2. Select **Choose model**, choose a Codex model and review the permission setting. **Approve for me** asks Codex to review eligible requests. **Full access** can run commands outside the workspace without sandbox protection.
-3. Send a task. Use **New Bot** for a specialist with separate instructions and model selection. Use **＋ Thread** for an independent side conversation with the same bot. **Share result** copies its latest completed reply into the main conversation.
-4. Close the window to leave active work running. Launch Bloody again to reconnect. Only one desktop connection is active at a time.
+1. Answer the chief’s two introductory questions. They cover what to call you, what you do and what you want the chief to take care of.
+2. Select **Choose model** and review the bot’s model and permission mode. New bots start with **Approve for me**. [Permission modes](docs/specs/03-providers.md#permissions)
+3. Press Enter to send a task or Shift+Enter for a new line. Use **New Bot** for a specialist with its own instructions and preferences. **＋ Thread** opens a separate conversation with the same bot. **Share result** copies the side thread’s latest completed reply into the main conversation.
+4. Use **Settings → Memory** to add or forget the selected bot’s preferences. [Saved memory](docs/specs/07-memory.md)
+5. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. One desktop connection is active at a time.
 
 ## Build and verify
 
-Use [Blood](https://github.com/anomalyco/blood#readme) with the pinned toolchain, Clang, Make, Python 3 and the GTK 3, GLib, SQLite and json-c development packages. On Ubuntu the packages are `clang make python3 pkg-config libgtk-3-dev libsqlite3-dev libjson-c-dev`. A Linux display or WSLg is required to open the window.
+Use the pinned Blood toolchain alongside Codex CLI, Clang, Make, Python 3 and the GTK 3, GLib, SQLite and json-c development packages. On Ubuntu the packages are `clang make python3 pkg-config libgtk-3-dev libsqlite3-dev libjson-c-dev`. Use SQLite 3.38 or newer with JSON support, and a Linux display or WSLg to open the desktop. [Blood toolchain](https://github.com/anomalyco/blood#readme)
 
 - `make check` builds both programs, runs Blood tests, checks and lints the workspace, then exercises the daemon with a simulated Codex CLI in a temporary directory.
+- After `make build`, run `python3 tests/live_codex.py --run` to verify two streamed replies and session resumption across a service restart. This sends two synthetic prompts from a temporary workspace using your signed-in ChatGPT subscription.
 - `make install` puts both binaries in `~/.local/bin`. Run `bloody` from a shell where `codex` is on PATH.
 - For local headers outside the system paths, set `CFLAGS`, `GTK_LIBS` and `SYS_LIBS` in the optional untracked `build/local.mk`.
 
-## Local data and boundaries
+## Local data
 
-The service stores one SQLite snapshot at `$XDG_DATA_HOME/bloody/workspace.sqlite`, defaulting to `~/.local/share/bloody/workspace.sqlite`. This includes chats, profile information, account email and session references in plain text. Codex manages credentials and its own session files. The working directory for Codex is the sibling `work/` directory. All bots share this directory. Separate conversations do not isolate filesystem access.
+The service uses a SQLite database at `$XDG_DATA_HOME/bloody/workspace.sqlite`, defaulting to `~/.local/share/bloody/workspace.sqlite`. It contains conversations, bot profiles, saved memory, account identifiers and provider session references in plain text. Codex manages credentials and its own session files. All bots share the sibling `work/` directory as their Codex working directory.
 
-The GTK desktop connects to the background service through a local Unix socket. Blood handles the conversation model, presentation, permissions and Codex protocol. C bridges GTK, operating system calls and SQLite. The service starts Codex on demand at startup. To stop the service, finish or interrupt active work, close the window and terminate the corresponding `bloodyd` process.
+If upgrading from the original Linux preview, stop the old background service before opening the new desktop. [Upgrade steps](docs/specs/04-persistence.md#upgrade-from-the-preview)
 
-## Scope
+## Specifications
 
-The [PRD](PRD.md) defines the product. Consult the [glossary](GLOSSARY.md) for domain terms, the [domain specification](docs/specs/01-domain.md) for target records and contracts, and the [response guide](docs/specs/02-responses.md) for how bots should communicate.
+This milestone covers one Codex account with manual specialists and side threads. Delegation, scheduling, live browser views, desktop notifications and additional providers remain future work.
 
-This preview supports one Codex account, manual side threads and command approvals. Unsupported approval requests return an error. Settings changes require idle conversations. There is no automatic delegation, scheduler, live browser, desktop notification delivery or alternate provider yet. The current snapshot has a 16 MiB limit. It does not implement the full domain schema.
+- Product scope, vocabulary and target contracts. [PRD](PRD.md), [glossary](GLOSSARY.md), [domain model](docs/specs/01-domain.md)
+- Conversation and model behavior. [Response guide](docs/specs/02-responses.md), [Codex provider](docs/specs/03-providers.md)
+- Local data and context. [Workspace persistence](docs/specs/04-persistence.md), [saved memory](docs/specs/07-memory.md)
