@@ -1581,6 +1581,47 @@ void window_end(bool second_visible, bool can_reconnect) {
   has_side = second_visible;
   update_layout();
 }
+/* Sheets belong to the conversation they were opened from, so they go first. */
+static gboolean open_wanted(gpointer data) {
+  guint *wanted = data;
+  for (GList *l = sheets; l; l = l->next)
+    respond(l->data, GTK_RESPONSE_CANCEL);
+  if (sheets)
+    return G_SOURCE_CONTINUE;
+  selected = wanted[0];
+  switch_side(NULL, GUINT_TO_POINTER(wanted[1]));
+  return G_SOURCE_REMOVE;
+}
+/* The service passes on a click on a notification. */
+static gboolean open_request(const char *line, size_t n) {
+  if (n < 8 || memcmp(line, "{\"open\":", 8))
+    return FALSE;
+  g_autofree char *text = g_strndup(line, n);
+  struct json_object *o = json_tokener_parse(text);
+  if (!o)
+    return TRUE;
+  guint *wanted = g_new(guint, 2);
+  wanted[0] = json_object_get_int(json_object_object_get(o, "open"));
+  wanted[1] = json_object_get_int(json_object_object_get(o, "side"));
+  g_autofree char *token =
+      g_uri_unescape_string(json_object_get_string(json_object_object_get(o, "token")), NULL);
+  if (token && *token)
+    gtk_window_set_startup_id(GTK_WINDOW(window), token);
+  gtk_window_present(GTK_WINDOW(window));
+  g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, open_wanted, wanted, g_free);
+  json_object_put(o);
+  return TRUE;
+}
+/* The service stays quiet while the user is looking, and clears what they have seen. */
+static void report_focus(void) {
+  static guint told = G_MAXUINT;
+  guint shown = has_side ? side : selected;
+  guint now = gtk_window_is_active(GTK_WINDOW(window)) ? shown + 1 : 0;
+  if (!ready || now == told)
+    return;
+  if (submit("focus", shown, now ? "active" : "", NULL, NULL))
+    told = now;
+}
 static gboolean poll_state(gpointer unused) {
   char buf[65536];
   ssize_t n;
@@ -1591,7 +1632,8 @@ static gboolean poll_state(gpointer unused) {
   gboolean changed = FALSE;
   while ((e = memchr(incoming->str, '\n', incoming->len))) {
     size_t len = e - incoming->str;
-    if (!state || strlen(state) != len || memcmp(state, incoming->str, len)) {
+    if (!open_request(incoming->str, len) &&
+        (!state || strlen(state) != len || memcmp(state, incoming->str, len))) {
       replace(&state, incoming->str, len);
       changed = TRUE;
     }
@@ -1599,6 +1641,7 @@ static gboolean poll_state(gpointer unused) {
   }
   if (changed)
     redraw();
+  report_focus();
   if (disconnected) {
     close(fd);
     fd = -1;
@@ -1686,6 +1729,10 @@ static void track_input(GdkEvent *event, gpointer unused) {
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   gtk_init(&argc, &argv);
+  if (argc == 4 && !strcmp(argv[1], "--open")) {
+    selected = strtoul(argv[2], NULL, 10);
+    side = strtoul(argv[3], NULL, 10);
+  }
   fd = connect_service();
   conversations = g_hash_table_new(g_direct_hash, g_direct_equal);
   models = g_ptr_array_new_with_free_func(g_free);
@@ -1706,6 +1753,7 @@ int main(int argc, char **argv) {
                    G_CALLBACK(load_style), NULL);
   gdk_event_handler_set(track_input, NULL, NULL);
   gtk_window_set_title(GTK_WINDOW(window), "Bloody");
+  gtk_window_set_default_icon_name("bloody");
   gtk_window_set_default_size(GTK_WINDOW(window), 1080, 740);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
   g_signal_connect(window, "delete-event", G_CALLBACK(closing), NULL);

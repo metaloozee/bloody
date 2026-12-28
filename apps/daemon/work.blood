@@ -8,6 +8,7 @@ priv struct Runtime {
     usage_id: u64 = 0
     phase: str = ""
     model_cursor: str = ""
+    focused: bool = false
 }
 
 priv struct Run {

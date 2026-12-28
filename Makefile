@@ -2,7 +2,7 @@
 -include build/local.mk
 CC = clang
 GTK_LIBS ?= $(shell pkg-config --libs gtk+-3.0 json-c)
-SYS_LIBS ?= $(shell pkg-config --libs glib-2.0 sqlite3)
+SYS_LIBS ?= $(shell pkg-config --libs gio-2.0 sqlite3)
 CFLAGS ?= $(shell pkg-config --cflags gtk+-3.0 json-c sqlite3)
 CFLAGS += -Ibuild -O2 -Wall -Wextra -Wno-unused-parameter
 LDLIBS = -pthread -lm -ldl
@@ -19,7 +19,7 @@ build/desktop.a: $(wildcard apps/desktop/*.blood pkg/bots/*.blood) workspace.blo
 	mkdir -p build
 	blood build desktop --emit staticlib --emit-header build/desktop.h -o $@
 
-build/bloodyd: apps/daemon/host.c apps/daemon/workspace_store.c apps/daemon/workspace_store.h build/service.a
+build/bloodyd: apps/daemon/host.c apps/daemon/notify.c apps/daemon/notify.h apps/daemon/workspace_store.c apps/daemon/workspace_store.h build/service.a
 	$(CC) $(CFLAGS) $(filter-out %.h,$^) $(SYS_LIBS) $(LDLIBS) -o $@
 
 build/resources.c: apps/desktop/resources.xml apps/desktop/style.css apps/desktop/faces.png $(wildcard apps/desktop/icons/*.svg)
@@ -29,7 +29,11 @@ build/resources.c: apps/desktop/resources.xml apps/desktop/style.css apps/deskto
 build/bloody: apps/desktop/gtk.c build/resources.c build/desktop.a
 	$(CC) $(CFLAGS) $^ $(GTK_LIBS) $(SYS_LIBS) $(LDLIBS) -o $@
 
-check: build
+build/notifications: tests/notifications.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $< $(SYS_LIBS) -ljson-c -o $@
+
+check: build build/notifications
 	blood test
 	blood check
 	blood lint
@@ -38,3 +42,6 @@ check: build
 install: build
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m755 build/bloody build/bloodyd $(DESTDIR)$(PREFIX)/bin/
+	install -Dm644 apps/desktop/bloody.png $(DESTDIR)$(PREFIX)/share/icons/hicolor/192x192/apps/bloody.png
+	sed 's|^Exec=.*|Exec=$(PREFIX)/bin/bloody|' apps/desktop/bloody.desktop > build/bloody.desktop
+	install -Dm644 build/bloody.desktop $(DESTDIR)$(PREFIX)/share/applications/bloody.desktop

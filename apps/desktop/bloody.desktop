@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bloody
+Exec=bloody
+Icon=bloody
+Categories=Network;Chat;
+StartupNotify=true
+StartupWMClass=bloody

@@ -7,6 +7,8 @@ extern service Host {
     fn publish(data: [u8]) = "host_publish"
     fn restart() -> i32 = "host_restart"
     fn rpc(data: [u8]) = "host_rpc"
+    fn notify(root: u64, thread: u64, focused: bool, title: [u8], text: [u8]) = "host_notify"
+    fn withdraw(thread: u64) = "host_withdraw"
 }
 
 priv fn val(c: std.json.Cursor, key: str) -> str {
@@ -52,6 +54,15 @@ priv fn reconnect(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Ho
     ""
 }
 
+/// The window says whether the user is looking at it and what it shows. Seeing a conversation clears its notification.
+priv fn focus(w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) needs { Host } {
+    runtime.focused = val(c,"text") == "active"
+    let i = c.u64_or("index",0) ?? { return }
+    if !runtime.focused || i >= w.threads.len() { return }
+    Host.withdraw(i)
+    Host.withdraw(bots.root(w,i))
+}
+
 @export("bloody_service")
 pub fn serve() -> i32 needs { Host } {
     let buffer = Vec.filled<u8>(16777216,0)
@@ -62,17 +73,24 @@ pub fn serve() -> i32 needs { Host } {
     w.protocol = 1
     let runtime = Runtime {}
     for t in w.threads { runtime.runs.push(Run {}) }
+    let running = before(w,runtime)
     disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.")
     let initialize = connect(mut w,mut runtime)
     let startup = std.json.encode(w)
     if Host.save(startup) == 0 { return 4 }
+    tell_news(w,runtime,running)
     Host.rpc(initialize)
     loop {
         let n = Host.next(mut buffer.items.slice_mut(0,buffer.len()))
         if n < 1 { return 3 }
         let tag = buffer[0]
         let c = std.json.Cursor.new(buffer.view_of()[1..n.to_u64()])
-        let rpc = if tag == 85 && val(c,"op") == "reconnect" {
+        let seen = before(w,runtime)
+        if tag == 67 { runtime.focused = false }
+        let rpc = if tag == 85 && val(c,"op") == "focus" {
+            focus(w,mut runtime,c)
+            continue
+        } else if tag == 85 && val(c,"op") == "reconnect" {
             reconnect(mut w,mut runtime)
         } else if tag == 85 {
             handle(mut w,mut runtime,c) ?? ""
@@ -84,6 +102,7 @@ pub fn serve() -> i32 needs { Host } {
         }
         for i in 0..w.threads.len() { bots.deliver(mut w,i) }
         apply_settings(mut w)
+        tell_news(w,runtime,seen)
         append(mut rpc,report_back(mut w,mut runtime))
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }

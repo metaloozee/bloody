@@ -14,7 +14,7 @@ make build
 2. Select **Choose model** and review the bot’s model and permission mode. New bots start with **Approve for me**. [Permission modes](docs/specs/03-providers.md#permissions)
 3. Press Enter to send a task or Shift+Enter for a new line. Use **New bot** for a specialist with its own instructions and preferences. When a request splits into separate work, the bot starts a thread and shows it as a card in the conversation. Click the card to open the thread beside it. When the thread ends, the bot posts the conclusion, or what stopped the work, in the conversation where you asked. A bot can also ask another bot for help. The card then shows that bot’s portrait, and the thread shows what was asked, what was shared and what came back. **Usage** in the sidebar shows how much of your Codex allowance is left and when it resets. **Share result** copies the side thread’s latest completed reply into the main conversation.
 4. Use the settings button at the top of a conversation, then **Memory**, to add or forget the selected bot’s preferences. [Saved memory](docs/specs/07-memory.md)
-5. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. One desktop connection is active at a time.
+5. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. A desktop notification tells you when a bot finishes, fails or needs a decision, and opens the right conversation. [Notifications](docs/specs/05-notifications.md) One desktop connection is active at a time.
 
 ## Build and verify
 
@@ -24,7 +24,7 @@ Use the pinned Blood toolchain alongside Codex CLI, Clang, Make, Python 3 and th
 - After `make build`, run `python3 tests/live_codex.py --run` to verify two streamed replies and session resumption across a service restart. This sends two synthetic prompts from a temporary workspace using your signed-in ChatGPT subscription.
 - `python3 tests/live_codex.py --run --threads` checks side threads the same way. The model starts two threads, one is interrupted by a service restart, and the bot has to report on both by itself. It takes about six model turns and prints the bot’s conclusions and your remaining usage.
 - `python3 tests/live_codex.py --run --bots` has one bot ask another and report the answer, in about three model turns.
-- `make install` puts both binaries in `~/.local/bin`. Run `bloody` from a shell where `codex` is on PATH.
+- `make install` puts both binaries in `~/.local/bin` and adds Bloody to the application menu. `codex` has to be on the PATH that starts Bloody. If the menu can’t find it, run `bloody` from a shell.
 - For local headers outside the system paths, set `CFLAGS`, `GTK_LIBS` and `SYS_LIBS` in the optional untracked `build/local.mk`.
 
 ## Local data
@@ -35,9 +35,9 @@ If upgrading from the original Linux preview, stop the old background service be
 
 ## Specifications
 
-This milestone covers one Codex account with specialists the user creates and side threads that bots start, including work they hand to each other. Scheduling, live browser views, desktop notifications and additional providers remain future work.
+This milestone covers one Codex account with specialists the user creates and side threads that bots start, including work they hand to each other. Scheduling, live browser views and additional providers remain future work.
 
 - Product scope, vocabulary and target contracts. [PRD](PRD.md), [glossary](GLOSSARY.md), [domain model](docs/specs/01-domain.md)
 - Layout and visual scale. [Interface](docs/specs/08-interface.md), [ADR 0001](docs/adr/0001-conversation-first-interface.md), [ADR 0002](docs/adr/0002-bots-report-back.md), [ADR 0003](docs/adr/0003-bots-ask-each-other.md)
-- Conversation and model behavior. [Response guide](docs/specs/02-responses.md), [Codex provider](docs/specs/03-providers.md)
+- Conversation and model behavior. [Response guide](docs/specs/02-responses.md), [Codex provider](docs/specs/03-providers.md), [notifications](docs/specs/05-notifications.md)
 - Local data and context. [Workspace persistence](docs/specs/04-persistence.md), [saved memory](docs/specs/07-memory.md)

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "notify.h"
 #include "service.h"
 #include "workspace_store.h"
 #include <errno.h>
@@ -51,6 +52,40 @@ void host_publish(const char *p, size_t n) {
     return;
   g_string_truncate(next_snapshot, 0);
   send_line(next_snapshot, p, n);
+}
+
+void host_notify(uint64_t root, uint64_t thread, bool focused, const char *title, size_t tn,
+                 const char *text, size_t n) {
+  if (client < 0 || !focused)
+    notify_show(root, thread, g_strndup(title, tn), g_strndup(text, n));
+}
+
+void host_withdraw(uint64_t thread) { notify_withdraw(thread); }
+
+/* Shows the conversation in the open window, or in a new one. */
+static void open_conversation(uint64_t root, uint64_t thread, const char *token) {
+  g_autofree char *first = g_strdup_printf("%" G_GUINT64_FORMAT, root);
+  g_autofree char *second = g_strdup_printf("%" G_GUINT64_FORMAT, thread == root ? 0 : thread);
+  if (client >= 0) {
+    g_autofree char *quoted = g_uri_escape_string(token, NULL, FALSE);
+    g_autofree char *line =
+        g_strdup_printf("{\"open\":%s,\"side\":%s,\"token\":\"%s\"}", first, second, quoted);
+    send_line(snapshot, line, strlen(line));
+    return;
+  }
+  g_autofree char *self = g_file_read_link("/proc/self/exe", NULL);
+  if (!self)
+    return;
+  g_autofree char *base = g_path_get_dirname(self);
+  g_autofree char *window = g_build_filename(base, "bloody", NULL);
+  g_auto(GStrv) env = g_get_environ();
+  if (*token) {
+    env = g_environ_setenv(env, "XDG_ACTIVATION_TOKEN", token, TRUE);
+    env = g_environ_setenv(env, "DESKTOP_STARTUP_ID", token, TRUE);
+  }
+  char *args[] = {window, "--open", first, second, NULL};
+  g_spawn_async(NULL, args, env, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL,
+                NULL, NULL, NULL);
 }
 
 void host_rpc(const char *p, size_t n) { send_line(outgoing, p, n); }
@@ -170,12 +205,29 @@ int32_t host_next(char *p, size_t n) {
       snapshot = next_snapshot;
       next_snapshot = tmp;
     }
-    struct pollfd fds[] = {{listener, POLLIN, 0},
+    /* GLib runs the notifications. Its descriptors join the poll below. */
+    GMainContext *context = g_main_context_default();
+    GPollFD extra[16];
+    int priority, wait;
+    while (g_main_context_iteration(context, FALSE)) {}
+    if (snapshot->len == 0 && next_snapshot->len)
+      continue;
+    g_main_context_prepare(context, &priority);
+    int more = MIN(g_main_context_query(context, priority, &wait, extra, G_N_ELEMENTS(extra)),
+                   (int)G_N_ELEMENTS(extra));
+    struct pollfd fds[5 + G_N_ELEMENTS(extra)] = {{listener, POLLIN, 0},
                            {client, POLLIN | (snapshot->len ? POLLOUT : 0), 0},
                            {reader, POLLIN, 0},
                            {writer, outgoing->len ? POLLOUT : 0, 0},
                            {shutdown_fd, POLLIN, 0}};
-    if (poll(fds, 5, -1) < 0) {
+    for (int i = 0; i < more; i++)
+      fds[5 + i] = (struct pollfd){extra[i].fd, extra[i].events, 0};
+    int found = poll(fds, 5 + more, wait);
+    for (int i = 0; i < more; i++)
+      extra[i].revents = fds[5 + i].revents;
+    if (g_main_context_check(context, priority, extra, more))
+      g_main_context_dispatch(context);
+    if (found < 0) {
       if (errno == EINTR)
         continue;
       return -1;
@@ -245,6 +297,10 @@ int main(void) {
   outgoing = g_string_new(NULL);
   snapshot = g_string_new(NULL);
   next_snapshot = g_string_new(NULL);
+  /* Other threads only wake a context that has an owner. */
+  if (!g_main_context_acquire(g_main_context_default()))
+    return 1;
+  notify_start(open_conversation);
   if (!launch())
     return 1;
   int result = bloody_service();

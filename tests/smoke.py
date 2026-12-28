@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
@@ -25,6 +26,7 @@ class Client:
         self.connection = connection
         self.buffer = b""
         self.last = {}
+        self.opened = None
 
     def __enter__(self):
         return self
@@ -42,7 +44,11 @@ class Client:
             line, sep, rest = self.buffer.partition(b"\n")
             if sep:
                 self.buffer = rest
-                self.last = json.loads(line)
+                message = json.loads(line)
+                if "threads" not in message:
+                    self.opened = message
+                    continue
+                self.last = message
                 if predicate(self.last):
                     return self.last
                 continue
@@ -73,14 +79,15 @@ class Client:
 
 
 class Service:
-    def __init__(self, root, env, quiet=False):
+    def __init__(self, root, env, quiet=False, daemon=None):
         self.root = root
         self.env = dict(env, XDG_DATA_HOME=str(root))
         self.quiet = quiet
+        self.daemon = daemon or DAEMON
 
     def __enter__(self):
         self.process = subprocess.Popen(
-            [DAEMON], env=self.env, start_new_session=True,
+            [self.daemon], env=self.env, start_new_session=True,
             stderr=subprocess.DEVNULL if self.quiet else None,
         )
         return self
@@ -124,7 +131,9 @@ def install_provider(root, filename, env):
     command = shlex.join([sys.executable, str(filename)])
     launcher.write_text(f"#!/bin/sh\nexec {command} \"$@\"\n")
     launcher.chmod(0o700)
-    return dict(env, PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""))
+    # Test work must not reach the notifications of whoever runs it.
+    return dict(env, PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""),
+                DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-bus")
 
 
 def fake_env(root):
@@ -749,6 +758,95 @@ def version_one(root, env):
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
 
 
+class Notifications:
+    """A session bus of its own, with a server that records what it is asked to show."""
+
+    def __enter__(self):
+        self.process = subprocess.Popen([DAEMON.parent / "notifications"], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True)
+        self.address = json.loads(self.process.stdout.readline())["address"]
+        self.calls = []
+        threading.Thread(target=lambda: self.calls.extend(map(json.loads, self.process.stdout)), daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.process.stdin.close()
+        self.process.wait(5)
+
+    def shown(self):
+        return [(c["title"], c["body"]) for c in self.calls if c["method"] == "Notify"]
+
+    def expect(self, count, title, body):
+        wait_for(f"notification {count}, got {self.calls}", lambda: len(self.shown()) >= count)
+        assert self.shown()[count - 1:] == [(title, body)], self.shown()
+        return [c["id"] for c in self.calls if c["method"] == "Notify"][-1]
+
+    def closed(self, number):
+        wait_for(f"notification {number} to go, got {self.calls}", lambda: {"method": "CloseNotification", "id": number} in self.calls)
+
+    def click(self, number, token=""):
+        self.process.stdin.write(f"open {number} {token}\n")
+        self.process.stdin.flush()
+
+
+def notifications(root, env):
+    # The service opens the window that is installed beside it.
+    installed = root / "installed"
+    installed.mkdir()
+    shutil.copy(DAEMON, installed / "bloodyd")
+    window = installed / "bloody"
+    window.write_text(f'#!/bin/sh\necho "$* $XDG_ACTIVATION_TOKEN" > "{root}/opened"\n')
+    window.chmod(0o700)
+    with Notifications() as desktop, \
+            Service(root, dict(env, DBUS_SESSION_BUS_ADDRESS=desktop.address), daemon=installed / "bloodyd") as service:
+        with service.connect() as client:
+            team(client, "AskMe", "AskMe", "AskMe")
+            # Looking at the window is enough.
+            client.command("focus", "active")
+            reply(client, "seen")
+            settle(client, root)
+            assert not desktop.shown()
+            # Work in progress and acknowledgments are not news. The conclusion is, once.
+            client.command("focus", "")
+            client.command("send", ask(2, "Checks", "gate side"))
+            client.wait("delegated work", lambda w: w["threads"][-1]["draft"] == "Draft" and not w["threads"][0]["busy"])
+            assert not desktop.shown()
+            (root / "release gate side").touch()
+            reported(client, 1)
+            first = desktop.expect(1, "Bloody", "Reply to event")
+            # Coming back to the conversation clears it.
+            client.command("focus", "active")
+            desktop.closed(first)
+            client.command("focus", "")
+            client.command("send", "fail task", index=1)
+            second = desktop.expect(2, "Atlas", client.thread(1, "a failure", lambda t: t["state"] == "failed")["status"])
+            # A click reaches the open window.
+            desktop.click(second, "t&1")
+            desktop.closed(second)
+            reply(client, "use <b> & go")
+            desktop.expect(3, "Bloody", "Reply to use &lt;b&gt; &amp; go")
+            assert client.opened == {"open": 1, "side": 0, "token": "t%261"}
+            # What the user stops needs no notification.
+            client.command("send", "wait restart", index=1)
+            client.thread(1, "work to stop", lambda t: t["draft"])
+            client.command("stop", index=1)
+            client.thread(1, "a stop", lambda t: not t["busy"])
+            client.command("send", ask(3, "Risky", "hold approval"))
+            client.wait("a request for approval", lambda w: w["threads"][-1]["approval"])
+        # With the window closed, a decision opens the thread that needs it.
+        third = desktop.expect(4, "Forge needs your approval", f"Command execution\necho simulated\nDirectory: {root}/bloody/work")
+        assert desktop.calls[-1]["action"] == "default"
+        desktop.click(third, "token-3")
+        assert wait_for("a new window", lambda: (root / "opened").exists() and (root / "opened").read_text()) == \
+            "--open 0 4 token-3\n"
+        with service.connect() as client:
+            state = client.wait("the pending decision", lambda w: w["threads"][-1]["approval"])
+            client.command("answer", "decline", index=4, token=state["threads"][-1]["approval"])
+            desktop.closed(third)
+        assert len(desktop.shown()) == 4
+
+
 def usage(root, env):
     with Service(root, env) as service, service.connect() as client:
         assert connected(client)["usage"]["state"] == ""
@@ -974,7 +1072,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:
