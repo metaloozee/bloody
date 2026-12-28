@@ -1,0 +1,266 @@
+namespace daemon
+
+priv fn request_token(c: std.json.Cursor) -> str {
+    let id = c.field("id") ?? { return "" }
+    token_value(id)
+}
+
+priv fn token_value(id: std.json.Cursor) -> str {
+    if (id.as_str() ?? "").is_empty() && (id.as_i64() ?? std.i64.MIN) == std.i64.MIN { return "" }
+    raw(id)
+}
+
+priv fn decision(token: str, result: str) -> str {
+    "{\"id\":$token,\"result\":$result}"
+}
+
+priv fn deny_request(method: str, token: str) -> str {
+    if method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" {
+        return decision(token,"{\"decision\":\"decline\"}")
+    }
+    if method == "item/permissions/requestApproval" {
+        return decision(token,"{\"permissions\":{},\"scope\":\"turn\"}")
+    }
+    if method == "mcpServer/elicitation/request" {
+        return decision(token,"{\"action\":\"decline\",\"content\":null}")
+    }
+    "{\"id\":$token,\"error\":{\"code\":-32601,\"message\":\"Bloody cannot present this request safely\"}}"
+}
+
+priv struct Proposal {
+    tool: str = ""
+    action: str = ""
+    accept: str = ""
+    decline: str = ""
+}
+
+priv fn choice(p: std.json.Cursor, token: str) -> Proposal fails { std.json.Bad } {
+    let questions = p.field("questions")?
+    let .Some(question) = questions.next_elem()? else { return Proposal {} }
+    if questions.next_elem()? is .Some(_) { return Proposal {} }
+    if (question.bool_or("isSecret",false) ?? true) || (question.bool_or("isOther",false) ?? true) { return Proposal {} }
+    let id = std.json.encode(question.field("id")?.as_str()?)
+    let prompt = val(question,"question")
+    let options = question.field("options")?
+    let approve = ""
+    let deny = ""
+    while options.next_elem()? is .Some(option) {
+        let label = val(option,"label")
+        match label.lower() {
+            "accept" | "approve" => {
+                if !approve.is_empty() { return Proposal {} }
+                approve = std.json.encode(label)
+            },
+            "decline" | "deny" => {
+                if !deny.is_empty() { return Proposal {} }
+                deny = std.json.encode(label)
+            },
+            "cancel" => {},
+            _ => { return Proposal {} },
+        }
+    }
+    if approve.is_empty() || deny.is_empty() || prompt.is_empty() { return Proposal {} }
+    Proposal {
+        tool: "Tool approval",
+        action: prompt,
+        accept: decision(token,"{\"answers\":{$id:{\"answers\":[$approve]}}}"),
+        decline: decision(token,"{\"answers\":{$id:{\"answers\":[$deny]}}}"),
+    }
+}
+
+priv fn allows_accept(p: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(options) = p.get_field("availableDecisions")? else { return true }
+    if raw(options) == "null" { return true }
+    while options.next_elem()? is .Some(option) {
+        if (option.as_str() ?? "") == "accept" { return true }
+    }
+    false
+}
+
+priv fn proposed(p: std.json.Cursor, method: str, token: str, item: str) -> Proposal {
+    let reason = val(p,"reason")
+    let details = if reason.is_empty() { "" } else { "\n$reason" }
+    if method == "item/commandExecution/requestApproval" {
+        if !(allows_accept(p) ?? false) { return Proposal {} }
+        let cwd = val(p,"cwd")
+        let command = val(p,"command")
+        let network = p.field("networkApprovalContext") ?? std.json.Cursor.new("{}")
+        let host = val(network,"host")
+        let protocol = val(network,"protocol")
+        let tool = if host.is_empty() { "Command execution" } else { "Network access" }
+        let location = if cwd.is_empty() { "" } else { "\nDirectory: $cwd" }
+        let action = if !host.is_empty() && !protocol.is_empty() {
+            let invocation = if command.is_empty() { "" } else { "\nCommand: $command$location" }
+            "$protocol connection to $host$invocation$details"
+        } else if !command.is_empty() {
+            "$command$location$details"
+        } else { "" }
+        return Proposal { tool: tool, action: action, accept: decision(token,"{\"decision\":\"accept\"}"), decline: deny_request(method,token) }
+    }
+    if method == "item/fileChange/requestApproval" {
+        let root = val(p,"grantRoot")
+        let location = if root.is_empty() { "" } else { "\nRequested write root: $root" }
+        let action = if item.is_empty() { "" } else { "$item$location$details" }
+        return Proposal { tool: "File changes", action: action, accept: decision(token,"{\"decision\":\"accept\"}"), decline: deny_request(method,token) }
+    }
+    if method == "item/permissions/requestApproval" {
+        let scope = p.field("permissions") ?? { return Proposal {} }
+        let permissions = raw(scope)
+        let cwd = val(p,"cwd")
+        if permissions.is_empty() || val(p,"itemId").is_empty() { return Proposal {} }
+        return Proposal {
+            tool: "Temporary permissions",
+            action: "Grant access for this turn\nDirectory: $cwd\n$permissions$details",
+            accept: decision(token,"{\"permissions\":$permissions,\"scope\":\"turn\"}"),
+            decline: deny_request(method,token),
+        }
+    }
+    if method == "item/tool/requestUserInput" || method == "tool/requestUserInput" {
+        return choice(p,token) ?? Proposal {}
+    }
+    Proposal {}
+}
+
+priv fn approval(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.json.Cursor, method: str, token: str) -> str {
+    if !runtime.runs[i].seen_requests.insert(token.clone()) { return "" }
+    let item_id = val(p,"itemId")
+    let item = runtime.runs[i].proposals.lookup(item_id) ?? ""
+    let proposal = proposed(p,method,token,item)
+    if !w.connected || w.threads[i].stopping || w.threads[owner_of(w,i)].pending_settings || !w.threads[i].approval.is_empty() || proposal.action.is_empty() || proposal.action.len() > 16384 {
+        let tool = if proposal.tool.is_empty() { method.clone() } else { proposal.tool.clone() }
+        w.threads[i].decisions.push(bots.ApprovalRecord { tool: move tool, outcome: "unavailable" })
+        if w.threads[i].approval.is_empty() && !w.threads[i].stopping {
+            w.threads[i].activity = "Codex requested an action Bloody couldn’t present for approval."
+        }
+        if !proposal.decline.is_empty() { return proposal.decline.clone() }
+        return deny_request(method,token)
+    }
+    let id = request_id(mut runtime)
+    runtime.runs[i].approval_id = token.clone()
+    runtime.runs[i].approval_kind = proposal.tool.clone()
+    runtime.runs[i].approval_accept = proposal.accept.clone()
+    runtime.runs[i].approval_decline = proposal.decline.clone()
+    w.threads[i].approval = "$id:${w.threads[i].session}:${w.threads[i].turn}"
+    w.threads[i].action = "${proposal.tool}\n${proposal.action}"
+    w.threads[i].state = "waiting"
+    w.threads[i].status = "Waiting for your approval"
+    ""
+}
+
+priv fn complete_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64, turn: std.json.Cursor) -> str fails { std.json.Bad } {
+    let status = val(turn,"status")
+    if status == "completed" && !w.threads[i].stopping {
+        let reply = runtime.runs[i].reply.clone()
+        if reply.is_empty() {
+            let items = turn.field("items") ?? std.json.Cursor.new("[]")
+            while items.next_elem()? is .Some(item) {
+                if val(item,"type") == "agentMessage" && val(item,"phase") != "commentary" {
+                    let text = val(item,"text")
+                    if !text.is_empty() {
+                        if !reply.is_empty() { reply.push("\n\n") }
+                        reply.push(text)
+                    }
+                }
+            }
+        }
+        if reply.is_empty() || !w.threads[i].approval.is_empty() {
+            finish(mut w.threads[i],mut runtime.runs[i],"failed","Codex finished without a confirmed reply. Review activity before trying again.")
+        } else {
+            w.threads[i].history.push(bots.Message { mine: false, text: move reply })
+            finish(mut w.threads[i],mut runtime.runs[i],"completed","")
+        }
+        return ""
+    }
+    if status != "completed" && status != "interrupted" && status != "failed" { return "" }
+    let error = turn.field("error") ?? std.json.Cursor.new("{}")
+    let kind = error_kind(error)
+    let fallback = if runtime.runs[i].error.is_empty() { "Codex reported a failure. Check the last action before trying again." } else { runtime.runs[i].error.clone() }
+    let reason = error_status(error,fallback)
+    let stopped = status == "interrupted" || w.threads[i].stopping || kind == "interrupted"
+    if stopped {
+        let message = if kind == "interrupted" { reason.clone() } else { "Interrupted. Check the last action before trying again." }
+        finish(mut w.threads[i],mut runtime.runs[i],"interrupted",message)
+    } else {
+        let state = if kind.is_empty() { "failed" } else { "waiting" }
+        finish(mut w.threads[i],mut runtime.runs[i],state,reason)
+    }
+    provider_blocker(mut w,mut runtime,i,kind,reason)
+}
+
+priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, started: bool) {
+    let kind = val(item,"type")
+    let id = val(item,"id")
+    if kind == "agentMessage" {
+        let commentary = val(item,"phase") == "commentary"
+        if started {
+            run.item = id.clone()
+            t.commentary = commentary
+            if !commentary { t.draft = "" }
+        } else if commentary {
+            t.activity = val(item,"text")
+            t.commentary = false
+        } else {
+            let text = val(item,"text")
+            if !text.is_empty() {
+                if !run.reply.is_empty() { run.reply.push("\n\n") }
+                run.reply.push(text)
+                t.draft = run.reply.clone()
+            }
+            t.commentary = false
+        }
+    } else if kind == "commandExecution" {
+        let command = val(item,"command")
+        if !command.is_empty() { t.activity = command.clone() }
+    } else if kind == "fileChange" {
+        if started && !id.is_empty() {
+            let changes = item.field("changes") ?? { return }
+            let data = raw(changes)
+            if data != "[]" && !data.is_empty() && data.len() <= 16384 { run.proposals.insert(id.clone(),data.clone()) }
+        }
+        t.activity = "File changes · ${val(item,"status")}"
+    } else if kind == "mcpToolCall" {
+        t.activity = "${val(item,"server")} / ${val(item,"tool")} · ${val(item,"status")}"
+    }
+}
+
+priv fn turn_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let method = val(c,"method")
+    let p = c.field("params")?
+    let token = request_token(c)
+    if method == "serverRequest/resolved" {
+        let resolved = token_value(p.field("requestId")?)
+        if !resolved.is_empty() && runtime.runs[i].approval_id == resolved {
+            clear_approval(mut w.threads[i],mut runtime.runs[i],"dismissed")
+            if !w.threads[i].stopping {
+                w.threads[i].state = "running"
+                w.threads[i].status = "Codex cleared the approval request."
+            }
+        }
+        return ""
+    }
+    if method == "turn/completed" {
+        let result = p.field("turn")?
+        if val(result,"id") == w.threads[i].turn { return complete_turn(mut w,mut runtime,i,result)? }
+        return ""
+    }
+    if val(p,"turnId") != w.threads[i].turn { return if token.is_empty() { "" } else { deny_request(method,token) } }
+    if !token.is_empty() {
+        return approval(mut w,mut runtime,i,p,method,token)
+    }
+    if method == "error" {
+        let error = p.field("error")?
+        let reason = error_status(error,"Codex reported an error.")
+        runtime.runs[i].error = reason.clone()
+        if !w.threads[i].stopping { w.threads[i].status = reason.clone() }
+        if error_kind(error) == "auth" && !(p.bool_or("willRetry",false) ?? false) {
+            return block_provider(mut w,mut runtime,reason)
+        }
+    }
+    if w.threads[i].stopping { return "" }
+    if method == "item/agentMessage/delta" && !w.threads[i].commentary && !runtime.runs[i].item.is_empty() && val(p,"itemId") == runtime.runs[i].item {
+        w.threads[i].draft.push(val(p,"delta"))
+    } else if method == "item/started" || method == "item/completed" {
+        activity(mut w.threads[i],mut runtime.runs[i],p.field("item")?,method == "item/started")
+    }
+    ""
+}

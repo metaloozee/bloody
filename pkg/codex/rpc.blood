@@ -4,18 +4,19 @@ pub fn request(id: u64, method: str, params: str) -> str {
     "{\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params}"
 }
 
-pub fn bind(t: bots.Thread, instructions: str, index: u64) -> str {
-    let policy = if t.permission == .FullAccess { "never" } else { "on-request" }
+pub fn bind(t: bots.Thread, instructions: str, id: u64) -> str {
     let method = if t.session.is_empty() { "thread/start" } else { "thread/resume" }
-    let session = if t.session.is_empty() { "" } else { ",\"threadId\":${std.json.encode(t.session)}" }
-    let params = "{\"model\":${std.json.encode(t.model)},\"sandbox\":\"read-only\",\"approvalPolicy\":\"$policy\",\"approvalsReviewer\":\"${reviewer(t.permission)}\",\"developerInstructions\":${std.json.encode(instructions)}$session}"
-    request(100 + index * 2, method, params)
+    let session = if t.session.is_empty() { "" } else { ",\"threadId\":${std.json.encode(t.session)},\"excludeTurns\":true" }
+    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session}"
+    request(id,method,params)
 }
 
-pub fn send(t: bots.Thread, index: u64, text: str) -> str {
-    let full = t.permission == .FullAccess
-    let sandbox = if full { "dangerFullAccess" } else { "workspaceWrite" }
-    let policy = if full { "never" } else { "on-request" }
-    let params = "{\"threadId\":${std.json.encode(t.session)},\"model\":${std.json.encode(t.model)},\"approvalPolicy\":\"$policy\",\"approvalsReviewer\":\"${reviewer(t.permission)}\",\"sandboxPolicy\":{\"type\":\"$sandbox\"},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
-    request(101 + index * 2, "turn/start", params)
+pub fn send(t: bots.Thread, id: u64, text: str) -> str {
+    let sandbox = if t.permission == .FullAccess { "{\"type\":\"dangerFullAccess\"}" } else { "{\"type\":\"workspaceWrite\",\"writableRoots\":[],\"networkAccess\":false,\"excludeTmpdirEnvVar\":true,\"excludeSlashTmp\":true}" }
+    let params = "{\"threadId\":${std.json.encode(t.session)},\"model\":${std.json.encode(t.model)},\"serviceTierForTurn\":\"default\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"sandboxPolicy\":$sandbox,\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
+    request(id,"turn/start",params)
+}
+
+pub fn interrupt(t: bots.Thread, id: u64) -> str {
+    request(id,"turn/interrupt","{\"threadId\":${std.json.encode(t.session)},\"turnId\":${std.json.encode(t.turn)}}")
 }

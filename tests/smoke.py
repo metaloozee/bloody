@@ -1,132 +1,578 @@
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
 import socket
+import sqlite3
 import subprocess
+import sys
 import tempfile
+import threading
 import time
+import uuid
 
 
-def provider():
-    import sys
+DAEMON = Path(__file__).resolve().parent.parent / "build/bloodyd"
+MODELS = ["test", "test-alt"]
+ACCOUNT = "test@example.org"
+
+
+class Client:
+    def __init__(self, connection):
+        self.connection = connection
+        self.buffer = b""
+        self.last = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.connection.close()
+
+    def command(self, op, text="", **fields):
+        data = json.dumps(dict(op=op, text=text, **fields))
+        self.connection.sendall((data + "\n").encode())
+
+    def wait(self, label, predicate, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line, sep, rest = self.buffer.partition(b"\n")
+            if sep:
+                self.buffer = rest
+                self.last = json.loads(line)
+                if predicate(self.last):
+                    return self.last
+                continue
+            self.connection.settimeout(max(0.001, deadline - time.monotonic()))
+            try:
+                data = self.connection.recv(65536)
+            except TimeoutError:
+                break
+            if not data:
+                break
+            self.buffer += data
+        threads = [
+            dict(busy=t.get("busy"), state=t.get("state"), approval=bool(t.get("approval")),
+                 draft=bool(t.get("draft")), messages=len(t.get("history", [])))
+            for t in self.last.get("threads", [])
+        ]
+        raise AssertionError(
+            f"Timed out or disconnected waiting for {label}. "
+            f"Models={len(self.last.get('models', []))}, threads={threads}"
+        )
+
+    def thread(self, index, label, predicate, timeout=5):
+        def matches(state):
+            threads = state.get("threads", [])
+            return index < len(threads) and predicate(threads[index])
+
+        return self.wait(label, matches, timeout)["threads"][index]
+
+
+class Service:
+    def __init__(self, root, env, quiet=False):
+        self.root = root
+        self.env = dict(env, XDG_DATA_HOME=str(root))
+        self.quiet = quiet
+
+    def __enter__(self):
+        self.process = subprocess.Popen(
+            [DAEMON], env=self.env, start_new_session=True,
+            stderr=subprocess.DEVNULL if self.quiet else None,
+        )
+        return self
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(3)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(3)
+
+    def connect(self):
+        deadline = time.monotonic() + 5
+        address = self.root / "bloody/service.sock"
+        with socket.socket(socket.AF_UNIX) as connection:
+            while time.monotonic() < deadline and self.process.poll() is None:
+                try:
+                    connection.connect(str(address))
+                    return Client(connection.dup())
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(0.02)
+        raise AssertionError(f"Can't connect to daemon. Exit status={self.process.poll()}")
+
+
+def wait_for(description, predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.01)
+    raise AssertionError(f"Timed out waiting for {description}")
+
+
+def install_provider(root, filename, env):
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    launcher = bin_dir / "codex"
+    command = shlex.join([sys.executable, str(filename)])
+    launcher.write_text(f"#!/bin/sh\nexec {command} \"$@\"\n")
+    launcher.chmod(0o700)
+    return dict(env, PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""))
+
+
+def fake_env(root):
+    return install_provider(root, Path(__file__).resolve(), dict(os.environ, BLOODY_FAKE_CODEX=str(root)))
+
+
+def requests(root):
+    filename = root / "requests.jsonl"
+    if not filename.exists():
+        return []
+    lines = filename.read_text().split("\n")
+    return [json.loads(line) for line in lines[:-1]]
+
+
+def provider(root):
+    assert sys.argv[1:4] == ["app-server", "--listen", "stdio://"]
+    bindings = {}
+    ongoing = {}
+    approvals = {}
+    output_lock = threading.Lock()
 
     def emit(**fields):
-        print(json.dumps(fields), flush=True)
+        with output_lock:
+            print(json.dumps(fields), flush=True)
 
-    def event(method, **fields):
-        emit(method=method, params=dict(threadId="s1", **fields))
+    def result(req, **fields):
+        emit(id=req["id"], result=fields)
+
+    def turn_event(session, turn_id, state):
+        turn = {"id": turn_id, "items": [], "status": state, "error": None}
+        method = "started" if state == "inProgress" else "completed"
+        emit(method=f"turn/{method}", params={"threadId": session, "turn": turn})
+
+    def item_event(method, session, turn_id, **fields):
+        emit(method=f"item/{method}", params=dict(threadId=session, turnId=turn_id, **fields))
+
+    def message_item(session, turn_id, phase, first, full=None):
+        item_id = f"{phase}-{turn_id}"
+        item = {"type": "agentMessage", "id": item_id, "text": "", "phase": phase}
+        item_event("started", session, turn_id, item=item, startedAtMs=1000)
+        item_event("agentMessage/delta", session, turn_id, itemId=item_id, delta=first)
+        if full is not None:
+            item_event("completed", session, turn_id, item=dict(item, text=full), completedAtMs=1001)
+
+    def finish(session, turn_id, reply):
+        item = {"type": "agentMessage", "id": f"final_answer-{turn_id}",
+                "text": reply, "phase": "final_answer"}
+        item_event("completed", session, turn_id, item=item, completedAtMs=1001)
+        turn_event(session, turn_id, "completed")
+
+    def gated_interrupt(message, session, turn_id):
+        (root / f"interrupt {message}").touch()
+        wait_for(f"release {message}", (root / f"release {message}").exists)
+        turn_event(session, turn_id, "interrupted")
 
     for line in sys.stdin:
         req = json.loads(line)
+        with (root / "requests.jsonl").open("a") as log:
+            log.write(json.dumps(req) + "\n")
         method = req.get("method")
         params = req.get("params", {})
-        if method == "initialized":
-            continue
         if method == "initialize":
-            result = {}
+            result(req, userAgent="codex/mock", codexHome=str(root),
+                   platformFamily="unix", platformOs="linux")
+        elif method == "initialized":
+            continue
         elif method == "account/read":
-            result = {"account": {"type": "chatgpt", "email": "test@example.org"}}
+            account_file = root / "account"
+            email = account_file.read_text() if account_file.exists() else ACCOUNT
+            account = {"type": "chatgpt", "email": email, "planType": "plus"} if email else None
+            result(req, account=account, requiresOpenaiAuth=True)
         elif method == "model/list":
-            result = {"data": [{"id": "test"}]}
+            models = [
+                {"id": name, "model": name, "description": "Fixture model", "displayName": name,
+                 "hidden": False, "isDefault": i == 0, "defaultReasoningEffort": "low",
+                 "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast"}]}
+                for i, name in enumerate(MODELS)
+            ]
+            result(req, data=models, nextCursor=None)
         elif method in ("thread/start", "thread/resume"):
-            assert params["approvalsReviewer"] == "auto_review"
-            assert params["sandbox"] == "read-only"
-            assert "outcome" in params["developerInstructions"]
-            if method == "thread/resume":
-                assert params["threadId"] == "s1"
-            result = {"thread": {"id": "s1"}}
+            session = params.get("threadId") or str(uuid.uuid4())
+            if method == "thread/resume" and (root / "expired-session").exists():
+                if (root / "expired-session").read_text() == session:
+                    emit(id=req["id"], error={"code": -32600,
+                         "message": f"no rollout found for thread id {session}"})
+                    continue
+            cwd = params.get("cwd") or os.getcwd()
+            sandbox = {
+                "read-only": {"type": "readOnly", "networkAccess": False},
+                "workspace-write": {"type": "workspaceWrite", "writableRoots": [cwd], "networkAccess": False,
+                                    "excludeTmpdirEnvVar": True, "excludeSlashTmp": True},
+                "danger-full-access": {"type": "dangerFullAccess"},
+            }[params["sandbox"]]
+            reviewer = params["approvalsReviewer"]
+            if (root / "wrong-reviewer").exists():
+                reviewer = "auto_review" if reviewer == "user" else "user"
+            bindings[session] = params
+            result(req, model=params["model"], modelProvider="openai", cwd=cwd, sandbox=sandbox,
+                   approvalPolicy=params["approvalPolicy"], approvalsReviewer=reviewer,
+                   thread={"id": session, "sessionId": session, "preview": "", "ephemeral": False,
+                           "modelProvider": "openai", "createdAt": 1000, "updatedAt": 1000,
+                           "cwd": cwd, "cliVersion": "0.180.0", "source": "appServer",
+                           "status": {"type": "idle"}, "projectId": "", "turns": []})
         elif method == "turn/start":
-            assert params["sandboxPolicy"]["type"] == "workspaceWrite"
-            emit(id=req["id"], result={"turn": {"id": "t"}})
-            text = params["input"][0]["text"]
-            if text == "disconnect":
+            session = params["threadId"]
+            bind = bindings[session]
+            assert params["model"] == bind["model"]
+            assert params["approvalPolicy"] == bind["approvalPolicy"]
+            assert params["approvalsReviewer"] == bind["approvalsReviewer"]
+            turn_id = str(uuid.uuid4())
+            result(req, turn={"id": turn_id, "items": [], "status": "inProgress", "error": None})
+            turn_event(session, turn_id, "inProgress")
+            message = params["input"][0]["text"]
+            if message.startswith('{"privateMemory"') or message.startswith('{"sideThreadResults"'):
+                message = json.loads(message)["userMessage"]
+            ongoing[turn_id] = message
+            if message == "disconnect":
                 return
-            event("item/started", item={"type": "agentMessage", "phase": "commentary"})
-            event("item/agentMessage/delta", delta="Checking")
-            event("item/completed", item={"type": "agentMessage", "text": "Checking", "phase": "commentary"})
-            event("item/started", item={"type": "agentMessage", "phase": "final_answer"})
-            event("item/agentMessage/delta", delta="Draft")
-            if text == "stop":
+            if message == "expired login":
+                (root / "account").write_text("")
+                emit(method="account/updated", params={"authMode": None, "planType": None})
                 continue
-            emit(id=77, method="item/commandExecution/requestApproval",
-                 params={"threadId": "s1", "turnId": "t", "command": "example"})
-            continue
+            message_item(session, turn_id, "commentary", "Checking", "Checking elsewhere")
+            message_item(session, turn_id, "final_answer", "Draft")
+            if message in ("wait chief", "wait side", "hold approval", "wait restart", "hold normal"):
+                if message == "hold approval":
+                    approval_id = "cmd:reusable"
+                    approvals[approval_id] = (session, turn_id)
+                    emit(id=approval_id, method="item/commandExecution/requestApproval",
+                         params={"threadId": session, "turnId": turn_id, "itemId": f"cmd-{turn_id}",
+                                 "startedAtMs": 1000, "command": "echo simulated", "cwd": os.getcwd(),
+                                 "availableDecisions": ["accept", "decline", "cancel"]})
+                continue
+            finish(session, turn_id, f"Reply to {message}")
         elif method == "turn/interrupt":
-            event("turn/completed", turn={"id": "t", "status": "interrupted"})
-            continue
-        else:
-            assert req == {"id": 77, "result": {"decision": "decline"}}
-            event("item/completed", item={"type": "agentMessage", "text": "Nothing sent."})
-            event("turn/completed", turn={"id": "t", "status": "completed"})
-            continue
-        emit(id=req["id"], result=result)
-
-
-def exercise(root, resume):
-    env = dict(os.environ, PATH=str(root), XDG_DATA_HOME=str(root))
-    with subprocess.Popen(["build/bloodyd"], env=env) as daemon, socket.socket(socket.AF_UNIX) as client:
-        try:
-            client.settimeout(5)
-            for _ in range(100):
-                try:
-                    client.connect(str(root / "bloody/service.sock"))
-                    break
-                except (FileNotFoundError, ConnectionRefusedError):
-                    time.sleep(0.02)
-            stream = client.makefile()
-
-            def wait(predicate):
-                for line in stream:
-                    data = json.loads(line)
-                    if predicate(data):
-                        return data["threads"]
-                raise AssertionError("daemon stopped")
-
-            def command(op, text="", **kwargs):
-                client.sendall((json.dumps(dict(op=op, text=text, **kwargs)) + "\n").encode())
-
-            threads = wait(lambda w: w["models"] == ["test"])
-            if resume:
-                assert threads[0]["session"] == "s1"
-                assert threads[0]["history"][-1]["text"] == "Nothing sent."
-                assert threads[2]["parent"] == 1
-                command("send", "stop")
-                wait(lambda w: w["threads"][0]["draft"] == "Draft")
-                command("stop")
-                wait(lambda w: "Interrupted" in w["threads"][0]["status"])
-                command("send", "disconnect")
-                threads = wait(lambda w: "disconnected" in w["connection"])
-                assert not threads[0]["busy"] and "Interrupted" in threads[0]["status"]
-                command("reconnect")
-                wait(lambda w: w["models"] == ["test"])
+            session = params["threadId"]
+            turn_id = params["turnId"]
+            message = ongoing[turn_id]
+            result(req)
+            if message in ("wait chief", "wait side"):
+                threading.Thread(target=gated_interrupt, args=(message, session, turn_id), daemon=True).start()
             else:
-                command("send", "Ayan")
-                command("send", "Reviews")
-                command("settings", model="test", mode="ApproveForMe")
-                command("new", "Atlas", role="Research")
-                command("side", "Launch")
-                command("send", 'Check "launch"')
-                threads = wait(lambda w: w["threads"][0]["approval"] == "77")
-                assert threads[0]["draft"] == "Draft"
-                assert threads[0]["activity"] == "Checking"
-                assert all(m["text"] != "Checking" for m in threads[0]["history"])
-                assert not threads[1]["history"] and threads[2]["model"] == "test"
-                command("answer", "accept", token="stale")
-                command("answer", "decline", token="77")
-                wait(lambda w: w["threads"][0]["history"][-1]["text"] == "Nothing sent.")
-        finally:
-            daemon.terminate()
+                turn_event(session, turn_id, "interrupted")
+        elif method is None and req["id"] in approvals:
+            assert req["result"]["decision"] == "decline"
+            approvals.pop(req["id"])
+        else:
+            raise AssertionError(f"Unexpected provider method {method}")
+
+
+def connected(client):
+    return client.wait("Codex discovery", lambda w: w["models"] == MODELS and w["connected"])
+
+
+def configure(client, index, mode, model=MODELS[0]):
+    client.command("settings", index=index, model=model, mode=mode)
+    return client.thread(index, f"{mode} settings", lambda t:
+                         t["model"] == model and t["permission"] == mode and not t["pending_settings"])
+
+
+def acknowledge_fresh(client, index, thread):
+    if thread["fresh_required"]:
+        client.command("fresh", index=index)
+        client.thread(index, "approval to start fresh", lambda t: not t["fresh_required"])
+
+
+def onboard(client):
+    client.command("send", "ChiefPreference")
+    client.command("send", "ChiefPurpose")
+    client.wait("onboarding completion", lambda w: w["onboarding"] == 2)
+
+
+def reply(client, text, index=0):
+    client.command("send", text, index=index)
+    return client.thread(index, f"reply to {text}", lambda t: not t["busy"] and
+                         t.get("history") and t["history"][-1]["text"] == f"Reply to {text}")
+
+
+def original_texts(thread):
+    return [m["text"] for m in thread["history"]]
+
+
+def isolation(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        client.command("new", "Atlas", role="SpecialistRole")
+        configure(client, 1, "AskMe", MODELS[1])
+        client.command("side", "Chief Side")
+        client.command("side", "Atlas Side", index=1)
+        client.wait("both side threads", lambda w: len(w["threads"]) == 4)
+        client.command("remember", "nebula specialist-only code", index=3)
+        client.command("remember", "telescope reference", index=1)
+        client.command("remember", "catalog reference", index=3)
+        saved = client.thread(1, "specialist memory", lambda t: len(t["memory"]) == 3)["memory"]
+        client.command("remember", "nebula chief-only code")
+        client.thread(0, "chief memory", lambda t: len(t["memory"]) >= 3)
+        chief = reply(client, "nebula chief")
+        atlas = reply(client, "nebula atlas", 3)
+        unrelated = reply(client, "unrelated lookup", 1)
+        assert client.last["threads"][2]["history"] == []
+        assert "nebula atlas" not in original_texts(unrelated)
+        assert "nebula chief" not in original_texts(atlas)
+        assert len({chief["session"], atlas["session"], unrelated["session"]}) == 3
+
+        calls = requests(root)
+        binds = [r["params"] for r in calls if r.get("method") == "thread/start"]
+        turns = [r["params"] for r in calls if r.get("method") == "turn/start"]
+        assert len(binds) == len(turns) == 3
+        assert [r["approvalsReviewer"] for r in binds] == ["auto_review", "user", "user"]
+        assert all(r["approvalPolicy"] == "on-request" for r in binds)
+        assert [r["sandboxPolicy"]["type"] for r in turns] == ["workspaceWrite"] * 3
+        chief_context = json.loads(turns[0]["input"][0]["text"])
+        atlas_context = json.loads(turns[1]["input"][0]["text"])
+        assert "nebula chief-only code" in chief_context["privateMemory"]
+        assert "Preferred name: ChiefPreference" in chief_context["privateMemory"]
+        assert atlas_context["privateMemory"] == ["nebula specialist-only code"]
+        assert all("ChiefPreference" not in r["developerInstructions"] for r in binds)
+        assert "SpecialistRole" in binds[1]["developerInstructions"]
+        assert turns[2]["input"][0]["text"] == "unrelated lookup"
+        assert "Checking elsewhere" not in original_texts(chief)
+
+        client.command("forget", index=3, id=saved[0]["id"])
+        thread = client.thread(1, "deleted memory", lambda t: len(t["memory"]) == 2)
+        assert thread["memory"] == saved[1:]
+        acknowledge_fresh(client, 1, thread)
+        new_thread = reply(client, "nebula again", 1)
+        assert new_thread["session"] != unrelated["session"]
+        turns = [r for r in requests(root) if r.get("method") == "turn/start"]
+        assert turns[-1]["params"]["input"][0]["text"] == "nebula again"
+    with Service(root, env) as service, service.connect() as client:
+        restored = connected(client)["threads"]
+        assert restored[1]["memory"] == saved[1:]
+        assert restored[3]["memory"] == []
+        client.command("remember", "astronomy reference", index=1)
+        added = client.thread(1, "new memory after restart", lambda t: len(t["memory"]) == 3)
+        assert added["memory"][-1]["id"] > saved[-1]["id"]
+
+
+def permissions(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "FullAccess")
+        client.command("side", "Concurrent")
+        client.thread(1, "side thread", lambda t: t["permission"] == "FullAccess")
+        client.command("new", "Unaffected", role="Parallel")
+        configure(client, 2, "ApproveForMe")
+        for index, task in enumerate(("wait chief", "wait side")):
+            client.command("send", task, index=index)
+            client.thread(index, "provisional reply", lambda t: t["busy"] and t["draft"] == "Draft")
+        client.command("settings", model=MODELS[1], mode="AskMe")
+        transition = client.wait("pending permission reduction", lambda w: w["threads"][0]["pending_settings"])
+        assert all(t["permission"] == "FullAccess" for t in transition["threads"][:2])
+        assert transition["threads"][2]["permission"] == "ApproveForMe"
+        client.command("send", "blocked during transition")
+        unaffected = reply(client, "still working", 2)
+        assert unaffected["permission"] == "ApproveForMe"
+
+        interrupted = set()
+        for _ in range(2):
+            task = wait_for("interrupt receipt", lambda: next(
+                (name for name in ("wait chief", "wait side")
+                 if name not in interrupted and (root / f"interrupt {name}").exists()),
+                None,
+            ))
+            if interrupted:
+                client.command("inspect")
+                client.wait("one owner turn stopped, permissions still pending", lambda w:
+                            w["threads"][0]["pending_settings"]
+                            and sum(t["busy"] for t in w["threads"][:2]) == 1)
+            (root / f"release {task}").touch()
+            interrupted.add(task)
+        settled = client.wait("effective permission reduction", lambda w:
+                              all(t["permission"] == "AskMe" and not t["busy"]
+                                  for t in w["threads"][:2]))
+        for thread in settled["threads"][:2]:
+            assert not thread["draft"] and not thread["approval"]
+            assert thread["state"] == "interrupted"
+            assert "Draft" not in original_texts(thread)
+            assert "blocked during transition" not in original_texts(thread)
+        acknowledge_fresh(client, 0, settled["threads"][0])
+
+        client.command("send", "hold approval")
+        approval = client.thread(0, "command approval", lambda t: bool(t["approval"]))
+        assert approval["approval"] != "cmd:reusable"
+        client.command("answer", "accept", token="cmd:reusable")
+        client.command("settings", model=MODELS[1], mode="ApproveForMe")
+        changed = client.thread(0, "reviewer change", lambda t: t["permission"] == "ApproveForMe" and not t["busy"])
+        assert changed["approval"] == ""
+        client.command("answer", "accept", token=approval["approval"])
+        acknowledge_fresh(client, 0, changed)
+
+        client.command("send", "hold approval")
+        next_approval = client.thread(0, "new command approval", lambda t: bool(t["approval"]))
+        assert next_approval["approval"] != approval["approval"]
+        client.command("answer", "accept", token=approval["approval"])
+        client.command("answer", "decline", token=next_approval["approval"])
+        client.thread(0, "declined approval", lambda t: not t["approval"])
+        client.command("stop")
+        client.thread(0, "stopped turn", lambda t: t["state"] == "interrupted" and not t["busy"])
+        answers = [r["result"]["decision"] for r in requests(root)
+                   if r.get("id") == "cmd:reusable" and "result" in r]
+        assert answers == ["decline", "decline"]
+        turns = [r["params"] for r in requests(root) if r.get("method") == "turn/start"]
+        assert [r["sandboxPolicy"]["type"] for r in turns[:2]] == ["dangerFullAccess"] * 2
+        assert turns[-2]["approvalsReviewer"] == "user"
+        assert turns[-1]["approvalsReviewer"] == "auto_review"
+
+
+def reconnect(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        initial = reply(client, "initial question")
+        original = initial["session"]
+        client.command("send", "wait restart")
+        client.thread(0, "running before reconnect", lambda t: t["busy"] and t["draft"] == "Draft")
+        with service.connect() as reconnected:
+            state = reconnected.thread(0, "restored in-flight work", lambda t: t["busy"])
+            assert state["session"] == original and state["draft"] == "Draft"
+            assert original_texts(state).count("wait restart") == 1
+    with Service(root, env) as service, service.connect() as client:
+        recovered = connected(client)["threads"][0]
+        assert original_texts(recovered)[-2:] == ["Reply to initial question", "wait restart"]
+        assert recovered["state"] == "interrupted" and not recovered["draft"]
+        assert recovered["session"] == original
+        client.command("send", "disconnect")
+        lost = client.wait("provider loss", lambda w: not w["connected"] and w["threads"][0]["state"] == "interrupted")
+        assert lost["models"] == []
+        (root / "account").write_text("different@example.org")
+        client.command("reconnect")
+        client.wait("changed account blocked", lambda w: "reconnect the original account" in w["connection"].lower())
+        client.command("send", "must be blocked")
+        (root / "account").write_text(ACCOUNT)
+        client.command("reconnect")
+        restored = connected(client)["threads"][0]
+        assert "must be blocked" not in original_texts(restored)
+
+        (root / "expired-session").write_text(original)
+        before = len([r for r in requests(root) if r.get("method") == "turn/start"])
+        client.command("send", "recover this")
+        fault = client.thread(0, "resume failure exposed", lambda t: t["fresh_required"] and not t["busy"])
+        assert original_texts(fault).count("recover this") == 1
+        assert len([r for r in requests(root) if r.get("method") == "turn/start"]) == before
+        client.command("fresh")
+        fresh = client.thread(0, "explicit fresh-session result", lambda t:
+                              not t["busy"] and t["history"][-1]["text"] == "Reply to recover this")
+        assert fresh["session"] and fresh["session"] != original
+        assert original_texts(fresh).count("recover this") == 1
+
+        client.command("send", "expired login")
+        expired = client.wait("expired login blocked", lambda w:
+                              not w["connected"] and not w["threads"][0]["busy"]
+                              and "sign in" in w["connection"].lower())
+        assert expired["models"] == [] and not expired["threads"][0]["busy"]
+        (root / "account").write_text(ACCOUNT)
+        client.command("reconnect")
+        connected(client)
+        assert reply(client, "after reconnect")["session"] == fresh["session"]
+
+
+def denied_binding(root, env):
+    (root / "wrong-reviewer").touch()
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "AskMe")
+        client.command("send", "must stay blocked")
+        blocked = client.thread(0, "wrong reviewer blocked", lambda t:
+                                not t["busy"] and t["history"][-1]["text"] == "must stay blocked")
+        assert blocked["status"]
+        assert all(r.get("method") != "turn/start" for r in requests(root))
+
+
+def legacy_migration(root, env):
+    location = root / "bloody"
+    location.mkdir()
+    database = location / "workspace.sqlite"
+    snapshot = {
+        "user": "LegacyName", "purpose": "LegacyPurpose", "account": ACCOUNT,
+        "threads": [
+            {"name": "Bloody", "instructions": "Chief of staff", "permission": "AskMe", "model": "test",
+             "session": "legacy-main", "history": [{"mine": False, "text": "Existing chief reply"}]},
+            {"name": "Atlas", "instructions": "Specialist", "permission": "FullAccess", "model": "test-alt",
+             "session": "legacy-atlas", "history": [{"mine": True, "text": "Existing specialist request"}],
+             "busy": True, "status": "Waiting for your approval", "turn": "legacy-turn",
+             "approval": "7", "draft": "Provisional reply", "action": "echo simulated"},
+            {"name": "Atlas Side", "instructions": "Specialist", "parent": 2, "permission": "FullAccess",
+             "model": "test-alt", "session": "legacy-side",
+             "history": [{"mine": False, "text": "Existing side reply"}]},
+        ],
+    }
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE workspace(id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        db.execute("INSERT INTO workspace VALUES (1, ?)", (json.dumps(snapshot),))
+
+    for _ in range(2):
+        with Service(root, env) as service, service.connect() as client:
+            state = connected(client)
+            chief, atlas, side = state["threads"]
+            assert state["onboarding"] == 2
+            assert [t["session"] for t in (chief, atlas, side)] == ["legacy-main", "legacy-atlas", "legacy-side"]
+            assert chief["memory"][0]["text"] == "Preferred name: LegacyName"
+            assert chief["memory"][1]["text"] == "Workspace purpose: LegacyPurpose"
+            assert atlas["memory"] == []
+            assert atlas["state"] == "interrupted" and not atlas["busy"]
+            assert not atlas["draft"] and not atlas["approval"]
+            assert side["parent"] == 2
+            assert original_texts(chief) == ["Existing chief reply"]
+            assert original_texts(atlas) == ["Existing specialist request"]
+            assert original_texts(side) == ["Existing side reply"]
+        with sqlite3.connect(database) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert db.execute("SELECT COUNT(*) FROM bots").fetchone()[0] == 2
+            assert db.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 3
+            assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 3
+            assert db.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 2
+            assert db.execute("SELECT id,bot_id,parent_id FROM threads ORDER BY id").fetchall() == [
+                (1, 1, None), (2, 2, None), (3, 2, 2),
+            ]
+
+
+def invalid_migration(root, env):
+    location = root / "bloody"
+    location.mkdir()
+    database = location / "workspace.sqlite"
+    snapshot = json.dumps({"threads": [
+        {"name": "Bloody", "instructions": "Chief of staff"},
+        {"name": "Orphan", "instructions": "Specialist", "parent": 3},
+    ]})
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE workspace(id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        db.execute("INSERT INTO workspace VALUES (1, ?)", (snapshot,))
+    with Service(root, env, quiet=True) as service:
+        assert service.process.wait(5) != 0
+    with sqlite3.connect(database) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert db.execute("SELECT data FROM workspace").fetchone()[0] == snapshot
 
 
 if __name__ == "__main__":
-    if Path(__file__).name == "codex":
-        provider()
+    if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
+        provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            mock = root / "codex"
-            mock.write_text("#!/usr/bin/python3\n" + Path(__file__).read_text())
-            mock.chmod(0o700)
-            exercise(root, False)
-            exercise(root, True)
-            print("Local provider and restart checks passed")
+        for exercise in (isolation, permissions, reconnect, denied_binding, legacy_migration, invalid_migration):
+            with tempfile.TemporaryDirectory(prefix="bloody-") as folder:
+                root = Path(folder)
+                exercise(root, fake_env(root))
+            print(f"{exercise.__name__} passed", flush=True)

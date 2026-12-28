@@ -1,0 +1,270 @@
+namespace daemon
+
+priv fn account_read(mut runtime: Runtime) -> str {
+    runtime.phase = "account"
+    runtime.connection_id = request_id(mut runtime)
+    codex.request(runtime.connection_id,"account/read","{\"refreshToken\":false}")
+}
+
+priv fn model_list(mut runtime: Runtime, cursor: str) -> str {
+    runtime.phase = "models"
+    runtime.model_cursor = cursor.clone()
+    runtime.connection_id = request_id(mut runtime)
+    let page = if cursor.is_empty() { "" } else { ",\"cursor\":${std.json.encode(cursor)}" }
+    codex.request(runtime.connection_id,"model/list","{\"modelProvider\":\"openai\",\"includeHidden\":false$page}")
+}
+
+priv fn block_provider(mut w: bots.Workspace, mut runtime: Runtime, reason: str) -> str {
+    w.connected = false
+    w.models = []
+    w.connection = reason.clone()
+    runtime.connection_id = 0
+    runtime.phase = ""
+    runtime.loaded = Map.new()
+    let rpc = ""
+    for i in 0..w.threads.len() {
+        append(mut rpc,stop(mut w,mut runtime,i))
+    }
+    rpc
+}
+
+priv fn connection_response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let phase = std.mem.take(mut runtime.phase)
+    runtime.connection_id = 0
+    let result = c.field("result") ?? {
+        return block_provider(mut w,mut runtime,"Couldn’t verify Codex. Check the CLI and reconnect.")
+    }
+    if phase == "initialize" {
+        let rpc = "{\"method\":\"initialized\",\"params\":{}}"
+        append(mut rpc,account_read(mut runtime))
+        return rpc
+    }
+    if phase == "account" {
+        let account = result.field("account") ?? { return block_provider(mut w,mut runtime,"Sign in with codex login, then reconnect.") }
+        let email = val(account,"email")
+        let user_id = val(result,"userId")
+        let routing = result.field("workspaceRouting") ?? result
+        let workspace_id = val(routing,"chatgptAccountId")
+        if val(account,"type") != "chatgpt" || email.is_empty() {
+            return block_provider(mut w,mut runtime,"Sign in to ChatGPT with codex login, then reconnect.")
+        }
+        if (!w.account.is_empty() && w.account != email) || (!w.account_user_id.is_empty() && w.account_user_id != user_id) || (!w.account_workspace_id.is_empty() && w.account_workspace_id != workspace_id) {
+            return block_provider(mut w,mut runtime,"The Codex account changed or moved to another workspace. Reconnect the original account.")
+        }
+        w.account = email.clone()
+        w.account_user_id = user_id.clone()
+        w.account_workspace_id = workspace_id.clone()
+        w.models = []
+        return model_list(mut runtime,"")
+    }
+    if phase == "models" {
+        let data = result.field("data") ?? { return block_provider(mut w,mut runtime,"Codex didn’t provide a model list. Reconnect to try again.") }
+        while data.next_elem()? is .Some(entry) {
+            let model = val(entry,"model")
+            if model.is_empty() { model = val(entry,"id") }
+            if !model.is_empty() && !w.models.contains(model) && !(entry.bool_or("hidden",false) ?? false) { w.models.push(move model) }
+        }
+        let cursor = val(result,"nextCursor")
+        if !cursor.is_empty() && cursor == runtime.model_cursor {
+            return block_provider(mut w,mut runtime,"Codex returned a repeated model-list cursor. Reconnect to try again.")
+        }
+        if !cursor.is_empty() { return model_list(mut runtime,cursor) }
+        w.connected = !w.models.is_empty()
+        w.connection = if w.connected { "Codex · ChatGPT" } else { "No Codex models available for this account. Check the subscription and reconnect." }
+    }
+    ""
+}
+
+priv fn error_kind(error: std.json.Cursor) -> str {
+    let kind = val(error,"codexErrorInfo")
+    let message = val(error,"message").lower()
+    if kind == "unauthorized" || message.contains("unauthorized") || message.contains("expired token") || message.contains("login required") {
+        return "auth"
+    }
+    if kind.ends_with("LimitExceeded") || kind == "sessionBudgetExceeded" || message.contains("usage limit") || message.contains("usage_limit") || message.contains("rate limit") {
+        return "limit"
+    }
+    if kind == "modelNotFound" || message.contains("model not found") || (message.contains("model") && message.contains("not supported")) {
+        return "model"
+    }
+    let info = error.field("codexErrorInfo") ?? { return "" }
+    if (info.get_field("responseStreamDisconnected") ?? .None) is .Some(_) { return "interrupted" }
+    ""
+}
+
+priv fn error_status(error: std.json.Cursor, fallback: str) -> str {
+    match error_kind(error) {
+        "auth" => "Codex authorization expired or was rejected. Sign in with codex login, then reconnect.",
+        "limit" => "Codex hit an account or usage limit. Check your allowance and try again when it resets.",
+        "model" => "The selected Codex model is unavailable. Choose an available model in Settings.",
+        "interrupted" => "Codex lost the response stream. Check the last action before trying again.",
+        _ => {
+            let message = val(error,"message")
+            if message.is_empty() || message.len() > 512 { fallback.clone() } else { message }
+        },
+    }
+}
+
+priv fn provider_blocker(mut w: bots.Workspace, mut runtime: Runtime, i: u64, kind: str, reason: str) -> str {
+    if kind == "auth" {
+        return block_provider(mut w,mut runtime,reason)
+    }
+    if kind == "model" {
+        let model = w.threads[i].model.clone()
+        let available: Vec<str> = []
+        for item in w.models {
+            if item != model { available.push(item.clone()) }
+        }
+        w.models = move available
+        if w.models.is_empty() {
+            w.connected = false
+            w.connection = "The selected model is unavailable. Reconnect to refresh available models."
+        }
+    }
+    ""
+}
+
+priv fn bind_failed(mut w: bots.Workspace, mut runtime: Runtime, i: u64, error: std.json.Cursor) -> str {
+    let kind = error_kind(error)
+    let reason = error_status(error,"Codex couldn’t open a session. Check the CLI and try again.")
+    if kind.is_empty() && !w.threads[i].session.is_empty() {
+        w.threads[i].fresh_required = true
+        w.threads[i].retry_pending = true
+        finish(mut w.threads[i],mut runtime.runs[i],"interrupted","Codex couldn’t resume this session. $reason Check earlier actions before continuing the pending message in a fresh session.")
+    } else {
+        let state = if kind == "interrupted" { "interrupted" } else if kind.is_empty() { "failed" } else { "waiting" }
+        finish(mut w.threads[i],mut runtime.runs[i],state,reason)
+    }
+    provider_blocker(mut w,mut runtime,i,kind,reason)
+}
+
+priv fn binding_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) -> str {
+    if (c.get_field("error") ?? .None) is .Some(error) {
+        return bind_failed(mut w,mut runtime,i,error)
+    }
+    let result = c.field("result") ?? std.json.Cursor.new("{}")
+    let thread = result.field("thread") ?? std.json.Cursor.new("{}")
+    let status = thread.field("status") ?? std.json.Cursor.new("{}")
+    let session = val(thread,"id")
+    let sandbox = result.field("sandbox") ?? std.json.Cursor.new("{}")
+    let permission = w.threads[i].permission
+    let actual_reviewer = val(result,"approvalsReviewer")
+    let reviewer_matches = actual_reviewer == codex.reviewer(permission) || (permission == .ApproveForMe && actual_reviewer == "guardian_subagent")
+    let session_matches = !session.is_empty() && (w.threads[i].session.is_empty() || w.threads[i].session == session)
+    let access_matches = val(result,"model") == w.threads[i].model && val(result,"modelProvider") == "openai" && val(result,"approvalPolicy") == codex.policy(permission) && reviewer_matches && val(sandbox,"type") == "readOnly" && !(sandbox.bool_or("networkAccess",false) ?? true)
+    if !session_matches || !access_matches {
+        finish(mut w.threads[i],mut runtime.runs[i],"waiting","Codex couldn’t verify the session, model or permission mode. Review Settings or update the Codex CLI, then reconnect.")
+        return ""
+    }
+    if val(status,"type") == "active" {
+        finish(mut w.threads[i],mut runtime.runs[i],"waiting","This Codex session already has active work. Check it in Codex before retrying.")
+        return ""
+    }
+    for j in 0..w.threads.len() {
+        if j != i && w.threads[j].session == session {
+            finish(mut w.threads[i],mut runtime.runs[i],"waiting","Codex returned a session already owned by another conversation. Reconnect before retrying.")
+            return ""
+        }
+    }
+    if !w.connected || !w.models.contains(w.threads[i].model) {
+        finish(mut w.threads[i],mut runtime.runs[i],"waiting","Codex is verifying the account or model. Your message is saved in the conversation.")
+        return ""
+    }
+    w.threads[i].session = session.clone()
+    runtime.loaded.insert(i,move session)
+    start_turn(mut w,mut runtime,i)
+}
+
+priv fn start_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) -> str fails { std.json.Bad } {
+    runtime.runs[i].start_id = 0
+    if c.get_field("error")? is .Some(error) {
+        let kind = error_kind(error)
+        let reason = error_status(error,"Codex rejected the request.")
+        let state = if w.threads[i].stopping || kind == "interrupted" { "interrupted" } else if kind.is_empty() { "failed" } else { "waiting" }
+        finish(mut w.threads[i],mut runtime.runs[i],state,reason)
+        return provider_blocker(mut w,mut runtime,i,kind,reason)
+    }
+    let result = c.field("result") ?? std.json.Cursor.new("{}")
+    let turn = result.field("turn") ?? std.json.Cursor.new("{}")
+    let id = val(turn,"id")
+    if id.is_empty() {
+        let rpc = block_provider(mut w,mut runtime,"Codex returned an incomplete turn response. Reconnect to stop unconfirmed work.")
+        w.threads[i].stopping = false
+        w.threads[i].state = "waiting"
+        w.threads[i].status = "Stop unconfirmed. Codex supplied no turn ID. Reconnect and check earlier actions before retrying."
+        return rpc
+    }
+    w.threads[i].turn = id.clone()
+    w.threads[i].shared = ""
+    let rpc = ""
+    if w.threads[i].stopping { append(mut rpc,stop(mut w,mut runtime,i)) }
+    let early = std.mem.take(mut runtime.runs[i].early)
+    for entry in early {
+        if !w.threads[i].busy { break }
+        append(mut rpc,turn_event(mut w,mut runtime,i,std.json.Cursor.new(entry)) ?? "")
+    }
+    if w.threads[i].busy && val(turn,"status") != "inProgress" && !val(turn,"status").is_empty() {
+        append(mut rpc,complete_turn(mut w,mut runtime,i,turn)?)
+    }
+    rpc
+}
+
+priv fn response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor, id: u64) -> str fails { std.json.Bad } {
+    if id == 0 { return "" }
+    if id == runtime.connection_id { return connection_response(mut w,mut runtime,c)? }
+    for i in 0..w.threads.len() {
+        if !w.threads[i].busy { continue }
+        if id == runtime.runs[i].bind_id { return binding_response(mut w,mut runtime,i,c) }
+        if id == runtime.runs[i].start_id { return start_response(mut w,mut runtime,i,c)? }
+        if id == runtime.runs[i].stop_id {
+            if c.get_field("error")? is .Some(error) {
+                let reason = error_status(error,"Codex rejected the stop request.")
+                runtime.runs[i].stop_id = 0
+                w.threads[i].stopping = false
+                w.threads[i].status = "Stop unconfirmed. $reason Try Stop again."
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn provider(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let method = val(c,"method")
+    if method.is_empty() { return response(mut w,mut runtime,c,c.field("id")?.as_u64()?)? }
+    if method == "account/updated" && runtime.phase != "initialize" {
+        let p = c.field("params") ?? std.json.Cursor.new("{}")
+        let rpc = ""
+        if val(p,"reason") == "workspaceRoutingReady" {
+            w.connected = false
+            w.models = []
+            runtime.loaded = Map.new()
+        } else {
+            append(mut rpc,block_provider(mut w,mut runtime,"The Codex account changed. Stopping active work."))
+        }
+        w.connection = "Verifying Codex account…"
+        append(mut rpc,account_read(mut runtime))
+        return rpc
+    }
+    let token = request_token(c)
+    let params = c.field("params") ?? {
+        return if token.is_empty() { "" } else { deny_request(method,token) }
+    }
+    let session = val(params,"threadId")
+    if !session.is_empty() {
+        for i in 0..w.threads.len() {
+            if w.threads[i].session != session || !w.threads[i].busy { continue }
+            if runtime.runs[i].start_id != 0 {
+                let entry = raw(c)
+                if runtime.runs[i].early.len() < 128 && runtime.runs[i].early_bytes + entry.len() <= 262144 {
+                    runtime.runs[i].early_bytes += entry.len()
+                    runtime.runs[i].early.push(move entry)
+                    return ""
+                }
+            } else if !w.threads[i].turn.is_empty() {
+                return turn_event(mut w,mut runtime,i,c)?
+            }
+        }
+    }
+    if token.is_empty() { "" } else { deny_request(method,token) }
+}

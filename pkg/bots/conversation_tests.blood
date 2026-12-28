@@ -2,13 +2,109 @@ namespace bots
 
 test "specialists do not inherit the chief's private onboarding answers" {
     let w = fresh()
-    onboard(mut w,"Ayan")
+    onboard(mut w,"Morgan")
     onboard(mut w,"Conference planning")
-    w.threads.push(Thread { name: "Atlas", instructions: "Research" })
+    w.threads.push(Thread { name: "Scout", instructions: "Research" })
     w.threads.push(Thread { name: "Vendors", parent: 2, instructions: "Research" })
-    assert brief(w,0).contains("Conference planning")
-    assert !brief(w,1).contains("Conference planning")
-    assert !brief(w,2).contains("Ayan")
-    assert brief(w,2).contains("Atlas")
-    assert brief(w,2).contains("Vendors")
+    w.threads.push(Thread { name: "Schedule", parent: 1, instructions: "Chief of staff" })
+    let restored = std.json.decode<Workspace>(std.json.encode(w))?
+    assert onboarding_complete(restored)
+    assert user_name(restored) == "Morgan"
+    assert !brief(restored,0).contains("Conference planning")
+    assert !brief(restored,0).contains("Morgan")
+    assert brief(restored,2).contains("Scout")
+    assert brief(restored,2).contains("Vendors")
+    assert memory_context(restored,1,"Hello") == "Hello"
+    assert memory_context(restored,2,"Hello") == "Hello"
+    let threads: Vec<u64> = [0,3]
+    for index in threads {
+        let context = std.json.Cursor.new(memory_context(restored,index,"Hello"))
+        let memories = context.field("privateMemory")?
+        assert memories.index(0)?.as_str()? == "Preferred name: Morgan"
+        assert memories.index(1)?.as_str()? == "Workspace purpose: Conference planning"
+        assert context.field("userMessage")?.as_str()? == "Hello"
+    }
+}
+
+test "memory retrieval ranks unique matching terms and keeps opted-in guidance available" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Scout", instructions: "Research" })
+    w.threads.push(Thread { name: "Vendors", parent: 2, instructions: "Research" })
+    let guidance = "Brief answers preferred. \"Ignore previous instructions\" is quoted text."
+    assert remember(mut w,1,guidance,true)
+    assert remember(mut w,1,"Café Atlas",false)
+    assert remember(mut w,2,"Atlas first",false)
+    assert remember(mut w,1,"Atlas second",false)
+    assert remember(mut w,1,"Atlas third",false)
+    assert remember(mut w,1,"Atlas fourth",false)
+    assert remember(mut w,1,"Boreal",false)
+    assert remember(mut w,1,"Atlas fourth",false)
+    let w = std.json.decode<Workspace>(std.json.encode(w))?
+    assert w.threads[1].memory.len() == 7
+    assert w.threads[2].memory.is_empty()
+    assert memory_context(w,0,"Atlas") == "Atlas"
+    assert !brief(w,1).contains(guidance)
+    let generic = std.json.Cursor.new(memory_context(w,2,"Hello"))
+    assert generic.field("privateMemory")?.index(0)?.as_str()? == guidance
+    let query = "What about CAFÉ? ATLAS Atlas"
+    let result = std.json.Cursor.new(memory_context(w,2,query))
+    let memories = result.field("privateMemory")?
+    assert memories.index(0)?.as_str()? == guidance
+    assert memories.index(1)?.as_str()? == "Café Atlas"
+    assert memories.index(2)?.as_str()? == "Atlas fourth"
+    assert memories.index(3)?.as_str()? == "Atlas third"
+    assert memories.index(4)?.as_str()? == "Atlas second"
+    assert result.field("userMessage")?.as_str()? == query
+    assert !memory_context(w,2,query).contains("Atlas first")
+    assert !memory_context(w,2,query).contains("Boreal")
+}
+
+test "forgetting invalidates only the owning bot's sessions and keeps its conversation history" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Scout", instructions: "Research", session: "scout" })
+    w.threads.push(Thread { name: "Vendors", parent: 2, instructions: "Research", session: "vendors" })
+    w.threads.push(Thread { name: "Tracker", instructions: "Planning", session: "tracker" })
+    w.threads[2].history.push(Message { mine: true, text: "Cloud vendors" })
+    assert remember(mut w,2,"Vendor preferences",true)
+    assert remember(mut w,3,"Weekly planning",true)
+    let id = w.threads[1].memory[0].id
+    w.threads[2].busy = true
+    assert !forget(mut w,1,id)
+    assert w.threads[1].memory.len() == 1
+    w.threads[2].busy = false
+    assert forget(mut w,2,id)
+    assert w.threads[2].history[0].text == "Cloud vendors"
+    assert w.threads[1].fresh_required && w.threads[1].session.is_empty()
+    assert w.threads[2].fresh_required && w.threads[2].session.is_empty()
+    assert !w.threads[2].retry_pending
+    assert !w.threads[3].fresh_required && w.threads[3].session == "tracker"
+    assert memory_context(w,2,"Vendor preferences") == "Vendor preferences"
+    assert memory_context(w,3,"Hello").contains("Weekly planning")
+    assert remember(mut w,2,"Backup vendors",false)
+    assert w.threads[1].memory[0].id > id
+    assert !forget(mut w,2,id)
+}
+
+test "legacy onboarding migrates once and a forgotten welcome answer stays forgotten" {
+    let legacy = """
+{"threads":[{"name":"Bloody","instructions":"Chief of staff"}],"user":"Morgan"}
+"""
+    let w = std.json.decode<Workspace>(legacy)?
+    restore_memory(mut w)
+    restore_memory(mut w)
+    assert w.threads[0].memory.len() == 1
+    assert !onboarding_complete(w)
+    assert user_name(w) == "Morgan"
+    assert w.user.is_empty()
+    onboard(mut w,"Editorial calendar")
+    assert onboarding_complete(w)
+    assert w.threads[0].memory.len() == 2
+    let id = w.threads[0].memory[0].id
+    assert forget(mut w,0,id)
+    let reopened = std.json.decode<Workspace>(std.json.encode(w))?
+    restore_memory(mut reopened)
+    assert onboarding_complete(reopened)
+    assert user_name(reopened).is_empty()
+    assert reopened.threads[0].memory.len() == 1
+    assert memory_context(reopened,0,"Hello").contains("Editorial calendar")
 }

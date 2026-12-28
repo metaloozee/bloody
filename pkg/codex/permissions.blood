@@ -6,3 +6,7 @@ pub fn reviewer(permission: bots.Permission) -> str {
         .AskMe | .FullAccess => "user",
     }
 }
+
+pub fn policy(permission: bots.Permission) -> str {
+    if permission == .FullAccess { "never" } else { "on-request" }
+}

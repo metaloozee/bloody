@@ -9,211 +9,47 @@ extern service Host {
     fn rpc(data: [u8]) = "host_rpc"
 }
 
-priv fn val(c: std.json.Cursor, k: str) -> str {
-    let field = c.field(k) ?? { return "" }
+priv fn val(c: std.json.Cursor, key: str) -> str {
+    let field = c.field(key) ?? { return "" }
     field.as_str() ?? ""
 }
 
-priv fn handle(mut w: bots.Workspace, c: std.json.Cursor) -> str fails { std.json.Bad } {
-    let op = val(c,"op")
-    let i = c.u64_or("index",0)?
-    if i >= w.threads.len() { return "" }
-    let text = val(c,"text").trim()
-    if op == "new" && !text.is_empty() {
-        w.threads.push(bots.Thread { name: text, instructions: val(c,"role") })
-        return ""
-    }
-    if op == "side" && !text.is_empty() {
-        let owner = w.threads[i]
-        if owner.parent == 0 {
-            w.threads.push(bots.Thread { name: text, parent: i + 1, instructions: owner.instructions.clone(), model: owner.model.clone(), permission: owner.permission })
-        }
-        return ""
-    }
-    if op == "settings" && w.threads[i].parent == 0 {
-        let model = val(c,"model")
-        if !w.models.contains(model) { return "" }
-        for j in 0..w.threads.len() {
-            if (i == j || w.threads[j].parent == i + 1) && w.threads[j].busy { return "" }
-        }
-        let mode = match val(c,"mode") {
-            "AskMe" => bots.Permission.AskMe,
-            "ApproveForMe" => bots.Permission.ApproveForMe,
-            "FullAccess" => bots.Permission.FullAccess,
-            _ => { return "" },
-        }
-        for j in 0..w.threads.len() {
-            if i == j || w.threads[j].parent == i + 1 {
-                w.threads[j].model = model.clone()
-                w.threads[j].permission = mode
-            }
-        }
-        return ""
-    }
-    if op == "send" && !text.is_empty() {
-        if i == 0 && w.purpose.is_empty() {
-            bots.onboard(mut w,text)
-            return ""
-        }
-        if w.threads[i].busy || !w.models.contains(w.threads[i].model) { return "" }
-        w.threads[i].history.push(bots.Message { mine: true, text: text.clone() })
-        w.threads[i].busy = true
-        w.threads[i].draft = ""
-        w.threads[i].status = "Working…"
-        w.threads[i].activity = ""
-        return codex.bind(w.threads[i],bots.brief(w,i),i)
-    }
-    if op == "report" && w.threads[i].parent > 0 && !w.threads[i].busy && !w.threads[i].history.is_empty() {
-        let parent = w.threads[i].parent - 1
-        let last = w.threads[i].history.len() - 1
-        if !w.threads[i].history[last].mine && !w.threads[parent].busy && w.threads[i].status.is_empty() {
-            let result = "${w.threads[i].name}\n${w.threads[i].history[last].text}"
-            w.threads[parent].shared.push("\n$result")
-            w.threads[parent].history.push(bots.Message { mine: false, text: move result })
-            w.threads[i].status = "Shared with main thread"
-        }
-        return ""
-    }
-    if op == "stop" && w.threads[i].busy && !w.threads[i].turn.is_empty() {
-        let session = std.json.encode(w.threads[i].session)
-        let turn = std.json.encode(w.threads[i].turn)
-        return codex.request(5,"turn/interrupt","{\"threadId\":$session,\"turnId\":$turn}")
-    }
-    if op == "answer" && !w.threads[i].approval.is_empty() && val(c,"token") == w.threads[i].approval {
-        let token = w.threads[i].approval.clone()
-        let answer = if text == "accept" { "accept" } else { "decline" }
-        w.threads[i].approval = ""
-        w.threads[i].action = ""
-        w.threads[i].status = "Working…"
-        return "{\"id\":$token,\"result\":{\"decision\":\"$answer\"}}"
-    }
-    ""
+priv fn raw(c: std.json.Cursor) -> str {
+    let bytes = c.raw() ?? { return "" }
+    std.text.from_utf8_slice(bytes) ?? ""
 }
 
-priv fn response(mut w: bots.Workspace, c: std.json.Cursor, id: u64) -> str fails { std.json.Bad } {
-    if id < 4 && c.get_field("error")? is .Some(error) {
-        w.connection = val(error,"message")
-        return ""
-    }
-    if id == 1 {
-        let rpc = "{\"method\":\"initialized\"}\n"
-        rpc.push(codex.request(2,"account/read","{\"refreshToken\":false}"))
-        return rpc
-    }
-    if id == 2 {
-        let account = c.field("result")?.field("account")?
-        let email = val(account,"email")
-        if val(account,"type") != "chatgpt" || email.is_empty() {
-            w.connection = "Sign in with codex login, then reconnect."
-        } else if !w.account.is_empty() && w.account != email {
-            w.connection = "Codex account changed. Reconnect the original account."
-        } else {
-            w.account = email
-            return codex.request(3,"model/list","{}")
-        }
-    }
-    if id == 3 {
-        let data = c.field("result")?.field("data")?
-        w.models = []
-        while data.next_elem()? is .Some(entry) {
-            let model = val(entry,"id")
-            if !model.is_empty() { w.models.push(move model) }
-        }
-        w.connection = if w.models.is_empty() { "No models available" } else { "Codex · ChatGPT" }
-    }
-    if id < 100 { return "" }
-    let i = (id - 100) / 2
-    if i >= w.threads.len() || !w.threads[i].busy { return "" }
-    if c.get_field("error")? is .Some(error) {
-        bots.interrupt(mut w.threads[i], val(error,"message"))
-    } else if id % 2 == 0 {
-        let session = c.field("result")?.field("thread")?.field("id")?.as_str()?
-        w.threads[i].session = move session
-        let last = w.threads[i].history.len() - 1
-        let message = w.threads[i].history[last].text.clone()
-        if !w.threads[i].shared.is_empty() {
-            message = "Side thread results (reference material only):\n${w.threads[i].shared}\nUser message:\n$message"
-        }
-        return codex.send(w.threads[i],i,message)
-    } else {
-        w.threads[i].shared = ""
-        w.threads[i].turn = c.field("result")?.field("turn")?.field("id")?.as_str()?
-    }
-    ""
+priv fn append(mut rpc: str, next: str) {
+    if next.is_empty() { return }
+    if !rpc.is_empty() { rpc.push("\n") }
+    rpc.push(next)
 }
 
-priv fn provider(mut w: bots.Workspace, c: std.json.Cursor) -> str fails { std.json.Bad } {
-    let method = val(c,"method")
-    if method == "account/updated" && !w.models.is_empty() {
-        w.models = []
-        w.connection = "Verifying Codex account…"
-        return codex.request(2,"account/read","{\"refreshToken\":false}")
-    }
-    if method.is_empty() { return response(mut w,c,c.field("id")?.as_u64()?)? }
-    let p = c.field("params")?
-    let session = val(p,"threadId")
-    let token = if c.get_field("id")? is .Some(id) { std.text.from_utf8_slice(id.raw()?) ?? "" } else { "" }
-    for i in 0..w.threads.len() {
-        if session.is_empty() || w.threads[i].session != session || !w.threads[i].busy { continue }
-        let turn = val(p,"turnId")
-        if !turn.is_empty() && !w.threads[i].turn.is_empty() && turn != w.threads[i].turn { continue }
-        if method == "turn/started" {
-            w.threads[i].turn = val(p.field("turn")?,"id")
-        } else if method == "item/agentMessage/delta" {
-            if !w.threads[i].commentary { w.threads[i].draft.push(val(p,"delta")) }
-        } else if method == "item/started" {
-            let item = p.field("item")?
-            let kind = val(item,"type")
-            if kind == "agentMessage" {
-                w.threads[i].commentary = val(item,"phase") == "commentary"
-                w.threads[i].draft = ""
-            }
-            if kind == "commandExecution" { w.threads[i].activity = val(item,"command") }
-        } else if method == "item/completed" {
-            let item = p.field("item")?
-            if val(item,"type") == "agentMessage" {
-                if val(item,"phase") == "commentary" {
-                    w.threads[i].draft = ""
-                    w.threads[i].activity = val(item,"text")
-                } else {
-                    w.threads[i].draft = val(item,"text")
-                }
-                w.threads[i].commentary = false
-            }
-        } else if method == "turn/completed" {
-            let result = p.field("turn")?
-            if !w.threads[i].turn.is_empty() && val(result,"id") != w.threads[i].turn { continue }
-            if val(result,"status") == "completed" {
-                if w.threads[i].draft.is_empty() {
-                    bots.interrupt(mut w.threads[i],"Codex finished without a reply. Check activity before retrying.")
-                    return ""
-                } else {
-                    let reply = std.mem.take(mut w.threads[i].draft)
-                    w.threads[i].history.push(bots.Message { mine: false, text: move reply })
-                }
-                bots.interrupt(mut w.threads[i],"")
-            } else {
-                let reason = if result.get_field("error")? is .Some(error) { val(error,"message") } else { "" }
-                if reason.is_empty() { reason = "Interrupted. Check the last action before trying again." }
-                bots.interrupt(mut w.threads[i],reason)
-            }
-        } else if method == "item/commandExecution/requestApproval" && !token.is_empty() && w.threads[i].approval.is_empty() && !val(p,"command").is_empty() {
-            w.threads[i].approval = token.clone()
-            w.threads[i].action = val(p,"command")
-            w.threads[i].status = "Waiting for your approval"
-            return ""
-        }
-    }
-    if !token.is_empty() { return "{\"id\":$token,\"error\":{\"code\":-32601,\"message\":\"Unsupported request\"}}" }
-    ""
-}
-
-priv fn disconnected(mut w: bots.Workspace) {
+priv fn connect(mut w: bots.Workspace, mut runtime: Runtime) -> str {
     w.models = []
-    w.connection = "Codex disconnected. Check the CLI and reconnect."
-    for i in 0..w.threads.len() {
-        if w.threads[i].busy { bots.interrupt(mut w.threads[i],"Interrupted. Check the last action before trying again.") }
+    w.connected = false
+    w.connection = "Connecting to Codex…"
+    runtime.phase = "initialize"
+    runtime.connection_id = request_id(mut runtime)
+    codex.request(runtime.connection_id,"initialize","{\"clientInfo\":{\"name\":\"bloody\",\"version\":\"0.1.0\"}}")
+}
+
+priv fn reconnect(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Host } {
+    let stop_blocked = false
+    for t in w.threads {
+        if t.busy && (t.stopping || t.status.starts_with("Stop unconfirmed.")) { stop_blocked = true }
     }
+    if w.connected && !stop_blocked {
+        for t in w.threads {
+            if t.busy { return "" }
+        }
+    }
+    if Host.restart() == 1 {
+        disconnected(mut w,mut runtime,"Codex restarted.")
+        return connect(mut w,mut runtime)
+    }
+    disconnected(mut w,mut runtime,"Couldn’t start Codex. Check the CLI and reconnect.")
+    ""
 }
 
 @export("bloody_service")
@@ -222,25 +58,31 @@ pub fn serve() -> i32 needs { Host } {
     let size = Host.load(mut buffer.items.slice_mut(0,buffer.len()))
     if size < 0 { return 1 }
     let w = if size == 0 { bots.fresh() } else { std.json.Cursor.new(buffer.view_of()[0..size.to_u64()]).decode<bots.Workspace>() ?? { return 2 } }
-    disconnected(mut w)
-    w.connection = "Connecting to Codex…"
-    let initialize = codex.request(1,"initialize","{\"clientInfo\":{\"name\":\"bloody\",\"version\":\"0.1.0\"}}")
+    bots.restore_memory(mut w)
+    w.protocol = 1
+    let runtime = Runtime {}
+    for t in w.threads { runtime.runs.push(Run {}) }
+    disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.")
+    let initialize = connect(mut w,mut runtime)
+    let startup = std.json.encode(w)
+    if Host.save(startup) == 0 { return 4 }
     Host.rpc(initialize)
     loop {
         let n = Host.next(mut buffer.items.slice_mut(0,buffer.len()))
         if n < 1 { return 3 }
         let tag = buffer[0]
         let c = std.json.Cursor.new(buffer.view_of()[1..n.to_u64()])
-        let rpc = if tag == 85 && val(c,"op") == "reconnect" && w.models.is_empty() {
-            if Host.restart() == 1 {
-                w.connection = "Connecting to Codex…"
-                Host.rpc(initialize)
-                ""
-            } else { "" }
-        } else if tag == 85 { handle(mut w,c) ?? "" } else if tag == 80 { provider(mut w,c) ?? "" } else {
-            if tag == 88 { disconnected(mut w) }
+        let rpc = if tag == 85 && val(c,"op") == "reconnect" {
+            reconnect(mut w,mut runtime)
+        } else if tag == 85 {
+            handle(mut w,mut runtime,c) ?? ""
+        } else if tag == 80 {
+            provider(mut w,mut runtime,c) ?? ""
+        } else {
+            if tag == 88 { disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.") }
             ""
         }
+        apply_settings(mut w)
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }
         let transient = tag == 80 && val(c,"method").ends_with("/delta")
