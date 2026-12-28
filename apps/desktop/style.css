@@ -1,4 +1,5 @@
-/* Colours: ground, surface, ink, muted, accent. gtk.c defines them for light and dark.
+/* See docs/specs/08-interface.md before adding a value.
+   Colours: ground, surface, ink, muted, accent. gtk.c defines them for light and dark.
    Spacing: 4 8 12 16 24. Type: 12 14 16. Radius: 8 for controls, 12 for blocks, 16 for sheets. */
 * {
   background-image: none;

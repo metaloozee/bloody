@@ -63,7 +63,7 @@ The background service owns writes. Each write command carries a caller-generate
 | `CompleteOnboarding(answers)` | Save the user’s answers as chief-owned memory and mark onboarding complete. Reopening resumes the main conversation. |
 | `CreateSpecialist(profile)` | Create the bot and main thread together. Omitted permission defaults to `ApproveForMe`. Full access requires explicit user selection. |
 | `Remember(botId, text, sourceMessageId?)` | Add private memory. A cited message must already be visible to that bot. |
-| `OpenSideThread(parentId, title)` | Create an independently writable thread under the parent. Keep the parent’s session and history intact. Closing either view has no domain effect. |
+| `OpenSideThread(parentId, title)` | Create an independently writable thread under the parent and record its card in the parent’s history. The owning bot issues this command. Keep the parent’s session and history intact. Closing either view has no domain effect. |
 | `PostMessage(threadId, text, assignmentId?)` | Append one message attributed to the actor. Cross-bot messages require a matching assignment ID. Streamed fragments of a reply are provisional until finalized into one message. |
 | `ReportToParent(sideThreadId, resultMessageId)` | Publish the selected result from the side thread into its immediate parent. Keep the rest of the history separate. |
 

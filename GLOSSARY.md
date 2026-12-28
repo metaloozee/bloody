@@ -58,9 +58,15 @@ The ongoing conversation the user enters when opening a bot. Each specialist has
 
 **Side thread**
 
-A separate conversation opened from another thread for focused work. It accepts its own messages and stays active when its pane closes.
+A separate conversation a bot starts from another thread for focused work. It accepts its own messages and stays active when its pane closes.
 
 _Avoid_ — Sub-thread, fork, specialist
+
+**Thread card**
+
+The entry in a parent thread that marks where a side thread started, shows its latest state and opens it.
+
+_Avoid_ — Link, attachment
 
 **Parent thread**
 
@@ -131,6 +137,12 @@ The service through which a bot uses models and tools under the user’s account
 **Subscription**
 
 The user’s existing plan with a provider, including its usage limits. Several bots using the same subscription draw on the same allowance.
+
+**Usage**
+
+How much of a subscription’s allowance is left, as reported by the provider, and when it resets.
+
+_Avoid_ — Quota, tokens
 
 **Model**
 

@@ -1,6 +1,6 @@
 # Bloody — Product requirements
 
-**Approval.** The product owner’s approval freezes this document. Use it to define product scope, evaluate user journeys and resolve conflicts between module specifications. Technical specifications and architecture decision records (ADRs) must preserve these requirements.
+**Approval.** The product owner’s approval freezes this document. Use it to define product scope, evaluate user journeys and resolve conflicts between module specifications. Technical specifications and architecture decision records (ADRs) must preserve these requirements. The product owner amended U6 and the conversation interface in December 2026. [ADR 0001](docs/adr/0001-conversation-first-interface.md)
 
 ## Product
 
@@ -33,7 +33,7 @@ Bloody is a native desktop messenger for people who want to delegate work on the
 | --- | --- | --- |
 | U4 | Create a specialist | New Bot lets me give a bot a name, avatar, role, instructions and execution preferences. It appears in the sidebar with its own ongoing conversation and memory. |
 | U5 | Pick up where I left off | Each bot remembers its own work across restarts. Changing providers preserves local identity, instructions and history. If the provider cannot resume a session, Bloody identifies the interruption before continuing in a fresh session. |
-| U6 | Follow a separate line of work | I or any bot can start a side thread. Both conversations accept messages independently. Closing the pane leaves work running. I can reopen the thread from its parent and see its result there. |
+| U6 | Follow a separate line of work | A bot starts a side thread when part of my request deserves its own conversation. Its card appears in the conversation where it started. Both conversations accept messages independently. Closing the pane leaves work running. I can reopen the thread from its card and see its result in the parent. |
 | U7 | Delegate without managing every exchange | Any bot can contact another permitted bot, share relevant context and receive a reply. I can inspect who asked for what, what was shared and how the result informed the answer. |
 | U8 | Know when my input matters | The coordinating bot evaluates replies, identifies unresolved work and brings decisions or failures back to the originating conversation. I can intervene or stop work while it runs. |
 
@@ -48,9 +48,11 @@ Bloody is a native desktop messenger for people who want to delegate work on the
 
 ## Conversation interface
 
-- **Sidebar.** Pin Bloody above New Bot. Show specialists in a two-column avatar grid with names, unread badges and working indicators. Anchor profile and settings at the bottom. Allow the sidebar to collapse.
-- **Main pane.** Open Bloody by default. Center the active bot’s avatar and name above a readable message column. Use incoming and outgoing bubbles, an expanding composer at the bottom and inline links to delegated work.
-- **Right pane.** Show one selected side thread, browser, file preview or terminal view alongside the main conversation. Give side threads their own composer. Collapse the sidebar when the two panes need the space. Closing a view preserves conversation state.
+- **Sidebar.** List bots by avatar and name with unread badges and working indicators, Bloody first. Anchor New bot and Usage at the bottom. Keep side threads out of the sidebar. Allow the sidebar to collapse.
+- **Main pane.** Open Bloody by default. Center the active bot’s name above a readable message column, with its settings beside it. Use incoming and outgoing bubbles, an expanding composer at the bottom and inline cards for side threads and delegated work.
+- **Right pane.** Show one selected side thread, browser, file preview or terminal view alongside the main conversation. Open a side thread from its card and give it its own composer. Collapse the sidebar when the two panes need the space. Closing a view preserves conversation state.
+- **Usage.** Show how much of the provider’s allowance is left and when it resets.
+- **Self-explanatory layout.** Avoid taglines, helper text and secondary labels. If a screen needs them to make sense, change the layout.
 - **Desktop behavior.** Follow the system appearance and typography. Keep primary actions keyboard accessible. Show activity and decisions in context, with text or icons that remain understandable without color.
 
 ## Authority and data

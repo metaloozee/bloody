@@ -7,7 +7,7 @@ The background service is the sole writer. SQLite is the source of truth, and th
 | Records | Stored relationship |
 | --- | --- |
 | `workspace`, `connections` | The workspace identifies the chief, onboarding progress and selected Codex connection. |
-| `bots`, `threads` | Each bot has one main thread. Each side thread references its parent and owner. Threads retain the latest work state. Bot and thread IDs are stable across restarts. |
+| `bots`, `threads` | Each bot has one main thread. Each side thread references its parent and owner. The parent’s message history records the thread’s card. Threads retain the latest work state. Bot and thread IDs are stable across restarts. |
 | `messages`, `memories`, `decisions` | Messages and approval decisions are ordered within a thread. Decisions retain the tool kind and outcome. Memory is keyed by bot and a stable memory ID. |
 | `sessions` | At most one current Codex session per thread. Retired references remain associated with their thread. |
 

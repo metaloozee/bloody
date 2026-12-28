@@ -33,8 +33,9 @@ If upgrading from the original Linux preview, stop the old background service be
 
 ## Specifications
 
-This milestone covers one Codex account with manual specialists and side threads. Delegation, scheduling, live browser views, desktop notifications and additional providers remain future work.
+This milestone covers one Codex account with specialists the user creates and side threads that bots start. Delegation between bots, scheduling, live browser views, desktop notifications and additional providers remain future work.
 
 - Product scope, vocabulary and target contracts. [PRD](PRD.md), [glossary](GLOSSARY.md), [domain model](docs/specs/01-domain.md)
+- Layout and visual scale. [Interface](docs/specs/08-interface.md), [ADR 0001](docs/adr/0001-conversation-first-interface.md)
 - Conversation and model behavior. [Response guide](docs/specs/02-responses.md), [Codex provider](docs/specs/03-providers.md)
 - Local data and context. [Workspace persistence](docs/specs/04-persistence.md), [saved memory](docs/specs/07-memory.md)
