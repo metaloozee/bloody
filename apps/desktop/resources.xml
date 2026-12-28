@@ -7,6 +7,7 @@
     <!-- Phosphor icons (MIT, see icons/LICENSE). GTK recolours symbolic icons itself. -->
     <file alias="icons/scalable/actions/bloody-add-symbolic.svg">icons/bloody-add-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-check-symbolic.svg">icons/bloody-check-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-back-symbolic.svg">icons/bloody-back-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-close-symbolic.svg">icons/bloody-close-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-down-symbolic.svg">icons/bloody-down-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-next-symbolic.svg">icons/bloody-next-symbolic.svg</file>

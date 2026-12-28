@@ -12,11 +12,10 @@ priv const memory_count_limit: u64 = 64
 priv const always_count_limit: u64 = 4
 priv const name_prefix: str = "Preferred name: "
 
+/// The bot whose memory a thread uses. Work for another bot uses none, so private memory can't reach that bot.
 priv fn owner_index(w: Workspace, index: u64) -> Option<u64> {
-    if index >= w.threads.len() { return .None }
-    let parent = w.threads[index].parent
-    if parent == 0 { return .Some(index) }
-    let owner = parent - 1
+    if index >= w.threads.len() || w.threads[index].owner > 0 { return .None }
+    let owner = owner_of(w,index)
     if owner >= w.threads.len() || w.threads[owner].parent != 0 { return .None }
     .Some(owner)
 }
@@ -46,13 +45,14 @@ pub fn remember(mut w: Workspace, index: u64, raw_text: str, always: bool) -> bo
 pub fn forget(mut w: Workspace, index: u64, id: u64) -> bool {
     let owner = owner_index(w,index) ?? { return false }
     for i in 0..w.threads.len() {
-        if (i == owner || w.threads[i].parent == owner + 1) && w.threads[i].busy { return false }
+        if owner_index(w,i) == .Some(owner) && w.threads[i].busy { return false }
     }
     let entry = w.threads[owner].memory.find_index { m => m.id == id }
     let .Some(at) = entry else { return false }
     let _ = w.threads[owner].memory.try_remove(at)
     for i in 0..w.threads.len() {
-        if i != owner && w.threads[i].parent != owner + 1 { continue }
+        if owner_index(w,i) != .Some(owner) { continue }
+        w.threads[i].context_from = w.threads[i].history.len()
         if w.threads[i].session.is_empty() { continue }
         w.threads[i].session = ""
         w.threads[i].fresh_required = true
@@ -133,19 +133,10 @@ priv fn better_match(a: MemoryMatch, b: MemoryMatch) -> bool {
     a.hits > b.hits || (a.hits == b.hits && a.id > b.id)
 }
 
-pub fn memory_context(w: Workspace, index: u64, text: str) -> str {
-    context(w,index,text,"")
-}
-
-/// The input for a turn that starts because side threads ended, not because the user wrote.
-pub fn wake_context(w: Workspace, index: u64) -> str {
-    context(w,index,"","Side threads you started have ended. The user has not written anything new. Tell the user what sideThreadResults means for their request.")
-}
-
-priv fn context(w: Workspace, index: u64, text: str, event: str) -> str {
-    let owner = owner_index(w,index) ?? { return text.clone() }
-    let entries = w.threads[owner].memory
+priv fn recall(w: Workspace, index: u64, text: str) -> Vec<str> {
     let selected: Vec<str> = []
+    let owner = owner_index(w,index) ?? { return selected }
+    let entries = w.threads[owner].memory
     let matches: Vec<MemoryMatch> = []
     let end = text.floor_char_boundary(std.num.min(text.len(),4096))
     let query = terms(text[0..end])
@@ -166,8 +157,71 @@ priv fn context(w: Workspace, index: u64, text: str, event: str) -> str {
     for best in matches {
         selected.push(entries[best.index].text.clone())
     }
-    let shared = w.threads[index].shared
-    if selected.is_empty() && shared.is_empty() { return text.clone() }
-    let notice = if event.is_empty() { "" } else { ",\"event\":${std.json.encode(event)}" }
-    "{\"privateMemory\":${std.json.encode(selected)},\"sideThreadResults\":${std.json.encode(shared)},\"userMessage\":${std.json.encode(text)}$notice}"
+    selected
+}
+
+@derive(std.Json)
+priv struct Said {
+    priv from: str
+    priv text: str
+}
+
+/// The latest messages a new session has not seen, up to 16 KiB.
+priv fn earlier(w: Workspace, index: u64, end: u64) -> Vec<Said> {
+    let t = w.threads[index]
+    let first = end
+    let size: u64 = 0
+    while first > t.context_from {
+        size += t.history[first - 1].text.len()
+        if size > 16384 { break }
+        first -= 1
+    }
+    let said: Vec<Said> = []
+    for i in first..end {
+        let m = t.history[i]
+        if m.thread > 0 { continue }
+        let from = if m.mine { "user" } else if m.from > 0 { w.threads[m.from - 1].name.clone() } else { "you" }
+        said.push(Said { from: from, text: m.text.clone() })
+    }
+    said
+}
+
+priv fn field(mut out: str, name: str, value: str) {
+    out.push(if out.is_empty() { "{" } else { "," })
+    out.push("${std.json.encode(name)}:$value")
+}
+
+/// What starts a turn: a message in the thread, or outcomes of work the thread started.
+@derive(Eq, Copy)
+pub enum Cause {
+    Message
+    Outcome
+}
+
+/// Everything a turn receives. An outcome has no user message: threads ended, and their bot reports.
+/// A fresh session also gets the recent conversation it would otherwise have lost.
+pub fn turn_input(w: Workspace, index: u64, cause: Cause, fresh: bool) -> str {
+    let wake = cause == .Outcome
+    let t = w.threads[index]
+    let last = t.history.len()
+    let request = !wake && t.owner > 0 && !t.history[last - 1].mine
+    let text = if wake || request { "" } else if on_task(t) && !t.history[last - 1].mine { t.history[0].text.clone() } else { t.history[last - 1].text.clone() }
+    let selected = recall(w,index,text)
+    let unseen = if !fresh { [] } else if wake { earlier(w,index,last) } else if request || on_task(t) && !t.history[last - 1].mine { [] } else { earlier(w,index,last - 1) }
+    if !wake && !request && selected.is_empty() && t.shared.is_empty() && unseen.is_empty() { return text }
+    let out = ""
+    if t.owner == 0 { field(mut out,"privateMemory",std.json.encode(selected)) }
+    if !unseen.is_empty() { field(mut out,"conversation",std.json.encode(unseen)) }
+    if request {
+        field(mut out,"requestFrom",std.json.encode(w.threads[t.history[0].from - 1].name))
+        field(mut out,"request",std.json.encode(t.history[0].text))
+        if last > 1 && t.history[1].from > 0 { field(mut out,"sharedContext",std.json.encode(t.history[1].text)) }
+    }
+    field(mut out,"sideThreadResults",std.json.encode(t.shared))
+    field(mut out,"userMessage",std.json.encode(text))
+    if wake {
+        field(mut out,"event",std.json.encode("Work you started has ended. The user has not written anything new. Say what sideThreadResults means for the request you are working on."))
+    }
+    out.push("}")
+    out
 }

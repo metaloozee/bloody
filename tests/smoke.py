@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import uuid
 DAEMON = Path(__file__).resolve().parent.parent / "build/bloodyd"
 MODELS = ["test", "test-alt"]
 ACCOUNT = "test@example.org"
+SCHEMA_VERSION = 2
 
 
 class Client:
@@ -259,10 +261,10 @@ def provider(root):
             result(req, turn={"id": turn_id, "items": [], "status": "inProgress", "error": None})
             turn_event(session, turn_id, "inProgress")
             message = params["input"][0]["text"]
-            if message.startswith('{"privateMemory"') or message.startswith('{"sideThreadResults"'):
+            if message.startswith("{"):
                 package = json.loads(message)
-                assert bool(package.get("event")) != bool(package["userMessage"])
-                message = package["userMessage"] or "event"
+                parts = [package.get("event") and "event", package.get("request"), package["userMessage"]]
+                message, = filter(None, parts)
             ongoing[turn_id] = message
             if message == "disconnect":
                 return
@@ -297,14 +299,15 @@ def provider(root):
             if message == "chain" or chained:
                 (root / "chain").touch()
                 message = delegate("Link", "quick task")
-            if message.startswith("delegate "):
-                assert [t["name"] for t in bind["dynamicTools"]] == ["start_thread"]
+            if message.startswith(("delegate ", "ask ", "list ")):
+                word, _, arguments = message.partition(" ")
+                tool = {"delegate": "start_thread", "ask": "ask_bot", "list": "list_bots"}[word]
+                assert tool in [t["name"] for t in bind["dynamicTools"]]
                 call_id = f"call-{turn_id}"
                 calls[call_id] = (session, turn_id, message)
                 emit(id=call_id, method="item/tool/call",
                      params={"threadId": session, "turnId": turn_id, "callId": call_id,
-                             "namespace": None, "tool": "start_thread",
-                             "arguments": json.loads(message.partition(" ")[2])})
+                             "namespace": None, "tool": tool, "arguments": json.loads(arguments)})
                 continue
             finish(session, turn_id, f"Reply to {message}")
         elif method == "turn/interrupt":
@@ -464,12 +467,13 @@ def bot_threads(root, env):
         assert side["permission"] == "AskMe" and side["model"] == MODELS[0]
         assert original_texts(side) == ["compare vendors", "Reply to compare vendors"]
         assert not side["history"][0]["mine"]
-        card = {"mine": False, "text": "Vendors", "thread": 2}
+        card = {"mine": False, "text": "Vendors", "thread": 2, "from": 0}
         assert card in main["history"] and main["history"][-1]["text"] == "Reply to event"
         assert not any(m["mine"] for m in main["history"][-2:])
         assert reports(root) == ["Vendors · completed\nReply to compare vendors"]
         binds = [r["params"] for r in requests(root) if r.get("method") == "thread/start"]
-        assert "dynamicTools" in binds[0] and "dynamicTools" not in binds[1]
+        names = [[t["name"] for t in b["dynamicTools"]] for b in binds]
+        assert names == [["start_thread", "list_bots", "ask_bot"], ["list_bots", "ask_bot"]]
 
         reply(client, "what did it find")
         assert not json.loads(turn_inputs(root)[-1])["sideThreadResults"]
@@ -575,7 +579,9 @@ def report_recovery(root, env):
         client.command("fresh")
         reported(client, 1)
         assert reports(root)[0].startswith("Slow · interrupted\nInterrupted.")
-        assert sum("wait side" in t for t in turn_inputs(root)) == 2, "The report resent the user's message"
+        report = json.loads(turn_inputs(root)[-1])
+        assert report["userMessage"] == "" and report["event"], "The report resent the user's message"
+        assert any("wait side" in said["text"] and said["from"] == "user" for said in report["conversation"])
 
 
 def stopped_report(root, env):
@@ -596,6 +602,151 @@ def stopped_report(root, env):
         assert settle(client, root) == turns and not reports(root), "A stopped report started again"
         reply(client, "carry on")
         assert "Slow · interrupted" in json.loads(turn_inputs(root)[-1])["sideThreadResults"]
+
+
+def ask(bot, title, request, context=""):
+    return "ask " + json.dumps({"bot": bot, "title": title, "request": request, "context": context})
+
+
+def tool_texts(root):
+    return [r["result"]["contentItems"][0]["text"] for r in requests(root)
+            if str(r.get("id", "")).startswith("call-")]
+
+
+def team(client, *modes):
+    connected(client)
+    onboard(client)
+    configure(client, 0, modes[0])
+    for i, (name, mode) in enumerate(zip(("Atlas", "Forge", "Scout"), modes[1:]), 1):
+        client.command("new", name, role=f"{name} role")
+        configure(client, i, mode, MODELS[i % 2])
+        client.command("remember", f"{name} private code", index=i, always=True)
+    client.wait("a team", lambda w: len(w["threads"]) == len(modes))
+
+
+def delegation(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        team(client, "AskMe", "FullAccess", "ApproveForMe")
+        reply(client, "list {}")
+        assert tool_texts(root)[-1] == "2. Atlas: Atlas role\n3. Forge: Forge role"
+
+        # One request goes from the chief to Atlas to Forge, and the answers come back up the same way.
+        inner = ask(3, "Release", "check the redirect", "It changed on Friday.")
+        client.command("send", ask(2, "Traffic", inner, "Traffic fell."))
+        main = reported(client, 1)
+        atlas, forge = client.last["threads"][3:]
+        assert (atlas["parent"], atlas["owner"], forge["parent"], forge["owner"]) == (1, 2, 4, 3)
+        assert [(m["from"], m["text"]) for m in forge["history"]] == [
+            (2, "check the redirect"), (2, "It changed on Friday."), (0, "Reply to check the redirect")]
+        assert atlas["history"][0]["from"] == 1 and atlas["history"][-1]["text"] == "Reply to event"
+        assert sum(m["text"] == "Reply to event" for m in main["history"]) == 1, "An early acknowledgment reached the chief"
+        assert reports(root) == ["Forge, Release · completed\nReply to check the redirect",
+                                 "Atlas, Traffic · completed\nReply to event"]
+
+        # Nobody's memory crosses over, and the chief's Ask me binds the whole chain.
+        packages = [json.loads(t) for t in turn_inputs(root) if '"requestFrom"' in t]
+        assert [p["requestFrom"] for p in packages] == ["Bloody", "Atlas"]
+        assert packages[1]["sharedContext"] == "It changed on Friday."
+        assert not any("private code" in t for t in turn_inputs(root))
+        assert atlas["permission"] == forge["permission"] == "AskMe"
+        assert (atlas["model"], forge["model"]) == (MODELS[1], MODELS[0])
+        turns = [r["params"] for r in requests(root) if r.get("method") == "turn/start"]
+        assert all(t["approvalsReviewer"] == "user" and t["sandboxPolicy"]["type"] == "workspaceWrite" for t in turns)
+
+        # Asking in a circle, asking nobody and asking a bot without a model are all refused.
+        client.command("send", ask(2, "Loop", ask(1, "Back", "again")))
+        reported(client, 2)
+        assert "circle" in tool_texts(root)[-1]
+        client.command("new", "Idle", role="No model")
+        for number, reason in ((1, "circle"), (99, "no bot with that number"), (len(client.last["threads"]) + 1, "no available model")):
+            reply(client, ask(number, "Refused", "nothing"))
+            assert reason in tool_texts(root)[-1], tool_texts(root)[-1]
+
+        # Restricting one bot reaches work done on its behalf by others.
+        count = len(client.last["threads"])
+        client.command("send", ask(3, "Long job", "wait side"))
+        client.wait("delegated work", lambda w: len(w["threads"]) == count + 1 and w["threads"][-1]["draft"] == "Draft"
+                    and not w["threads"][0]["busy"])
+        client.command("settings", index=0, model=MODELS[0], mode="ApproveForMe")
+        held = client.thread(0, "a held change", lambda t: t["pending_settings"])
+        assert held["permission"] == "AskMe" and client.last["threads"][-1]["permission"] == "AskMe"
+        (root / "release wait side").touch()
+        settled = client.wait("an applied change", lambda w: not w["threads"][0]["pending_settings"])
+        assert settled["threads"][-1]["permission"] == "ApproveForMe" and settled["threads"][-1]["state"] == "interrupted"
+        assert settled["threads"][0]["wake"] is False
+    with sqlite3.connect(root / "bloody/workspace.sqlite") as db:
+        before = db.execute("SELECT count(*) FROM messages").fetchone()
+        for bot in (3, 99):
+            try:
+                db.execute("INSERT INTO messages VALUES (1, 999, 'bot', ?, 'forged', '{}')", (bot,))
+                raise RuntimeError("A bot outside the thread could write in it")
+            except sqlite3.IntegrityError:
+                db.rollback()
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == before
+    with Service(root, env) as service, service.connect() as client:
+        restored = connected(client)["threads"]
+        assert restored[4]["history"] == forge["history"] and restored[4]["owner"] == 3
+
+
+def delegated_stop(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        team(client, "ApproveForMe", "ApproveForMe", "ApproveForMe")
+        client.command("send", ask(2, "Outer", ask(3, "Inner", "wait side")))
+        client.wait("nested work", lambda w: len(w["threads"]) == 5 and w["threads"][4]["draft"] == "Draft"
+                    and not any(t["busy"] for t in w["threads"][:4]))
+        # Stopping the inner work leaves the middle bot owing an answer, so it reports what it has.
+        client.command("stop", index=4)
+        (root / "release wait side").touch()
+        reported(client, 1)
+        assert "The user stopped this work" in reports(root)[0]
+        assert reports(root)[1].startswith("Atlas, Outer · completed")
+
+        # The limit covers the whole tree, wherever the work was started.
+        client.command("send", ask(2, "Pair", ask(3, "Half", "quick task")))
+        reported(client, 2)
+        assert [t["started"] for t in client.last["threads"]] == [2, 0, 0, 0, 0, 0, 0]
+
+
+def version_one(root, env):
+    """A workspace written by the first release keeps everything and gains delegation."""
+    location = root / "bloody"
+    location.mkdir()
+    database = location / "workspace.sqlite"
+    with sqlite3.connect(database) as db:
+        db.executescript((Path(__file__).parent / "workspace_v1.sql").read_text())
+    for _ in range(2):
+        with Service(root, env) as service, service.connect() as client:
+            state = connected(client)
+            chief, atlas, side = state["threads"][:3]
+            assert [t["name"] for t in (chief, atlas, side)] == ["Bloody", "Atlas", "Vendors"]
+            assert chief["memory"][0]["text"] == "Preferred name: Morgan"
+            assert original_texts(side) == ["Compare vendors", "Atlas is cheaper"]
+            assert atlas["history"][1] == {"mine": False, "text": "Vendors", "thread": 3, "from": 0}
+            assert side["owner"] == 0 and side["parent"] == 2 and side["session"] == "v1-side"
+            assert atlas["decisions"] == [{"tool": "Command execution", "outcome": "approved"}]
+        with sqlite3.connect(database) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        with sqlite3.connect(location / "workspace.sqlite.v1") as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 5
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        client.command("send", ask(2, "First hand-off", "say hello"))
+        reported(client, 1)
+        started = [r["params"] for r in requests(root) if r.get("method") == "thread/start"]
+        assert len(started) == 2 and not any(r.get("method") == "thread/resume" for r in requests(root)), \
+            "A session without the new tools was reused"
+        first = json.loads(turn_inputs(root)[0])
+        assert {"from": "user", "text": "Plan the launch"} in first["conversation"]
+    # A damaged workspace must stay as it was.
+    with sqlite3.connect(database) as db:
+        db.executescript("PRAGMA foreign_keys=OFF; PRAGMA user_version=1; UPDATE threads SET bot_id=77 WHERE id=3")
+    with Service(root, env, quiet=True) as service:
+        assert service.process.wait(5) != 0
+    with sqlite3.connect(database) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
 
 
 def usage(root, env):
@@ -790,7 +941,7 @@ def legacy_migration(root, env):
             assert original_texts(atlas) == ["Existing specialist request"]
             assert original_texts(side) == ["Existing side reply"]
         with sqlite3.connect(database) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             assert db.execute("SELECT COUNT(*) FROM bots").fetchone()[0] == 2
             assert db.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 3
@@ -823,8 +974,16 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        for exercise in (isolation, bot_threads, conclusions, report_recovery, stopped_report, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration):
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, usage, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+
+        def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:
                 root = Path(folder)
                 exercise(root, fake_env(root))
             print(f"{exercise.__name__} passed", flush=True)
+
+        # Each has its own service and data, so a few can run at once.
+        with ThreadPoolExecutor(4) as pool:
+            chosen = [e for e in exercises if not sys.argv[1:] or e.__name__ in sys.argv[1:]]
+            for outcome in [pool.submit(attempt, exercise) for exercise in chosen]:
+                outcome.result()

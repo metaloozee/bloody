@@ -9,9 +9,9 @@ extern service Window {
     fn memory(id: u64, text: [u8], always: bool) = "window_memory"
     fn limit(name: [u8], left: u64, minutes: u64, resets_at: u64) = "window_limit"
     fn usage(state: [u8], reason: [u8], credits: [u8]) = "window_usage"
-    fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool) = "window_panel"
-    fn message(mine: bool, text: [u8]) = "window_message"
-    fn card(index: u64, title: [u8], detail: [u8], busy: bool, waiting: bool, open: bool) = "window_card"
+    fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool, back: u64) = "window_panel"
+    fn message(mine: bool, face: u64, text: [u8]) = "window_message"
+    fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], busy: bool, waiting: bool, open: bool) = "window_card"
     fn activity(command: [u8], status: [u8], state: [u8], token: [u8], action: [u8], can_answer: bool, fresh: bool, can_recover: bool, retry: bool) = "window_activity"
     fn end(has_side: bool, can_reconnect: bool) = "window_end"
 }
@@ -24,16 +24,35 @@ priv fn mode(p: bots.Permission) -> u64 {
     }
 }
 
-priv fn card(w: bots.Workspace, index: u64, open: u64) needs { Window } {
+/// Names what an idle thread is waiting on: another bot, or its own side thread.
+priv fn awaited(w: bots.Workspace, index: u64) -> str {
+    for t in w.threads {
+        if t.parent == index + 1 && t.report != .Settled {
+            return if t.owner > 0 { w.threads[t.owner - 1].name.clone() } else { t.name.clone() }
+        }
+    }
+    ""
+}
+
+/// A bot's portrait belongs beside its words only where two bots talk.
+priv fn face(t: bots.Thread, m: bots.Message) -> u64 {
+    if t.owner == 0 || m.mine { 0 } else if m.from > 0 { m.from } else { t.owner }
+}
+
+priv fn card(w: bots.Workspace, index: u64, author: u64, open: u64) needs { Window } {
     let t = w.threads[index]
-    let detail = if t.busy && t.approval.is_empty() {
+    let expects = !t.busy && !t.fresh_required && bots.waiting(w,index)
+    let detail = if expects {
+        "Waiting for ${awaited(w,index)}"
+    } else if t.busy && t.approval.is_empty() {
         if t.status.ends_with("…") { t.status[0..t.status.len() - "…".len()].clone() } else { t.status.clone() }
     } else if !t.approval.is_empty() || !t.status.is_empty() {
         t.status.clone()
     } else if t.history.len() > 1 || (!t.history.is_empty() && t.history[0].mine) {
         t.history[t.history.len() - 1].text.clone()
     } else { "" }
-    Window.card(index,t.name,detail,t.busy && t.approval.is_empty(),!t.approval.is_empty() || t.fresh_required,index == open)
+    let face = if t.owner > 0 { t.owner } else { 0 }
+    Window.card(index,face,author,t.name,detail,(t.busy && t.approval.is_empty()) || expects,!t.approval.is_empty() || t.fresh_required,index == open)
 }
 
 priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open: u64) needs { Window } {
@@ -42,17 +61,17 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
     let onboarding = index == 0 && w.onboarding < 2
     let available = w.connected && w.models.contains(t.model)
     let enabled = !pending && !t.busy && (onboarding || available)
-    let can_share = side && !pending && !t.busy && !w.threads[t.parent - 1].busy &&
+    let can_share = side && t.owner == 0 && !pending && !t.busy && !w.threads[t.parent - 1].busy &&
         t.state == "completed" && t.status.is_empty() && !t.history.is_empty() && !t.history[t.history.len() - 1].mine
-    Window.panel(side,index,t.name,subtitle,enabled && !t.fresh_required,t.busy,t.stopping,can_share)
+    Window.panel(side,index,t.name,subtitle,enabled && !t.fresh_required,t.busy,t.stopping,can_share,if side && w.threads[t.parent - 1].parent > 0 { t.parent - 1 } else { 0 })
     // Threads from before cards existed have no link, so list them first.
     for i in 0..w.threads.len() {
-        if w.threads[i].parent == index + 1 && !t.history.any({ m => m.thread == i + 1 }) { card(w,i,open) }
+        if w.threads[i].parent == index + 1 && !t.history.any({ m => m.thread == i + 1 }) { card(w,i,0,open) }
     }
     for m in t.history {
-        if m.thread > 0 && m.thread <= w.threads.len() { card(w,m.thread - 1,open) } else { Window.message(m.mine,m.text) }
+        if m.thread > 0 && m.thread <= w.threads.len() { card(w,m.thread - 1,face(t,m),open) } else { Window.message(m.mine,face(t,m),m.text) }
     }
-    if !t.draft.is_empty() { Window.message(false,t.draft) }
+    if !t.draft.is_empty() { Window.message(false,t.owner,t.draft) }
     let status = if !t.status.is_empty() {
         t.status.clone()
     } else if pending {
@@ -76,7 +95,7 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
     let w = c.decode<bots.Workspace>() ?? { return 0 }
     if selected >= w.threads.len() { return 0 }
     let t = w.threads[selected]
-    let has_side = side > 0 && side < w.threads.len() && w.threads[side].parent == selected + 1
+    let has_side = side > 0 && side < w.threads.len() && side != selected && bots.root(w,side) == selected
     let memory_reserved: u64 = if selected == 0 && w.onboarding < 2 { 2 - w.onboarding.to_u64() } else { 0 }
     Window.begin(bots.user_name(w),w.connection,w.account,memory_reserved,w.connected)
     for m in w.models { Window.model(m) }
@@ -91,11 +110,12 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
         for j in 0..item.history.len() {
             if item.history[j].mine { last_sent = j } else { replies += 1 }
         }
+        let top = if item.parent > 0 { bots.root(w,i) + 1 } else { 0 }
         let visible = i == selected || (has_side && i == side)
         if last_sent < item.history.len() {
-            Window.observe(i,item.parent,replies,item.history.len(),item.history[last_sent].text,visible,item.busy)
+            Window.observe(i,top,replies,item.history.len(),item.history[last_sent].text,visible,item.busy)
         } else {
-            Window.observe(i,item.parent,replies,item.history.len(),"",visible,item.busy)
+            Window.observe(i,top,replies,item.history.len(),"",visible,item.busy)
         }
     }
     let active = t.busy
@@ -104,12 +124,12 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
         let item = w.threads[i]
         if item.parent == 0 {
             let working = item.busy
-            for other in w.threads {
-                if other.parent == i + 1 && other.busy { working = true }
+            for j in 0..w.threads.len() {
+                if w.threads[j].busy && bots.root(w,j) == i { working = true }
             }
             Window.bot(i,item.name,working,i == selected)
         }
-        if item.parent == selected + 1 {
+        if bots.chain(w,i).contains(selected) {
             if item.busy { active = true }
             if !item.session.is_empty() || item.fresh_required { has_session = true }
         }
@@ -117,9 +137,12 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
     Window.settings(t.model,mode(t.permission),active,has_session,t.pending_settings,t.pending_model,mode(t.pending_permission))
     for item in t.memory { Window.memory(item.id,item.text,item.always) }
     let open = if has_side { side } else { w.threads.len() }
+    // A thread can hold threads of its own. The main conversation marks the one that leads there.
+    while has_side && w.threads[open].parent != selected + 1 { open = w.threads[open].parent - 1 }
     draw(w,t,selected,t.pending_settings,open)
     if has_side {
-        draw(w,w.threads[side],side,t.pending_settings,open)
+        let held = bots.chain(w,side).any({ bot => w.threads[bot].pending_settings })
+        draw(w,w.threads[side],side,held,w.threads.len())
     }
     Window.end(has_side,reconnect)
     1

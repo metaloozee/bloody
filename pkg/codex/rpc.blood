@@ -8,13 +8,41 @@ pub fn initialize(id: u64) -> str {
     request(id,"initialize","{\"clientInfo\":{\"name\":\"bloody\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}")
 }
 
-priv const start_thread: str = "[{\"type\":\"function\",\"name\":\"start_thread\",\"description\":\"Start a side thread that works on one task in parallel. The user sees it as a card in this conversation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Two to five words naming the work\"},\"task\":{\"type\":\"string\",\"description\":\"The complete task, with every fact the thread needs\"}},\"required\":[\"title\",\"task\"],\"additionalProperties\":false}}]"
+/// Raise this when the tools change. Sessions opened with fewer tools are replaced before their next turn.
+pub const tool_version: u64 = 2
+
+priv struct Tool {
+    priv name: str
+    priv description: str
+    priv properties: str = ""
+    priv required: str = ""
+}
+
+priv fn tool(t: Tool) -> str {
+    "{\"type\":\"function\",\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":{\"type\":\"object\",\"properties\":{${t.properties}},\"required\":[${t.required}],\"additionalProperties\":false}}"
+}
+
+priv fn text_property(name: str, description: str) -> str {
+    "${std.json.encode(name)}:{\"type\":\"string\",\"description\":${std.json.encode(description)}}"
+}
+
+priv fn tools(main: bool) -> str {
+    let title = text_property("title","Two to five words naming the work")
+    let task = text_property("task","The complete task, with every fact the thread needs")
+    let request = text_property("request","What you need, with the outcome and form you expect")
+    let shared = text_property("context","Facts the bot needs for this. It sees nothing else of this conversation")
+    let start = tool(Tool { name: "start_thread", description: "Start a side thread that works on one task in parallel. The user sees it as a card in this conversation.", properties: "$title,$task", required: "\"title\",\"task\"" })
+    let list = tool(Tool { name: "list_bots", description: "List the other bots you can ask, with their roles." })
+    let bot = "\"bot\":{\"type\":\"integer\",\"description\":\"The bot's number from list_bots\"}"
+    let ask = tool(Tool { name: "ask_bot", description: "Ask another bot to do part of the work. Its reply comes back to you. The user sees the exchange as a card in this conversation.", properties: "$bot,$title,$request,$shared", required: "\"bot\",\"title\",\"request\"" })
+    if main { "[$start,$list,$ask]" } else { "[$list,$ask]" }
+}
 
 pub fn bind(t: bots.Thread, instructions: str, id: u64) -> str {
     let method = if t.session.is_empty() { "thread/start" } else { "thread/resume" }
     let session = if t.session.is_empty() { "" } else { ",\"threadId\":${std.json.encode(t.session)},\"excludeTurns\":true" }
-    let tools = if t.session.is_empty() && t.parent == 0 { ",\"dynamicTools\":$start_thread" } else { "" }
-    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session$tools}"
+    let dynamic = if t.session.is_empty() { ",\"dynamicTools\":${tools(t.parent == 0)}" } else { "" }
+    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session$dynamic}"
     request(id,method,params)
 }
 

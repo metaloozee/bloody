@@ -1,6 +1,9 @@
 #include "workspace_store.h"
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+
+enum { SCHEMA_VERSION = 2 };
 
 static const char schema[] =
     "CREATE TABLE connections ("
@@ -65,6 +68,36 @@ static const char schema[] =
     " extra TEXT NOT NULL CHECK(json_type(extra) = 'object'), PRIMARY KEY(thread_id, sequence)"
     ") WITHOUT ROWID;";
 
+/* Version 2 lets a bot work in a thread another bot started and lets both write there.
+   SQLite can't change a table's constraints, so both tables are rebuilt. */
+static const char upgrade_to_2[] =
+    "CREATE TABLE threads_next ("
+    " id INTEGER PRIMARY KEY CHECK(id > 0), bot_id INTEGER NOT NULL REFERENCES bots(id),"
+    " parent_id INTEGER REFERENCES threads(id), title TEXT, instructions_override TEXT,"
+    " permission_override TEXT CHECK(permission_override IN ('AskMe','ApproveForMe','FullAccess')),"
+    " model_override TEXT, turn TEXT NOT NULL, approval TEXT NOT NULL, action TEXT NOT NULL,"
+    " state TEXT NOT NULL CHECK(state IN ('','running','waiting','completed','interrupted','failed')),"
+    " extra TEXT NOT NULL CHECK(json_type(extra) = 'object'),"
+    " CHECK((parent_id IS NULL AND bot_id = id AND title IS NULL) OR"
+    " (parent_id IS NOT NULL AND parent_id < id AND title IS NOT NULL))"
+    ");"
+    "INSERT INTO threads_next SELECT id,bot_id,parent_id,title,instructions_override,permission_override,"
+    " model_override,turn,approval,action,state,extra FROM threads;"
+    "DROP TABLE threads; ALTER TABLE threads_next RENAME TO threads;"
+    "CREATE TABLE messages_next ("
+    " thread_id INTEGER NOT NULL REFERENCES threads(id),"
+    " sequence INTEGER NOT NULL CHECK(sequence > 0),"
+    " author TEXT NOT NULL CHECK(author IN ('user','bot')), bot_id INTEGER REFERENCES bots(id),"
+    " text TEXT NOT NULL CHECK(length(text) > 0), extra TEXT NOT NULL CHECK(json_type(extra) = 'object'),"
+    " PRIMARY KEY(thread_id, sequence), CHECK((author = 'bot') = (bot_id IS NOT NULL))"
+    ") WITHOUT ROWID;"
+    "INSERT INTO messages_next SELECT thread_id,sequence,author,bot_id,text,extra FROM messages;"
+    "DROP TABLE messages; ALTER TABLE messages_next RENAME TO messages;"
+    "CREATE TRIGGER message_author AFTER INSERT ON messages WHEN NEW.author='bot' AND NOT EXISTS ("
+    " SELECT 1 FROM threads t LEFT JOIN threads p ON p.id=t.parent_id"
+    " WHERE t.id=NEW.thread_id AND NEW.bot_id IN (t.bot_id,p.bot_id)"
+    ") BEGIN SELECT RAISE(ABORT,'A message names a bot outside its thread'); END;";
+
 static const char staging[] =
     "CREATE TEMP TABLE incoming_snapshot ("
     " id INTEGER PRIMARY KEY DEFAULT 1 CHECK(id = 1),"
@@ -90,7 +123,7 @@ static const char staging[] =
     "CREATE TEMP VIEW thread_values AS"
     " WITH RECURSIVE ancestry(id, bot_id) AS ("
     "   SELECT id,id FROM incoming_threads WHERE parent_id IS NULL"
-    "   UNION ALL SELECT t.id,a.bot_id FROM incoming_threads t JOIN ancestry a ON a.id=t.parent_id"
+    "   UNION ALL SELECT t.id,coalesce(nullif(t.data->>'$.owner',0),a.bot_id) FROM incoming_threads t JOIN ancestry a ON a.id=t.parent_id"
     " ) SELECT t.id, a.bot_id, t.parent_id, t.data, data->>'$.name' AS name,"
     " data->>'$.instructions' AS instructions, coalesce(data->>'$.model','') AS model,"
     " coalesce(data->>'$.permission','ApproveForMe') AS permission,"
@@ -110,6 +143,8 @@ static const char store_snapshot[] =
     ") AND NOT EXISTS ("
     " SELECT 1 FROM threads t LEFT JOIN incoming_threads i ON i.id=t.id"
     " WHERE i.id IS NULL OR t.parent_id IS NOT i.parent_id"
+    ") AND NOT EXISTS ("
+    " SELECT 1 FROM threads t JOIN thread_values v ON v.id=t.id WHERE v.bot_id <> t.bot_id"
     "));"
     "INSERT INTO connections(provider,billing_route,account_ref,account_user_id,account_workspace_id)"
     " SELECT 'codex','chatgpt',account_ref,account_user_id,account_workspace_id"
@@ -138,7 +173,7 @@ static const char store_snapshot[] =
     " CASE WHEN t.permission <> b.permission THEN t.permission END,"
     " CASE WHEN t.model <> b.model THEN t.model END,"
     " coalesce(t.data->>'$.turn',''),coalesce(t.data->>'$.approval',''),coalesce(t.data->>'$.action',''),"
-    " coalesce(t.data->>'$.state',''), json_remove(t.data,'$.parent','$.name','$.instructions','$.model',"
+    " coalesce(t.data->>'$.state',''), json_remove(t.data,'$.parent','$.owner','$.name','$.instructions','$.model',"
     " '$.permission','$.session','$.history','$.memory','$.next_memory_id','$.decisions','$.turn','$.approval','$.action','$.state')"
     " FROM thread_values t JOIN bots b ON b.id=t.bot_id WHERE 1 ORDER BY t.id"
     " ON CONFLICT(id) DO UPDATE SET title=excluded.title,instructions_override=excluded.instructions_override,"
@@ -168,9 +203,9 @@ static const char store_snapshot[] =
     "));"
     "INSERT INTO messages(thread_id,sequence,author,bot_id,text,extra)"
     " SELECT t.id,j.key+1,CASE json_type(j.value,'$.mine') WHEN 'true' THEN 'user' WHEN 'false' THEN 'bot' END,"
-    " CASE WHEN json_type(j.value,'$.mine')='false' THEN t.bot_id END,"
+    " CASE WHEN json_type(j.value,'$.mine')='false' THEN coalesce(nullif(j.value->>'$.from',0),t.bot_id) END,"
     " CASE WHEN j.type='object' AND json_type(j.value,'$.text')='text' THEN j.value->>'$.text' END,"
-    " json_remove(j.value,'$.mine','$.text')"
+    " json_remove(j.value,'$.mine','$.text','$.from')"
     " FROM incoming_threads i JOIN threads t ON t.id=i.id, json_each(i.data,'$.history') j WHERE 1"
     " ON CONFLICT(thread_id,sequence) DO UPDATE SET author=excluded.author,bot_id=excluded.bot_id,"
     " text=excluded.text,extra=excluded.extra"
@@ -201,12 +236,14 @@ static const char load_snapshot[] =
     " '$.account',coalesce(c.account_ref,''),'$.account_user_id',coalesce(c.account_user_id,''),"
     " '$.account_workspace_id',coalesce(c.account_workspace_id,''),'$.threads',json(("
     " SELECT json_group_array(json(data)) FROM ("
-    " SELECT json_set(t.extra,'$.parent',coalesce(t.parent_id,0),'$.name',coalesce(t.title,b.name),"
+    " SELECT json_set(t.extra,'$.parent',coalesce(t.parent_id,0),'$.owner',"
+    " CASE WHEN t.bot_id <> p.bot_id THEN t.bot_id ELSE 0 END,'$.name',coalesce(t.title,b.name),"
     " '$.instructions',coalesce(t.instructions_override,b.instructions),"
     " '$.permission',coalesce(t.permission_override,b.permission),'$.model',coalesce(t.model_override,b.model),"
     " '$.session',coalesce(s.remote_ref,''),'$.turn',t.turn,'$.approval',t.approval,'$.action',t.action,'$.state',t.state,"
     " '$.history',json((SELECT json_group_array(json(message)) FROM ("
-    "   SELECT json_set(m.extra,'$.mine',json(CASE WHEN m.author='user' THEN 'true' ELSE 'false' END),'$.text',m.text) AS message"
+    "   SELECT json_set(m.extra,'$.mine',json(CASE WHEN m.author='user' THEN 'true' ELSE 'false' END),'$.text',m.text,'$.from',"
+    "     CASE WHEN m.bot_id <> t.bot_id THEN m.bot_id ELSE 0 END) AS message"
     "   FROM messages m WHERE m.thread_id=t.id ORDER BY m.sequence"
     " ))),'$.memory',json((SELECT json_group_array(json(memory)) FROM ("
     "   SELECT json_set(m.extra,'$.id',m.id,'$.text',m.text) AS memory"
@@ -215,7 +252,7 @@ static const char load_snapshot[] =
     " '$.decisions',json((SELECT json_group_array(json(decision)) FROM ("
     "   SELECT json_set(d.extra,'$.tool',d.tool,'$.outcome',d.outcome) AS decision"
     "   FROM decisions d WHERE d.thread_id=t.id ORDER BY d.sequence"
-    " )))) AS data FROM threads t JOIN bots b ON b.id=t.bot_id"
+    " )))) AS data FROM threads t JOIN bots b ON b.id=t.bot_id LEFT JOIN threads p ON p.id=t.parent_id"
     " LEFT JOIN sessions s ON s.thread_id=t.id AND s.current=1 ORDER BY t.id"
     " )))) FROM workspace w LEFT JOIN connections c ON c.id=w.connection_id WHERE w.id=1";
 
@@ -301,32 +338,57 @@ static int migrate(sqlite3 *db) {
   if (!execute(db, "BEGIN IMMEDIATE"))
     return 0;
   int version = read_integer(db, "PRAGMA user_version");
-  if (version == 1)
+  if (version == SCHEMA_VERSION)
     return commit(db, 1);
-  if (version != 0) {
+  if (version < 0 || version > SCHEMA_VERSION) {
     fprintf(stderr, "Unsupported workspace schema version %d\n", version);
     return commit(db, 0);
   }
-  int legacy = read_integer(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='workspace'");
-  int objects = read_integer(db, "SELECT count(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'");
-  if (legacy < 0 || objects != legacy) {
-    fprintf(stderr, "Unrecognized workspace schema\n");
-    return commit(db, 0);
+  int legacy = 0, saved = 1;
+  if (version == 0) {
+    legacy = read_integer(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='workspace'");
+    int objects = read_integer(db, "SELECT count(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'");
+    if (legacy < 0 || objects != legacy) {
+      fprintf(stderr, "Unrecognized workspace schema\n");
+      return commit(db, 0);
+    }
+    saved = (!legacy || execute(db, "ALTER TABLE workspace RENAME TO legacy_workspace")) &&
+            execute(db, schema);
   }
-  int saved = (!legacy || execute(db, "ALTER TABLE workspace RENAME TO legacy_workspace")) &&
-              execute(db, schema) &&
-              (!legacy || (execute(db, "INSERT INTO incoming_snapshot(data) SELECT CASE WHEN id=1 THEN data END FROM legacy_workspace") &&
-                           execute(db, store_snapshot) && check_migrated_snapshot(db))) &&
-              execute(db, "PRAGMA user_version=1");
-  return commit(db, saved);
+  if (version < 2)
+    saved = saved && execute(db, upgrade_to_2);
+  if (legacy)
+    saved = saved &&
+            execute(db, "INSERT INTO incoming_snapshot(data) SELECT CASE WHEN id=1 THEN data END FROM legacy_workspace") &&
+            execute(db, store_snapshot);
+  if (saved && read_integer(db, "SELECT count(*) FROM pragma_foreign_key_check") != 0) {
+    fprintf(stderr, "Migrated workspace failed its foreign key check\n");
+    saved = 0;
+  }
+  char set_version[48];
+  snprintf(set_version, sizeof set_version, "PRAGMA user_version=%d", SCHEMA_VERSION);
+  return commit(db, saved && check_migrated_snapshot(db) && execute(db, set_version));
+}
+
+/* Keep one copy from before an upgrade, so older binaries can still open it. */
+static int back_up(sqlite3 *db, const char *path) {
+  int version = read_integer(db, "PRAGMA user_version");
+  if (version < 1 || version >= SCHEMA_VERSION)
+    return 1;
+  char *copy = sqlite3_mprintf("%s.v%d", path, version);
+  char *sql = sqlite3_mprintf("VACUUM INTO %Q", copy);
+  int saved = copy && sql && (access(copy, F_OK) == 0 || execute(db, sql));
+  sqlite3_free(sql);
+  sqlite3_free(copy);
+  return saved;
 }
 
 sqlite3 *workspace_open(const char *path) {
   sqlite3 *db = NULL;
   if (sqlite3_open(path, &db) != SQLITE_OK || sqlite3_busy_timeout(db, 5000) != SQLITE_OK) {
     fprintf(stderr, "Unable to open workspace %s: %s\n", path, db ? sqlite3_errmsg(db) : "out of memory");
-  } else if (execute(db, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL") &&
-             execute(db, staging) && migrate(db)) {
+  } else if (execute(db, "PRAGMA foreign_keys=OFF; PRAGMA synchronous=FULL") && back_up(db, path) &&
+             execute(db, staging) && migrate(db) && execute(db, "PRAGMA foreign_keys=ON")) {
     if (read_integer(db, "SELECT count(*) FROM pragma_foreign_key_check") != 0)
       fprintf(stderr, "Workspace failed its foreign key check\n");
     else if (execute(db, "PRAGMA journal_mode=WAL"))

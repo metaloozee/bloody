@@ -126,7 +126,7 @@ priv fn approval(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.jso
     let item_id = val(p,"itemId")
     let item = runtime.runs[i].proposals.lookup(item_id) ?? ""
     let proposal = proposed(p,method,token,item)
-    if !w.connected || w.threads[i].stopping || w.threads[owner_of(w,i)].pending_settings || !w.threads[i].approval.is_empty() || proposal.action.is_empty() || proposal.action.len() > 16384 {
+    if !w.connected || w.threads[i].stopping || held(w,i) || !w.threads[i].approval.is_empty() || proposal.action.is_empty() || proposal.action.len() > 16384 {
         let tool = if proposal.tool.is_empty() { method.clone() } else { proposal.tool.clone() }
         w.threads[i].decisions.push(bots.ApprovalRecord { tool: move tool, outcome: "unavailable" })
         if w.threads[i].approval.is_empty() && !w.threads[i].stopping {
@@ -244,7 +244,7 @@ priv fn turn_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.j
         return ""
     }
     if val(p,"turnId") != w.threads[i].turn { return if token.is_empty() { "" } else { deny_request(method,token) } }
-    if method == "item/tool/call" { return side_task(mut w,mut runtime,i,p,token) }
+    if method == "item/tool/call" { return tool_call(mut w,mut runtime,i,p,token) }
     if !token.is_empty() {
         return approval(mut w,mut runtime,i,p,method,token)
     }

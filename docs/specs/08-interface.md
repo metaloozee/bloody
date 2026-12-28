@@ -8,7 +8,7 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | --- | --- |
 | Sidebar, 240 px | One row per bot with its portrait, name, working dots and unread count, Bloody first. **New bot** and **Usage** stay at the bottom. |
 | Conversation | A message column up to 720 px wide, with the composer below. The header holds the sidebar toggle, the bot’s name and its settings. The bot’s portrait joins the name when the sidebar is hidden. |
-| Right pane | The open side thread with its own composer. Its header holds close, the title and **Share result** when there is a result to share. |
+| Right pane | The open side thread with its own composer. Its header holds close, or back when it was opened from another thread, the title and **Share result** when there is a result to share. |
 
 | Window width | Behavior |
 | --- | --- |
@@ -36,7 +36,8 @@ Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, grad
 
 ## Components
 
-- **Thread card.** Shows the title and one line of state: working dots, a pending approval, a problem or the latest reply. An unread count appears when the thread has news. The open thread’s card has an `ink` border.
+- **Thread card.** Shows the title and one line of state: working dots, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card has an `ink` border.
+- **Exchange between bots.** The first message of each run has the speaker’s portrait. Cards line up with the words of the bot that asked.
 - **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. Escape or a click outside cancels. Confirmations focus **Cancel** first.
 - **Usage.** Shows the percentage left and reset time for each limit Codex reports, plus any credit balance. The bar turns `accent` at 10% or less, and the percentage is always written out.
 - **Icons.** Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`.

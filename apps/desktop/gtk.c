@@ -19,12 +19,12 @@ typedef struct {
 typedef struct {
   Widget *box, *title, *list, *scroll, *entry, *entry_scroll, *placeholder,
       *send, *status_row, *working, *status, *activity, *detail, *tool,
-      *approval, *action, *dock, *avatar, *recover, *choose, *share;
+      *approval, *action, *dock, *avatar, *recover, *choose, *share, *leave;
   GPtrArray *bubbles;
   Conversation *chat;
-  guint index, rendered, align_id;
+  guint index, rendered, align_id, back, author;
   int width;
-  gboolean mine, busy, enabled, stopping, retry, adjusting, answered;
+  gboolean mine, spoke, busy, enabled, stopping, retry, adjusting, answered;
   char *token;
 } Panel;
 typedef struct {
@@ -51,7 +51,7 @@ static Widget *window, *stage, *sidebar, *views, *bots,
     *service_notice;
 static guint selected, side, rendered_selected, bot_count,
     memory_count, memory_reserved;
-static GPtrArray *models, *bot_rows, *memories;
+static GPtrArray *models, *bot_rows, *bot_ids, *memories;
 static GHashTable *conversations;
 static GList *sheets;
 static GPtrArray *limits;
@@ -307,6 +307,10 @@ static void switch_side(Widget *w, void *id) {
   redraw();
   update_layout();
   gtk_widget_grab_focus(panels[side != 0].entry);
+}
+/* A thread inside another returns to it. */
+static void leave_side(Widget *w, void *unused) {
+  switch_side(w, GUINT_TO_POINTER(panels[1].back));
 }
 static void toggle(Widget *w, void *data) {
   sidebar_choice = gtk_widget_get_visible(sidebar) ? SIDEBAR_CLOSED : SIDEBAR_OPEN;
@@ -1031,7 +1035,8 @@ static void panel(Panel *p, gboolean second) {
   add(name, p->title, 0);
   gtk_box_set_center_widget(GTK_BOX(bar), name);
   if (second) {
-    add(bar, icon_button("bloody-close-symbolic", "Close thread", G_CALLBACK(switch_side), NULL), 0);
+    p->leave = icon_button("bloody-close-symbolic", "Close thread", G_CALLBACK(leave_side), NULL);
+    add(bar, p->leave, 0);
     p->share = button("Share result", G_CALLBACK(report), NULL);
     gtk_box_pack_end(GTK_BOX(bar), p->share, FALSE, FALSE, 0);
   } else {
@@ -1288,6 +1293,9 @@ void window_bot(uint64_t i, const char *name, size_t n, bool busy,
   guint slot = bot_count++;
   if (slot == bot_rows->len)
     g_ptr_array_add(bot_rows, new_row(bots, G_CALLBACK(switch_bot), i));
+  if (i >= bot_ids->len)
+    g_ptr_array_set_size(bot_ids, i + 1);
+  g_ptr_array_index(bot_ids, i) = g_ptr_array_index(bot_rows, slot);
   Conversation *chat = conversation(i);
   set_row(g_ptr_array_index(bot_rows, slot), name, n, busy,
           chat->unread + (active ? 0 : chat->unread_in_sides), active);
@@ -1326,7 +1334,7 @@ void window_memory(uint64_t id, const char *text, size_t n, bool always) {
 }
 void window_panel(bool second, uint64_t i, const char *name, size_t n,
                   const char *role, size_t r, bool enabled, bool busy,
-                  bool stopping, bool can_share) {
+                  bool stopping, bool can_share, uint64_t back) {
   Panel *p = current = &panels[second];
   if (!p->chat || p->index != i) {
     p->chat = conversation(i);
@@ -1340,9 +1348,20 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
     scroll_bounds(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->scroll)), p);
   }
   p->rendered = 0;
+  p->author = 0;
+  p->spoke = FALSE;
   p->enabled = enabled;
   p->busy = busy;
   p->stopping = stopping;
+  if (p->leave && p->back != back) {
+    const char *does = back ? "Back" : "Close thread";
+    gtk_image_set_from_icon_name(GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(p->leave))),
+                                 back ? "bloody-back-symbolic" : "bloody-close-symbolic",
+                                 GTK_ICON_SIZE_BUTTON);
+    gtk_widget_set_tooltip_text(p->leave, does);
+    accessible_name(p->leave, does);
+  }
+  p->back = back;
   if (p->share) {
     gtk_widget_set_sensitive(p->share, can_share);
     gtk_widget_set_visible(p->share, can_share);
@@ -1360,14 +1379,15 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
       busy ? "bloody-stop-symbolic" : "bloody-send-symbolic", GTK_ICON_SIZE_BUTTON);
 }
 /* Messages and cards share the column. A slot is rebuilt only when its kind changes. */
-static Widget *slot(Panel *p, gboolean card, Widget *(*build)(void)) {
+static Widget *slot(Panel *p, Widget *(*build)(void)) {
   guint at = p->rendered++;
   Widget *w = at < p->bubbles->len ? g_ptr_array_index(p->bubbles, at) : NULL;
-  if (w && GTK_IS_BUTTON(w) == card)
+  if (w && g_object_get_data(G_OBJECT(w), "build") == build)
     return w;
   if (w)
     gtk_widget_destroy(w);
   w = build();
+  g_object_set_data(G_OBJECT(w), "build", build);
   add(p->list, w, 0);
   gtk_box_reorder_child(GTK_BOX(p->list), w, at);
   if (at < p->bubbles->len)
@@ -1376,9 +1396,12 @@ static Widget *slot(Panel *p, gboolean card, Widget *(*build)(void)) {
     g_ptr_array_add(p->bubbles, w);
   return w;
 }
-static void place(Panel *p, Widget *w, gboolean mine) {
-  gtk_widget_set_margin_top(w, p->rendered > 1 && p->mine != mine ? 12 : 0);
+static void place(Panel *p, Widget *w, gboolean mine, guint author) {
+  gboolean turned = p->mine != mine || p->author != author;
+  gtk_widget_set_margin_top(w, p->rendered > 1 && turned ? 12 : 0);
+  p->spoke = p->spoke && !turned;
   p->mine = mine;
+  p->author = author;
 }
 static Widget *new_bubble(void) {
   Widget *l = label("", "bubble");
@@ -1390,6 +1413,29 @@ static Widget *new_bubble(void) {
   gtk_widget_show(l);
   return l;
 }
+/* Bots talking to each other: the portrait says who wrote it. */
+static Widget *new_attributed(void) {
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8), *face = gtk_image_new(), *text = new_bubble();
+  gtk_widget_set_valign(face, GTK_ALIGN_START);
+  add(line, face, 0);
+  add(line, text, 0);
+  g_object_set_data(G_OBJECT(line), "face", face);
+  g_object_set_data(G_OBJECT(line), "text", text);
+  gtk_widget_show_all(line);
+  return line;
+}
+static void put_face(Widget *w, guint64 bot) {
+  Widget *face = g_object_get_data(G_OBJECT(w), "face");
+  gtk_widget_set_visible(face, bot > 0);
+  if (bot && g_object_get_data(G_OBJECT(face), "bot") != GUINT_TO_POINTER((guint)bot)) {
+    g_object_set_data(G_OBJECT(face), "bot", GUINT_TO_POINTER((guint)bot));
+    set_face(face, bot - 1, 32);
+  }
+}
+static const char *bot_name(guint64 bot) {
+  Row *row = bot && bot - 1 < bot_ids->len ? g_ptr_array_index(bot_ids, bot - 1) : NULL;
+  return row ? gtk_label_get_text(GTK_LABEL(row->name)) : "";
+}
 static void open_card(Widget *w, void *unused) {
   switch_side(w, g_object_get_data(G_OBJECT(w), "thread"));
 }
@@ -1397,7 +1443,7 @@ static Widget *new_card(void) {
   Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
   Widget *text = box(GTK_ORIENTATION_VERTICAL, 4), *state = box(GTK_ORIENTATION_HORIZONTAL, 8);
   Widget *title = label("", "title"), *detail = label("", "muted");
-  Widget *busy = dots(), *unread = label("", "count");
+  Widget *busy = dots(), *unread = label("", "count"), *face = gtk_image_new();
   Widget *labels[] = {title, detail};
   for (guint i = 0; i < G_N_ELEMENTS(labels); i++) {
     gtk_label_set_xalign(GTK_LABEL(labels[i]), 0);
@@ -1411,6 +1457,7 @@ static Widget *new_card(void) {
   add(text, title, 0);
   add(text, state, 0);
   gtk_widget_set_valign(text, GTK_ALIGN_CENTER);
+  add(line, face, 0);
   add(line, text, 1);
   add(line, unread, 0);
   add(line, gtk_image_new_from_icon_name("bloody-next-symbolic", GTK_ICON_SIZE_BUTTON), 0);
@@ -1418,6 +1465,7 @@ static Widget *new_card(void) {
   style(w, "thread");
   gtk_widget_set_halign(w, GTK_ALIGN_START);
   gtk_widget_set_size_request(w, 320, -1);
+  g_object_set_data(G_OBJECT(w), "face", face);
   g_object_set_data(G_OBJECT(w), "title", title);
   g_object_set_data(G_OBJECT(w), "detail", detail);
   g_object_set_data(G_OBJECT(w), "state", state);
@@ -1427,11 +1475,12 @@ static Widget *new_card(void) {
   gtk_widget_show_all(w);
   return w;
 }
-void window_card(uint64_t i, const char *title, size_t tn, const char *detail,
+void window_card(uint64_t i, uint64_t bot, uint64_t author, const char *title, size_t tn, const char *detail,
                  size_t dn, bool busy, bool waiting, bool open) {
   Panel *p = current;
-  Widget *w = slot(p, TRUE, new_card);
+  Widget *w = slot(p, new_card);
   g_object_set_data(G_OBJECT(w), "thread", GUINT_TO_POINTER((guint)i));
+  put_face(w, bot);
   g_autofree char *line = g_strndup(detail, dn);
   g_strdelimit(line, "\r\n\t", ' ');
   set(g_object_get_data(G_OBJECT(w), "title"), title, tn);
@@ -1441,20 +1490,34 @@ void window_card(uint64_t i, const char *title, size_t tn, const char *detail,
   set_count(g_object_get_data(G_OBJECT(w), "unread"), conversation(i)->unread);
   set_class(w, "selected", open);
   set_class(g_object_get_data(G_OBJECT(w), "detail"), "muted", !waiting);
-  g_autofree char *spoken = g_strdup_printf("Thread, %.*s, %s", (int)tn, title, line);
+  g_autofree char *spoken = g_strdup_printf("%s, %.*s, %s", bot ? bot_name(bot) : "Thread",
+                                           (int)tn, title, line);
   accessible_name(w, spoken);
-  place(p, w, FALSE);
+  /* Lines up with the words of the bot that asked. */
+  gtk_widget_set_margin_start(w, author ? 40 : 0);
+  gtk_widget_set_size_request(w, author ? 280 : 320, -1);
+  place(p, w, FALSE, author);
 }
-void window_message(bool mine, const char *s, size_t n) {
+void window_message(bool mine, uint64_t bot, const char *s, size_t n) {
   Panel *p = current;
-  Widget *l = slot(p, FALSE, new_bubble);
+  Widget *row = slot(p, bot ? new_attributed : new_bubble), *l = row;
+  if (bot) {
+    l = g_object_get_data(G_OBJECT(row), "text");
+    put_face(row, bot);
+    g_autofree char *spoken = g_strdup_printf("%s: %.*s", bot_name(bot), (int)n, s);
+    accessible_name(l, spoken);
+  }
   set(l, s, n);
   set_class(l, "mine", mine);
   set_class(l, "theirs", !mine);
   gtk_widget_set_halign(l, mine ? GTK_ALIGN_END : GTK_ALIGN_START);
   gtk_widget_set_margin_start(l, mine ? 48 : 0);
   gtk_widget_set_margin_end(l, mine ? 0 : 48);
-  place(p, l, mine);
+  place(p, row, mine, bot);
+  /* One portrait for a run of messages. */
+  if (bot)
+    gtk_widget_set_opacity(g_object_get_data(G_OBJECT(row), "face"), p->spoke ? 0 : 1);
+  p->spoke = TRUE;
 }
 void window_activity(const char *activity, size_t n, const char *status,
                      size_t sn, const char *work_state, size_t wn,
@@ -1628,6 +1691,7 @@ int main(int argc, char **argv) {
   models = g_ptr_array_new_with_free_func(g_free);
   limits = g_ptr_array_new_with_free_func(free_limit);
   bot_rows = g_ptr_array_new_with_free_func(g_free);
+  bot_ids = g_ptr_array_new();
   memories = g_ptr_array_new_with_free_func(free_memory);
   connection = g_strdup("Connecting…");
   account = g_strdup("");

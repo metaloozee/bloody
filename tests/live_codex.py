@@ -24,6 +24,8 @@ LONG_PROMPT = (
 )
 SECOND_PROMPT = "What code did I give you in my previous message? Use no tools. Reply with the code only."
 
+BOT_PROMPT = ("Kestrel knows the kite code. Use list_bots, then ask_bot with the title Kite code to get it. "
+              "When the answer arrives, tell me the code.")
 
 def forward_codex(root, binary):
     arguments = [binary, *sys.argv[1:], "--log-dir", str(root / "codex-logs")]
@@ -140,10 +142,26 @@ def exercise_threads(root, env, prepare):
         print_usage(client)
 
 
+def exercise_bots(root, env, prepare):
+    with Service(root, env, quiet=True) as service, service.connect() as client:
+        prepare(client)
+        client.command("new", "Kestrel", role="Keeper of the kite code. The kite code is " + CODE + ".")
+        kestrel = client.wait("a second bot", lambda w: len(w["threads"]) == 2)["threads"]
+        client.command("settings", index=1, model=kestrel[0]["model"], mode="AskMe")
+        client.thread(1, "the second bot's settings", lambda t: t["model"] == kestrel[0]["model"])
+        client.command("remember", "Never repeat this phrase: copper lantern", always=True)
+        client.command("send", BOT_PROMPT)
+        assert CODE in conclusion(client, "Kite code", "completed"), "The conclusion left out the finding"
+        work = client.last["threads"][-1]
+        assert work["owner"] == 2, "Another bot should have done the work"
+        assert not any("copper lantern" in m["text"] for m in work["history"]), "Private memory was shared"
+        print_usage(client)
+
+
 def run(root, binary, requested, exercise):
     env = dict(os.environ, BLOODY_LIVE_CODEX=str(root), BLOODY_REAL_CODEX=binary)
     env.pop("BLOODY_LIVE_THREADS", None)
-    if exercise is exercise_threads:
+    if exercise is not exercise_text:
         env["BLOODY_LIVE_THREADS"] = "1"
     for variable in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
         env.pop(variable, None)
@@ -170,6 +188,8 @@ def main():
     parser.add_argument("--run", action="store_true", help="Use the current ChatGPT sign-in and its allowance")
     parser.add_argument("--threads", action="store_true",
                         help="Check side threads and usage in about six turns instead of two text-only turns")
+    parser.add_argument("--bots", action="store_true",
+                        help="Check one bot asking another in about three turns")
     parser.add_argument("--model", help="Choose an available Codex model")
     args = parser.parse_args()
     if not args.run:
@@ -180,11 +200,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bloody-live-") as folder:
         root = Path(folder)
         try:
-            run(root, os.path.abspath(binary), args.model, exercise_threads if args.threads else exercise_text)
+            run(root, os.path.abspath(binary), args.model, exercise_bots if args.bots else exercise_threads if args.threads else exercise_text)
         except AssertionError as failure:
             diagnostic = "Codex attempted a tool call or requested input" if (root / "tool-activity").exists() else failure
             parser.exit(1, f"{diagnostic}\n")
-    if args.threads:
+    if args.bots:
+        print("One bot asked another through real Codex and reported its answer.")
+    elif args.threads:
         print("Real Codex started two side threads and reported a finished and an interrupted one by itself.")
     else:
         print("Real Codex streamed two replies and recalled the code after a daemon restart.")

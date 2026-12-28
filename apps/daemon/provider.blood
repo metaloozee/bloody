@@ -173,6 +173,7 @@ priv fn binding_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c:
         return ""
     }
     w.threads[i].session = session.clone()
+    if runtime.runs[i].fresh { w.threads[i].tools = codex.tool_version }
     runtime.loaded.insert(i,move session)
     start_turn(mut w,mut runtime,i)
 }
