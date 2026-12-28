@@ -1,0 +1,14 @@
+namespace bots
+
+test "specialists do not inherit the chief's private onboarding answers" {
+    let w = fresh()
+    onboard(mut w,"Ayan")
+    onboard(mut w,"Conference planning")
+    w.threads.push(Thread { name: "Atlas", instructions: "Research" })
+    w.threads.push(Thread { name: "Vendors", parent: 2, instructions: "Research" })
+    assert brief(w,0).contains("Conference planning")
+    assert !brief(w,1).contains("Conference planning")
+    assert !brief(w,2).contains("Ayan")
+    assert brief(w,2).contains("Atlas")
+    assert brief(w,2).contains("Vendors")
+}

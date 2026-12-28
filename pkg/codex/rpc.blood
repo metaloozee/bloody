@@ -1,0 +1,21 @@
+namespace codex
+
+pub fn request(id: u64, method: str, params: str) -> str {
+    "{\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params}"
+}
+
+pub fn bind(t: bots.Thread, instructions: str, index: u64) -> str {
+    let policy = if t.permission == .FullAccess { "never" } else { "on-request" }
+    let method = if t.session.is_empty() { "thread/start" } else { "thread/resume" }
+    let session = if t.session.is_empty() { "" } else { ",\"threadId\":${std.json.encode(t.session)}" }
+    let params = "{\"model\":${std.json.encode(t.model)},\"sandbox\":\"read-only\",\"approvalPolicy\":\"$policy\",\"approvalsReviewer\":\"${reviewer(t.permission)}\",\"developerInstructions\":${std.json.encode(instructions)}$session}"
+    request(100 + index * 2, method, params)
+}
+
+pub fn send(t: bots.Thread, index: u64, text: str) -> str {
+    let full = t.permission == .FullAccess
+    let sandbox = if full { "dangerFullAccess" } else { "workspaceWrite" }
+    let policy = if full { "never" } else { "on-request" }
+    let params = "{\"threadId\":${std.json.encode(t.session)},\"model\":${std.json.encode(t.model)},\"approvalPolicy\":\"$policy\",\"approvalsReviewer\":\"${reviewer(t.permission)}\",\"sandboxPolicy\":{\"type\":\"$sandbox\"},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
+    request(101 + index * 2, "turn/start", params)
+}

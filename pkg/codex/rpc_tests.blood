@@ -1,0 +1,19 @@
+namespace codex
+
+test "switching to manual review keeps the sandbox and quotes input" {
+    let t = bots.Thread { name: "Scout", instructions: "Research", permission: .AskMe, model: "test", session: "thread" }
+    let text = "Line one\n\"Line two\""
+    let rpc = send(t,1,text)
+    let p = std.json.Cursor.new(rpc).field("params")?
+    assert p.field("approvalsReviewer")?.as_str()? == "user"
+    assert p.field("sandboxPolicy")?.field("type")?.as_str()? == "workspaceWrite"
+    assert p.field("input")?.index(0)?.field("text")?.as_str()? == text
+}
+
+test "full access applies to the selected turn while session loading stays restricted" {
+    let t = bots.Thread { name: "Scout", instructions: "Research", permission: .FullAccess, model: "test", session: "thread" }
+    let load = bind(t,"Role",1)
+    let rpc = send(t,1,"Hello")
+    assert std.json.Cursor.new(load).field("params")?.field("sandbox")?.as_str()? == "read-only"
+    assert std.json.Cursor.new(rpc).field("params")?.field("sandboxPolicy")?.field("type")?.as_str()? == "dangerFullAccess"
+}
