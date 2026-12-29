@@ -1,0 +1,398 @@
+namespace desktop
+
+const TIP_WAIT: u64 = 500
+const GLIDE: f32 = 150.0
+const TALLEST_PICTURE: f32 = 4096.0
+
+struct Seen {
+    area: Vec<Option<ui.Rect>> = []
+    all: Vec<Option<ui.Rect>> = []
+    card: Option<ui.Rect> = .None
+    hovered: ui.Id = ui.Id.none()
+    hovered_rect: Option<ui.Rect> = .None
+    focused: ui.Id = ui.Id.none()
+    keys: bool = false
+    pressed: ui.Id = ui.Id.none()
+}
+
+fn seen_in(scene: ui.Scene<Msg>) -> Seen {
+    let seen = Seen { card: scene.rect_of(place("app/sheet/middle/card")), hovered: scene.hovered(), focused: scene.focused(), keys: scene.focus_visible(), pressed: scene.pressed() }
+    seen.hovered_rect = scene.rect_of(seen.hovered)
+    for area in EVERY_AREA {
+        seen.area.push(scene.rect_of(area.id()))
+        seen.all.push(scene.rect_of(area.id().child("view").child("all")))
+    }
+    seen
+}
+
+const EVERY_AREA: [Area; 9] = [.Bots, .Talk(false), .Talk(true), .Activity, .Viewer, .Action(false), .Action(true), .Upper, .Lower]
+
+fn State.place_track(mut s: State, area: Area, view: f32, content: f32) -> bool {
+    let i = area.slot()
+    let t = s.tracks[i]
+    let before = t
+    t.view = view
+    t.content = content
+    let end = most(0.0, content - view)
+    let arrived = content > before.content && before.content > 0.0 && match area {
+        .Talk(side) => s.talks[if side { 1u64 } else { 0u64 }].items.any({ item => item.fresh })
+        _ => false
+    }
+    if arrived && t.follows && t.since == 0 && s.desktop_moves && end > t.offset {
+        t.start = t.offset
+        t.goal = end
+        t.since = s.now
+    } else if t.since > 0 { t.goal = if t.follows { end } else { least(t.goal, end) } } else if t.follows { t.offset = end } else { t.offset = most(0.0, least(end, t.offset)) }
+    s.tracks[i] = t
+    t.view != before.view || t.content != before.content || t.offset != before.offset
+}
+
+fn State.glide(mut s: State) -> bool {
+    let moved = false
+    for i in 0..AREAS {
+        let t = s.tracks[i]
+        if t.since == 0 { continue }
+        let share = (s.now - t.since).to_f32() / (GLIDE * 1000000.0)
+        if share >= 1.0 {
+            t.offset = t.goal
+            t.since = 0
+        } else {
+            let left = 1.0 - share
+            t.offset = t.start + (t.goal - t.start) * (1.0 - left * left * left * left)
+        }
+        s.tracks[i] = t
+        moved = true
+    }
+    moved
+}
+
+fn State.keep_places(mut s: State) {
+    for side in [false, true] {
+        let t = s.talks[if side { 1u64 } else { 0u64 }].thread
+        if t >= s.chats.len() { continue }
+        let track = s.tracks[Area.Talk(side).slot()]
+        s.chats[t].offset = track.offset
+        s.chats[t].follows = track.follows
+    }
+}
+
+fn State.held_place(s: State, side: bool) -> Option<(u64, f32)> {
+    let track = s.tracks[Area.Talk(side).slot()]
+    if track.follows || track.since > 0 { return .None }
+    let items = s.talks[if side { 1u64 } else { 0u64 }].items
+    for i in 0..items.len() { if items[i].y + items[i].h > track.offset { return .Some((i, items[i].y - track.offset)) } }
+    .None
+}
+
+fn State.hold_place(mut s: State, side: bool, item: u64, above: f32) {
+    let items = s.talks[if side { 1u64 } else { 0u64 }].items
+    if item >= items.len() { return }
+    let y = items[item].y
+    s.tracks[Area.Talk(side).slot()].offset = most(0.0, y - above)
+}
+
+fn State.arrange(mut s: State) needs { Host } {
+    let room = s.sight().aux_room
+    for side in [false, true] {
+        let wide = s.room(side)
+        if wide <= 0.0 || s.w.threads.is_empty() || (side && (!s.has_side() || s.viewer.kind != .Nothing)) { continue }
+        let slot: u64 = if side { 1 } else { 0 }
+        let changed = s.talks[slot].thread != s.index_of(side)
+        if changed { s.keep_places() }
+        let held: Option<(u64, f32)> = if changed { .None } else { s.held_place(side) }
+        s.arrange_talk(side, column_width(wide))
+        if held is .Some((item, above)) { s.hold_place(side, item, above) }
+        if changed {
+            let c = s.chats[s.index_of(side)]
+            let track = s.tracks[Area.Talk(side).slot()]
+            track.offset = c.offset
+            track.follows = c.follows
+            track.since = 0
+            s.tracks[Area.Talk(side).slot()] = track
+        }
+    }
+    if s.viewer.kind == .Activity { s.arrange_marks(room) }
+    if s.viewer.content is .Text { text, width, .. } {
+        if width != room && room > 0.0 {
+            let rows = s.ruler.wrap(text, room - 32.0, .Mono)
+            s.viewer.content = .Text { text: text.clone(), rows, width: room }
+        }
+    }
+}
+
+fn State.tell_ages(mut s: State) needs { Host } {
+    s.ages.clear()
+    s.resets.clear()
+    s.exact.clear()
+    for m in s.marks {
+        match m.entry {
+            .Head { at, .. } => s.ages.insert(at, age(at, s.wall))
+            .Step { at, .. } => {
+                s.ages.insert(at, age(at, s.wall))
+                s.exact.insert(at, date(at, 1))
+            }
+            _ => {}
+        }
+    }
+    for l in s.w.usage.limits { s.resets.insert(l.resets_at, reset_text(l.resets_at, s.wall)) }
+    for l in s.w.claude.usage.limits { s.resets.insert(l.resets_at, reset_text(l.resets_at, s.wall)) }
+}
+
+fn State.uncover(mut s: State) {
+    if s.reveal.is_empty() { return }
+    let top: Option<f32> = .None
+    let bottom: f32 = 0.0
+    let inside = false
+    for m in s.marks {
+        match m.entry {
+            .Head { work, .. } => inside = s.reveal == "${work}"
+            .Step { work, id, .. } => if s.reveal.contains("/") { inside = s.reveal == "${work}/${id}" }
+            _ => {}
+        }
+        if inside {
+            if top is .None { top = .Some(m.y) }
+            bottom = m.y + m.h
+        }
+    }
+    s.reveal = ""
+    let .Some(first) = top else { return }
+    let t = s.tracks[Area.Activity.slot()]
+    t.content = s.marks_height
+    s.tracks[Area.Activity.slot()] = t
+    let over = bottom + 8.0 - t.offset - t.view
+    if over > 0.0 { s.scroll(.Activity, least(over, first - t.offset), true) }
+}
+
+fn fields_shown(s: State) -> Vec<(Field, f32, FieldLook)> {
+    let all: Vec<(Field, f32, FieldLook)> = []
+    if s.w.threads.is_empty() { return all }
+    let (main, aux) = (s.room(false), s.room(true))
+    if main > 0.0 { all.push((.Composer(s.selected), column_width(main) - 44.0, ENTRY)) }
+    if aux > 0.0 && s.has_side() && s.viewer.kind == .Nothing { all.push((.Composer(s.side), column_width(aux) - 44.0, ENTRY)) }
+    let card = s.card_width() - 16.0
+    if s.top() is .Some(.NewBot) {
+        all.push((.Name, card - 76.0, s.box_look(32.0)))
+        all.push((.About, card, s.box_look(80.0)))
+    }
+    if s.top() is .Some(.Remember) { all.push((.Memory, card, s.box_look(104.0))) }
+    all
+}
+
+fn State.arrange_fields(mut s: State) -> bool {
+    let changed = false
+    for (field, width, look) in fields_shown(s) {
+        let e: Edit = s.edit(field).to_owned()
+        let t = field.face()
+        let inner = width - look.left - look.right
+        let old = (e.scroll, e.width, e.rows.len())
+        if e.rows.is_empty() { e.fitted = false }
+        let rows = if e.fitted && e.width == inner { e.rows.len() } else { s.ruler.wrap(e.text, inner, t).len() }
+        let view = most(look.least - look.top - look.bottom, least(rows.to_f32() * t.line(), look.tallest - look.top - look.bottom))
+        e.arrange(s.ruler, inner, view, t)
+        e.settle(view, t)
+        if old == (e.scroll, e.width, e.rows.len()) && s.edit(field).fitted { continue }
+        changed = true
+        match field {
+            .Composer(i) => s.chats[i].edit = move e
+            .Name => s.form.name = move e
+            .About => s.form.about = move e
+            .Memory => s.form.memory = move e
+        }
+    }
+    changed
+}
+
+fn State.tip_for(s: State, id: ui.Id) -> str {
+    let named: [(str, str); 10] = [
+        ("app/panes/main/header/tools/activity", "Activity"),
+        ("app/panes/aux/side/header/tools/activity", "Activity"),
+        ("app/panes/main/header/tools/settings", "Settings"),
+        ("app/panes/aux/viewer/header/tools/back", "Close view"),
+        ("app/panes/aux/side/header/tools/back", "Close thread"),
+        ("app/panes/main/body/dock/composer/send", "Send message"),
+        ("app/panes/aux/side/body/dock/composer/send", "Send message"),
+        ("app/panes/divider", ""),
+        ("app/panes/main/body/dock/recover", ""),
+        ("app/panes/aux/side/header/tools/share", ""),
+    ]
+    if s.framed {
+        let controls = place("app/frame")
+        if id == controls.child("minimize") { return "Minimize" }
+        if id == controls.child("maximize") { return if s.maximized { "Restore" } else { "Maximize" } }
+        if id == controls.child("close") { return "Close" }
+    }
+    if id.is_none() || s.w.threads.is_empty() { return "" }
+    if id == toggle_id() { return s.toggle_name() }
+    for i in 0..named.len {
+        let (path, name) = named[i]
+        if place(path) != id { continue }
+        if i == 4 && s.facts(s.index_of(true), true).back > 0 { return "Back" }
+        if i == 5 || i == 6 {
+            let t = s.w.threads[s.index_of(i == 6)]
+            return if t.stopping { "Stopping" } else if t.busy { "Stop work" } else { name.clone() }
+        }
+        return name.clone()
+    }
+    let bots_list = place("app/panes/sidebar/column/bots/view/all/rows")
+    for i in 0..s.w.threads.len() {
+        if s.w.threads[i].parent == 0 && s.w.threads[i].name.len() > 20 && bots_list.child("bot").index(i) == id { return s.w.threads[i].name.clone() }
+    }
+    for face in 1..=imp.COUNT {
+        if place("app/sheet/middle/card/imps").child("row").index((face - 1) / IMPS_IN_ROW).child("imp").index(face) == id { return imp.NAMES[face - 1].clone() }
+    }
+    for i in 0..s.marks.len() {
+        if s.marks[i].entry is .Step { timed: true, at, .. } {
+            if place("app/panes/aux/viewer/activity/view/all").child("mark").index(i).child("at").child("step").child("button") == id { return s.exact.lookup(at) ?? "" }
+        }
+    }
+    ""
+}
+
+fn State.absorb(mut s: State, seen: Seen) -> bool {
+    let changed = false
+    let shown = !s.talks[0].items.is_empty() || !s.w.threads.is_empty()
+    if shown {
+        for i in 0..AREAS {
+            let .Some(rect) = seen.area[i] else { continue }
+            let area = EVERY_AREA[i]
+            let content = match area {
+                .Talk(side) => s.talks[if side { 1u64 } else { 0u64 }].height
+                .Activity => s.marks_height
+                _ => match seen.all[i] {
+                    .Some(all) => all.h
+                    .None => 0.0
+                }
+            }
+            if s.place_track(area, rect.h, content) { changed = true }
+        }
+    }
+    if seen.card is .Some(card) { s.card = card }
+    if seen.focused != s.focus && seen.focused != s.aimed && !seen.focused.is_none() { s.keys = seen.keys }
+    if !seen.pressed.is_none() { s.keys = false }
+    if seen.focused == s.aimed { s.aimed = ui.Id.none() }
+    let ring = if s.keys { seen.focused } else { ui.Id.none() }
+    if seen.focused != s.focus || ring != s.ring || seen.pressed != s.pressed { changed = true }
+    s.focus = seen.focused
+    s.ring = ring
+    s.pressed = seen.pressed
+    if seen.hovered != s.hovered || !seen.pressed.is_none() {
+        s.hovered = seen.hovered
+        s.hovered_at = s.now
+        if !s.tip.is_empty() { changed = true }
+        s.tip = ""
+        s.tip_due = if seen.pressed.is_none() && !s.tip_for(s.hovered).is_empty() { s.now + TIP_WAIT * MS } else { 0 }
+    }
+    if s.tip_due > 0 && s.now >= s.tip_due {
+        s.tip_due = 0
+        if seen.hovered_rect is .Some(rect) {
+            s.tip = s.tip_for(s.hovered)
+            s.tip_at = rect
+            changed = true
+        }
+    }
+    changed
+}
+
+fn State.look(s: State) -> Look {
+    let divider = place("app/panes/divider")
+    if s.held == .Divider { return .Columns }
+    if s.edge.code() > 0 { return s.edge.look() }
+    if s.hovered == divider { return .Columns }
+    if s.over_text || s.picked.held || s.hovered == entry_id(false) || s.hovered == entry_id(true) { return .Words }
+    for path in ["app/sheet/middle/card/who/field/name", "app/sheet/middle/card/role/about", "app/sheet/middle/card/memory"] {
+        if s.hovered == place(path) { return .Words }
+    }
+    if s.hovered.is_none() || is_backdrop(s.hovered) || ALL_AREAS.any({ area => area.id() == s.hovered }) { .Arrow } else { .Hand }
+}
+
+fn State.show_imps(mut s: State, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    let moved = false
+    let kept: Vec<Live> = []
+    for l in s.live {
+        let mine = l.clone()
+        mine.portrait.advance(s.now)
+        if !mine.portrait.moving && !mine.portrait.grabbed && !mine.portrait.hovering {
+            window.release_image(mine.image)
+            moved = true
+            continue
+        }
+        if mine.portrait.moving && s.desktop_moves {
+            let side = (mine.size.to_f32() * s.scale + 0.5).to_u64()
+            let pixels = imp.render(mine.face, mine.portrait.pose, side)
+            mine.image = if mine.image.is_none() { window.upload_image(pixels.view_of(), side, side) } else { window.replace_image(mine.image, pixels.view_of(), side, side) }
+            moved = true
+        }
+        kept.push(move mine)
+    }
+    s.live = kept
+    s.moving_imps = s.desktop_moves && s.live.any({ l => l.portrait.moving })
+    moved
+}
+
+fn State.draw_faces(mut s: State, mut window: ui.Window) needs { ui.WindowHost } {
+    for size in [32u64, 48u64] {
+        let side = (size.to_f32() * s.scale + 0.5).to_u64()
+        for face in 1..=imp.COUNT {
+            let pixels = imp.render(face, imp.at_rest(), side)
+            let key = face * 1000 + size
+            if s.faces.lookup(key) is .Some(old) { window.release_image(old) }
+            s.faces.insert(key, window.upload_image(pixels.view_of(), side, side))
+        }
+    }
+}
+
+fn State.measure(mut s: State, window: ui.Window) needs { ui.WindowHost } {
+    s.ruler.learn({ glyph, t => window.measure_text(glyph, t.size(), t.slant(), "") })
+}
+
+fn State.learn(mut s: State, window: ui.Window, text: str) needs { ui.WindowHost } {
+    s.ruler.meet(text, { glyph, t => window.measure_text(glyph, t.size(), script_face(glyph.scalar_at(0), t), "") })
+}
+
+fn State.learn_workspace(mut s: State, window: ui.Window) needs { ui.WindowHost } {
+    for i in 0..s.w.threads.len() {
+        let t = s.w.threads[i].clone()
+        s.learn(window, "${t.name}${t.draft}${t.status}${t.action}${t.unsent}")
+        for m in t.history { s.learn(window, m.text) }
+        for m in t.memory { s.learn(window, m.text) }
+        for item in t.schedules { s.learn(window, "${item.title}${item.task}") }
+        for work in t.work {
+            s.learn(window, work.title)
+            for step in work.steps {
+                let line = step_line(step)
+                s.learn(window, "${line.label}${line.object}${line.detail}${line.result}")
+            }
+        }
+    }
+}
+
+fn State.load_viewer(mut s: State, mut window: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    if s.viewer.kind != .Preview {
+        if s.parting.kind == .Preview { return }
+        if s.viewer.content is .Picture { image, .. } { window.release_image(image) }
+        s.viewer.content = .Nothing
+        return
+    }
+    let stamp = stamp_of(s.viewer.path)
+    if stamp == s.viewer.stamp { return }
+    if s.viewer.content is .Picture { image, .. } { window.release_image(image) }
+    s.viewer.stamp = stamp
+    s.viewer.content = match content_of(s.viewer.path) {
+        .Note(text) => .Note(text.clone())
+        .Text(text) => {
+            s.learn(window, text)
+            .Text { text: text.clone(), rows: [], width: 0.0 }
+        }
+        .Picture(art) => {
+            let room = s.plan().aux - 32.0
+            let scale = least(1.0, least(room / art.w.to_f32(), TALLEST_PICTURE / art.h.to_f32()))
+            let w = most(1.0, std.f32.floor(art.w.to_f32() * scale))
+            let h = most(1.0, std.f32.floor(art.h.to_f32() * scale))
+            let wide = least(art.w.to_f32(), w * s.scale).to_u64()
+            let high = least(art.h.to_f32(), h * s.scale).to_u64()
+            let small = image.resample(art, wide.to_u32(), high.to_u32(), .Lanczos) ?? { return }
+            .Picture { image: window.upload_image(small.pixels.view_of(), wide, high), w, h }
+        }
+    }
+    s.rearranged = true
+}

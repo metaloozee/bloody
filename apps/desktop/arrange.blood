@@ -1,0 +1,232 @@
+namespace desktop
+
+enum Shape { Bubble(bool), Note, Card { index: u64, urgent: bool, open: bool }, Planned { id: u64, urgent: bool }, Papers(Vec<str>) }
+
+struct Item {
+    shape: Shape
+    text: str
+    detail: str = ""
+    face: u64 = 0
+    author: u64 = 0
+    speaks: bool = false
+    rows: Vec<Row> = []
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    fresh: bool = false
+}
+
+struct Talk {
+    thread: u64 = 18446744073709551615
+    width: f32 = 0.0
+    items: Vec<Item> = []
+    height: f32 = 0.0
+}
+
+const TALK_TOP: f32 = 16.0
+const TALK_BOTTOM: f32 = 24.0
+const LINE_OF_WORDS: f32 = 624.0
+const FACE: f32 = 32.0
+
+fn awaited(w: bots.Workspace, index: u64) -> str {
+    for t in w.threads {
+        if t.parent == index + 1 && t.report != .Settled {
+            return if t.owner > 0 { w.threads[t.owner - 1].name.clone() } else { t.name.clone() }
+        }
+    }
+    ""
+}
+
+fn author_of(t: bots.Thread, m: bots.Message) -> u64 {
+    if t.owner == 0 || m.mine { 0 } else if m.from > 0 { m.from } else { t.owner }
+}
+
+fn thread_card(w: bots.Workspace, index: u64, author: u64, open: u64) -> Item {
+    let t = w.threads[index]
+    let expects = !t.busy && !t.fresh_required && bots.waiting(w, index)
+    let detail = if expects { "Waiting for ${awaited(w, index)}" } else if t.busy || !t.approval.is_empty() || !t.status.is_empty() {
+        t.status.clone()
+    } else if t.history.len() > 1 || (!t.history.is_empty() && t.history[0].mine) { t.history[t.history.len() - 1].text.clone() } else { "" }
+    Item { shape: .Card { index, urgent: !t.approval.is_empty() || t.fresh_required, open: index == open }, text: t.name.clone(), detail: one_line(detail), face: t.owner, author }
+}
+
+fn schedule_card(s: bots.Schedule) -> Item {
+    let running = bots.running(s)
+    let last = bots.last_run(s) ?? bots.Occurrence { due: 0, at: "", outcome: .Completed }
+    let problem = s.state == .Active && !running && last.outcome != .Completed
+    let detail = if s.state == .Stopped { "Stopped" } else if s.state == .Paused { "Paused" } else if problem {
+        "${bots.outcome_name(last.outcome)} ${last.at}"
+    } else if running { "Working…" } else { bots.cadence(s) }
+    Item { shape: .Planned { id: s.id, urgent: problem }, text: s.title.clone(), detail }
+}
+
+fn files_card(paths: Vec<str>) -> Item {
+    let names: Vec<str> = []
+    for path in paths { names.push(file_name(path)) }
+    let all = bots.joined(names, ", ")
+    if paths.len() > 1 { Item { shape: .Papers(paths.clone()), text: "${paths.len()} files", detail: all } } else { Item { shape: .Papers(paths.clone()), text: all } }
+}
+
+fn talk_items(w: bots.Workspace, index: u64, open: u64) -> Vec<Item> {
+    let t = w.threads[index]
+    let items: Vec<Item> = []
+    for i in 0..w.threads.len() {
+        if w.threads[i].parent == index + 1 && !t.history.any({ m => m.thread == i + 1 }) { items.push(thread_card(w, i, 0, open)) }
+    }
+    let cut_off = false
+    for m in t.history {
+        let author = author_of(t, m)
+        if !m.ended.is_empty() {
+            items.push(Item { shape: .Note, text: if cut_off { "${m.text} The reply above is unfinished." } else { m.text.clone() }, author })
+            continue
+        }
+        cut_off = m.unfinished
+        if m.thread > 0 && m.thread <= w.threads.len() { items.push(thread_card(w, m.thread - 1, author, open)) } else if m.schedule > 0 && m.schedule <= t.schedules.len() {
+            items.push(schedule_card(t.schedules[m.schedule - 1]))
+        } else if !m.files.is_empty() { items.push(files_card(m.files)) } else { items.push(Item { shape: .Bubble(m.mine), text: m.text.clone(), author }) }
+    }
+    if !t.draft.is_empty() { items.push(Item { shape: .Bubble(false), text: t.draft.clone(), author: t.owner }) }
+    items
+}
+
+fn State.arrange_talk(mut s: State, side: bool, width: f32) {
+    let index = s.index_of(side)
+    let slot: u64 = if side { 1 } else { 0 }
+    let open = if !side && s.has_side() {
+        let at = s.side
+        while s.w.threads[at].parent != s.selected + 1 { at = s.w.threads[at].parent - 1 }
+        at
+    } else { s.w.threads.len() }
+    let items = talk_items(s.w, index, open)
+    let same = s.talks[slot].thread == index && s.talks[slot].width == width
+    let y = TALK_TOP
+    let mine_before = false
+    let author_before: u64 = 0
+    let spoke = false
+    for i in 0..items.len() {
+        let mine = items[i].shape is .Bubble(true)
+        let turned = i > 0 && (mine != mine_before || items[i].author != author_before)
+        if i > 0 { y += if turned { 16.0 } else { 4.0 } }
+        mine_before = mine
+        author_before = items[i].author
+        let inset: f32 = if items[i].author > 0 { FACE + 8.0 } else { 0.0 }
+        let kept = same && i < s.talks[slot].items.len() && s.talks[slot].items[i].text == items[i].text && s.talks[slot].items[i].rows.len() > 0
+        items[i].fresh = same && i >= s.talks[slot].items.len()
+        if items[i].shape is .Bubble(_) {
+            let room = least(LINE_OF_WORDS, width - inset - 48.0 - 24.0)
+            items[i].rows = if kept { s.talks[slot].items[i].rows.clone() } else { s.ruler.wrap(items[i].text, room, .Large) }
+            items[i].w = std.f32.ceil(widest(items[i].rows)) + 25.0
+            items[i].h = items[i].rows.len().to_f32() * Face.Large.line() + 16.0
+            items[i].x = if mine { width - items[i].w } else { inset }
+            items[i].speaks = items[i].author > 0 && (!spoke || turned)
+            spoke = true
+        } else if items[i].shape is .Note {
+            items[i].rows = if kept { s.talks[slot].items[i].rows.clone() } else { s.ruler.wrap(items[i].text, least(LINE_OF_WORDS, width - inset), .Body) }
+            items[i].w = width - inset
+            items[i].h = items[i].rows.len().to_f32() * Face.Body.line() + 8.0
+            items[i].x = inset
+            spoke = spoke && !turned
+        } else {
+            items[i].w = least(width - inset, if items[i].author > 0 { 280.0 } else { 320.0 })
+            items[i].h = 62.0
+            items[i].x = inset
+            spoke = spoke && !turned
+        }
+        items[i].y = y
+        y += items[i].h
+    }
+    s.talks[slot] = Talk { thread: index, width, items, height: y + TALK_BOTTOM }
+}
+
+enum Entry {
+    Head { work: u64, open: bool, busy: bool, at: u64 }
+    Step { work: u64, id: str, icon: Icon, split: u64, result: str, bad: bool, last: bool, at: u64, timed: bool, opens: bool }
+    Under { typed: bool }
+}
+
+struct Mark {
+    entry: Entry
+    text: str
+    rows: Vec<Row> = []
+    y: f32
+    h: f32
+}
+
+const STEP: f32 = 24.0
+const STEP_ICONS: [Icon; 10] = [.Terminal, .File, .Search, .Edit, .Web, .Tool, .Note, .Decision, .Done, .Problem]
+
+fn age(at: u64, wall: u64) -> str needs { Host } {
+    if at == 0 { return "" }
+    let minutes = (if wall > at { wall - at } else { 0 }) / 60
+    if minutes < 1 { "now" } else if minutes < 60 { "${minutes}m" } else if minutes < 1440 { "${minutes / 60}h" } else if minutes < 10080 { "${minutes / 1440}d" } else { date(at, 0) }
+}
+
+fn date(at: u64, style: u64) -> str needs { Host } {
+    let out: [u8; 64] = [0u8; 64]
+    let n = Host.date(at, style, mut out)
+    std.text.from_utf8_lossy(out[0..n])
+}
+
+fn State.arrange_marks(mut s: State, width: f32) needs { Host } {
+    let marks: Vec<Mark> = []
+    let y: f32 = 8.0
+    if s.viewer.owner < s.w.threads.len() {
+        for work in s.w.threads[s.viewer.owner].work {
+            if !marks.is_empty() { y += 24.0 }
+            let open = !s.folded.contains(work.id)
+            let busy = work.outcome.is_empty() && work.id > 0
+            marks.push(Mark { entry: .Head { work: work.id, open, busy, at: work.at }, text: one_line(work.title), y, h: STEP })
+            y += STEP
+            if !open { continue }
+            y += 4.0
+            let above = if busy { "" } else { age(work.at, s.wall) }
+            for i in 0..=work.steps.len() {
+                let ending = i == work.steps.len()
+                if ending && work.outcome.is_empty() { break }
+                let line = if ending { ending_line(work) } else { step_line(work.steps[i]) }
+                let at = if ending { work.ended } else { work.steps[i].at }
+                let id = if ending { "end" } else { work.steps[i].id.clone() }
+                let label = one_line(plain(line.label))
+                let object = one_line(plain(line.object))
+                let split = if label.is_empty() || object.is_empty() { label.len() } else { label.len() + 1 }
+                let now = age(at, s.wall)
+                let bad = line.icon == ended_badly || line.result == "Failed" || line.result.starts_with("Exit code")
+                marks.push(Mark {
+                    entry: .Step { work: work.id, id: id.clone(), icon: STEP_ICONS[line.icon], split, result: line.result, bad, last: line.icon >= ended_well, at, timed: now != above, opens: !line.detail.is_empty() }
+                    text: if label.is_empty() || object.is_empty() { "${label}${object}" } else { "${label} ${object}" }
+                    y
+                    h: STEP
+                })
+                y += STEP
+                above = now
+                if !line.detail.is_empty() && s.unfolded.contains("${work.id}/${id}") {
+                    let typed = line.icon != 6
+                    let text = plain(line.detail)
+                    let rows = s.ruler.wrap(text, width - 17.0 - 4.0 - 40.0 - 24.0 - 8.0, if typed { .Mono } else { .Body })
+                    let h = rows.len().to_f32() * 20.0 + 16.0
+                    marks.push(Mark { entry: .Under { typed }, text, rows, y: y + 4.0, h })
+                    y += h + 12.0
+                }
+            }
+        }
+    }
+    s.marks = marks
+    s.marks_height = y + 16.0
+}
+
+fn Edit.arrange(mut e: Edit, ruler: Ruler, width: f32, view: f32, t: Face) {
+    if e.fitted && e.width == width { return }
+    e.width = width
+    e.rows = ruler.wrap(e.text, width, t)
+    e.fitted = true
+    let line = t.line()
+    let y = row_at(e.rows, e.caret).to_f32() * line
+    if y < e.scroll { e.scroll = y }
+    if y + line > e.scroll + view { e.scroll = y + line - view }
+}
+
+fn Edit.settle(mut e: Edit, view: f32, t: Face) {
+    let end = most(0.0, e.rows.len().to_f32() * t.line() - view)
+    e.scroll = most(0.0, least(end, e.scroll))
+}

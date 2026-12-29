@@ -1,0 +1,548 @@
+namespace desktop
+
+@derive(Copy, Eq)
+enum Viewing { Nothing, Activity, Preview }
+
+@derive(Copy, Eq)
+enum Sidebar { Auto, Open, Closed }
+
+@derive(Copy, Eq)
+enum Scheme { System, Light, Dark }
+
+@derive(Copy, Eq)
+enum Area { Bots, Talk(bool), Activity, Viewer, Action(bool), Upper, Lower }
+
+const AREAS: u64 = 9
+const ALL_AREAS: [Area; 9] = [.Bots, .Talk(false), .Talk(true), .Activity, .Viewer, .Action(false), .Action(true), .Upper, .Lower]
+
+fn Area.slot(a: Area) -> u64 {
+    match a {
+        .Bots => 0,
+        .Talk(side) => if side { 2 } else { 1 },
+        .Activity => 3,
+        .Viewer => 4,
+        .Action(side) => if side { 6 } else { 5 },
+        .Upper => 7,
+        .Lower => 8,
+    }
+}
+
+@derive(Copy, Eq)
+enum Field { Composer(u64), Name, About, Memory }
+
+@derive(Copy, Eq)
+enum Ask { Forget(u64), StopSchedule(u64), Reconnect, FullAccess, StopAndChange, Change, Fresh(u64) }
+
+@derive(Eq)
+enum Sheet { NewBot, Settings, Model, Portrait, Memory, Remember, Schedules, Schedule(u64), Usage, Files(Vec<str>), Confirm(Ask) }
+
+@derive(Copy)
+enum Touch { Hover { x: f32, y: f32 }, Grab { x: f32, y: f32 }, Pull { x: f32, y: f32 }, Release, Leave }
+
+enum Msg {
+    Open(u64)
+    Thread(u64)
+    LeaveThread
+    Activity(u64)
+    Preview(str)
+    LeaveView
+    ToggleSidebar
+    Edited { field: Field, change: Change }
+    Copy(str)
+    Cut(Field)
+    Paste(Field)
+    Pasted { field: Field, text: str }
+    Compose(u64)
+    Recover(u64)
+    Unblock(bool)
+    Answer { side: bool, accept: bool }
+    Share
+    Wheel { area: Area, by: f32, precise: bool }
+    Nudge { area: Area, by: f32 }
+    Pick { area: Area, item: u64, from: u64, to: u64 }
+    LetGo
+    OverText(bool)
+    Unfold { work: u64, step: str }
+    Show(Sheet)
+    Dismiss
+    Agree
+    Mode(bots.Permission)
+    PickModel { provider: bots.Provider, id: str }
+    PickFace(u64)
+    Always
+    Reconnect(bots.Provider)
+    ScheduleDo { id: u64, action: str }
+    Portrait { id: ui.Id, face: u64, size: u64, touch: Touch }
+    Divide(f32)
+    DivideReset
+    Hold(Held)
+    Grasp { field: Field, at: u64, extend: bool }
+    Menu(bool)
+    Appearance(Scheme)
+    Grip { x: f32, y: f32 }
+    Frame(Control)
+    OverEdge(Edge)
+    WindowChanged { width: f32, height: f32, scale: f32, focused: bool }
+    Readable
+    DesktopChanged
+    Knocked
+    Settle
+    Blink
+    Minute
+    Refocus
+    Nothing
+    Close
+}
+
+@derive(std.Json)
+struct Request {
+    op: str
+    index: u64
+    text: str = ""
+    @std.Json(omit_empty)
+    token: str = ""
+    id: u64 = 0
+    always: bool = false
+    @std.Json(omit_empty)
+    role: str = ""
+    face: u64 = 0
+    @std.Json(omit_empty)
+    model: str = ""
+    @std.Json(omit_empty)
+    provider: str = ""
+    @std.Json(omit_empty)
+    mode: str = ""
+}
+
+@derive(Copy, Eq)
+enum Control { Minimize, Maximize, Move, Resize(Edge), Menu }
+
+@derive(Copy, Eq)
+struct Edge { up: bool = false, down: bool = false, left: bool = false, right: bool = false }
+
+fn Edge.code(e: Edge) -> u32 { (if e.up { 1u32 } else if e.down { 2u32 } else { 0u32 }) + (if e.left { 4u32 } else if e.right { 8u32 } else { 0u32 }) }
+
+@derive(Copy, Eq)
+enum Look { Arrow, Words, Columns, Tall, Wide, Falling, Rising, Hand }
+
+fn Edge.look(e: Edge) -> Look {
+    let tall = e.up || e.down
+    let wide = e.left || e.right
+    if tall && wide { if e.up == e.left { .Falling } else { .Rising } } else if tall { .Tall } else if wide { .Wide } else { .Arrow }
+}
+
+fn Look.code(l: Look) -> u64 {
+    match l {
+        .Arrow => 0,
+        .Words => 1,
+        .Columns => 2,
+        .Tall => 3,
+        .Wide => 4,
+        .Falling => 5,
+        .Rising => 6,
+        .Hand => 7,
+    }
+}
+
+fn Look.toolkit(l: Look) -> ui.PointerCursor {
+    match l {
+        .Arrow | .Falling | .Rising => .Default,
+        .Words => .Text,
+        .Hand => .Pointer,
+        .Columns | .Wide => .ResizeEW,
+        .Tall => .ResizeNS,
+    }
+}
+
+enum Errand { Ask(Request), Copy(str), Paste(Field), Raise, KeepPreferences, Frame(Control) }
+
+@derive(Copy, Eq)
+struct Track {
+    offset: f32 = 0.0
+    start: f32 = 0.0
+    goal: f32 = 0.0
+    since: u64 = 0
+    view: f32 = 0.0
+    content: f32 = 0.0
+    follows: bool = false
+}
+
+fn Track.overflows(t: Track) -> bool { t.view > 0.0 && t.content > t.view + 0.5 }
+
+struct Chat {
+    edit: Edit = Edit { limit: 12000 }
+    met: bool = false
+    saved: str = ""
+    typed_at: u64 = 0
+    sending: str = ""
+    sent_at: u64 = 0
+    replies: u64 = 0
+    messages: u64 = 0
+    unread: u64 = 0
+    offset: f32 = 0.0
+    follows: bool = true
+}
+
+struct Form {
+    name: Edit = Edit { limit: 48 }
+    about: Edit = Edit {}
+    memory: Edit = Edit { limit: 2000 }
+    always: bool = false
+    face: u64 = 1
+    mode: bots.Permission = .ApproveForMe
+    provider: bots.Provider = .Codex
+    model: str = ""
+    choosing: bool = false
+    agreed_full: bool = false
+}
+
+struct Live { id: ui.Id, face: u64, size: u64, portrait: imp.Portrait, image: ui.ImageId, x: f32, y: f32, pulled: bool }
+
+@derive(Copy, Eq)
+struct Picked { area: Area = .Viewer, item: u64 = 0, from: u64 = 0, to: u64 = 0, held: bool = false }
+
+enum Content { Nothing, Text { text: str, rows: Vec<Row>, width: f32 }, Picture { image: ui.ImageId, w: f32, h: f32 }, Note(str) }
+
+struct Viewer {
+    kind: Viewing = .Nothing
+    owner: u64 = 0
+    path: str = ""
+    stamp: str = ""
+    opener: ui.Id = ui.Id.none()
+    content: Content = .Nothing
+}
+
+struct State {
+    w: bots.Workspace = bots.Workspace { threads: [] }
+    ready: bool = false
+    notice: str = "Connecting to the local service…"
+    selected: u64 = 0
+    side: u64 = 0
+    viewer: Viewer = Viewer {}
+    sidebar: Sidebar = .Auto
+    width: f32 = 1080.0
+    height: f32 = 740.0
+    first_width: f32 = 1080.0
+    first_height: f32 = 740.0
+    kept_width: f32 = 1080.0
+    kept_height: f32 = 740.0
+    maximized: bool = false
+    framed: bool = false
+    joined: bool = false
+    edge: Edge = Edge {}
+    let_go: bool = false
+    grip_x: f32 = 0.0
+    grip_y: f32 = 0.0
+    carried: bool = false
+    scale: f32 = 1.0
+    focused: bool = true
+    scheme: Scheme = .System
+    desktop_dark: bool = false
+    desktop_moves: bool = true
+    colors: Palette = palette(false)
+    icons: Icons = Icons {}
+    faces: Map<u64, ui.ImageId> = Map.new<u64, ui.ImageId>()
+    live: Vec<Live> = []
+    ruler: Ruler = Ruler {}
+    baseline: Vec<f32> = []
+    ring: ui.Id = ui.Id.none()
+    focus: ui.Id = ui.Id.none()
+    keys: bool = false
+    aimed: ui.Id = ui.Id.none()
+    held: Held = .Nothing
+    shifting: bool = false
+    stage: Stage = Stage {}
+    slide: Slide = Slide {}
+    parting: Parting = Parting {}
+    unveiling: bool = false
+    repoint: bool = false
+    tracks: Vec<Track> = []
+    talks: Vec<Talk> = [Talk {}, Talk {}]
+    marks: Vec<Mark> = []
+    marks_height: f32 = 0.0
+    folded: Vec<u64> = []
+    unfolded: Vec<str> = []
+    reveal: str = ""
+    chats: Vec<Chat> = []
+    picked: Picked = Picked {}
+    sheets: Vec<Sheet> = []
+    before: Vec<ui.Id> = []
+    form: Form = Form {}
+    pane: f32 = 0.0
+    menu: bool = false
+    tip: str = ""
+    tip_at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    hovered: ui.Id = ui.Id.none()
+    hovered_at: u64 = 0
+    asked: Vec<str> = ["", ""]
+    asked_at: Vec<u64> = [0, 0]
+    answered: Vec<bool> = [false, false]
+    usage_at: u64 = 0
+    told: u64 = 0
+    errands: Vec<Errand> = []
+    readable: bool = false
+    desktop_changed: bool = false
+    caret_on: bool = true
+    now: u64 = 0
+    wall: u64 = 0
+    rearranged: bool = true
+    recovering: bool = false
+    reconnecting: str = ""
+    told_connected: bool = false
+    over_text: bool = false
+    socket: i32 = -1
+    door: i32 = -1
+    desktop: i32 = -1
+    knocked: bool = false
+    touched: bool = true
+    aged: bool = true
+    tip_due: u64 = 0
+    unkept: bool = false
+    moving_imps: bool = false
+    pressed: ui.Id = ui.Id.none()
+    card: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    ages: Map<u64, str> = Map.new<u64, str>()
+    resets: Map<u64, str> = Map.new<u64, str>()
+    exact: Map<u64, str> = Map.new<u64, str>()
+}
+
+const MS: u64 = 1000000
+const NARROW: f32 = 640.0
+const SIDEBAR: f32 = 240.0
+const COLUMN: f32 = 720.0
+const MARGIN: f32 = 16.0
+const DIVIDER: f32 = 9.0
+const LEAST_PANE: f32 = 400.0
+const WIDEST_PANE: f32 = 752.0
+const LEAST_WORDS: f32 = 280.0
+
+@derive(Copy, Eq)
+enum Held { Nothing, Divider, Header, Words(Field) }
+
+@derive(Copy, Eq)
+struct Plan { sidebar: f32 = 0.0, main: f32 = 0.0, aux: f32 = 0.0, narrow: bool = false }
+
+@derive(Copy, Eq)
+enum Pane { Sidebar, Main, Side, Viewer }
+
+const PANES: [Pane; 4] = [.Sidebar, .Main, .Side, .Viewer]
+
+fn Pane.header(p: Pane) -> ui.Id {
+    match p {
+        .Sidebar => place("app/panes/sidebar/column/header"),
+        .Main => place("app/panes/main/header"),
+        .Side => place("app/panes/aux/side/header"),
+        .Viewer => place("app/panes/aux/viewer/header"),
+    }
+}
+
+fn State.has_side(s: State) -> bool {
+    s.side > 0 && s.side < s.w.threads.len() && s.side != s.selected && bots.root(s.w, s.side) == s.selected
+}
+
+fn State.shown(s: State) -> u64 { if s.has_side() { s.side } else { s.selected } }
+
+fn State.index_of(s: State, side: bool) -> u64 { if !side { s.selected } else if s.side == 0 { s.parting.side } else { s.side } }
+
+fn State.plan(s: State) -> Plan {
+    let narrow = s.width < NARROW
+    let two = s.has_side() || s.viewer.kind != .Nothing
+    let open = (s.w.threads.is_empty() && !s.notice.is_empty()) || s.sidebar == .Open || (s.sidebar == .Auto && !narrow && (!two || s.width > 1180.0))
+    if narrow {
+        return if open { Plan { sidebar: s.width, narrow: true } } else if two { Plan { aux: s.width, narrow: true } } else { Plan { main: s.width, narrow: true } }
+    }
+    let bar: f32 = if open { SIDEBAR } else { 0.0 }
+    let room = s.width - bar
+    if !two { return Plan { sidebar: bar, main: room } }
+    let aux = s.pane_width(room)
+    Plan { sidebar: bar, main: room - DIVIDER - aux, aux }
+}
+
+fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+fn State.pane_width(s: State, room: f32) -> f32 {
+    let both = room - DIVIDER
+    let comfortable = least(LEAST_PANE, both / 2.0)
+    let widest = least(both - most(LEAST_WORDS, comfortable), WIDEST_PANE)
+    let narrowest = most(LEAST_WORDS, least(comfortable, widest))
+    let wanted = if s.pane > 0.0 { s.pane } else { both / 2.0 }
+    std.f32.floor(most(narrowest, least(wanted, most(narrowest, widest))))
+}
+
+fn column_width(room: f32) -> f32 { most(1.0, least(COLUMN, room - 2.0 * MARGIN)) }
+
+fn State.face_of(s: State, bot: u64) -> u64 {
+    if bot < s.w.threads.len() && s.w.threads[bot].face > 0 && s.w.threads[bot].face <= imp.COUNT { s.w.threads[bot].face } else { imp.automatic(bot) }
+}
+
+fn State.pane_style(s: State) -> ui.Style {
+    let stays = s.plan().aux > 0.0
+    ui.Style { fade_enter: stays && s.lively(), fade_exit: stays && s.may_close() }
+}
+
+fn State.may_close(s: State) -> bool { s.lively() && !s.pressed.is_none() }
+
+fn State.lively(s: State) -> bool { s.desktop_moves && !s.keys }
+
+fn place(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    for part in path.split("/") { id = id.child(part) }
+    id
+}
+
+fn entry_id(side: bool) -> ui.Id { if side { place("app/panes/aux/side/body/dock/composer/entry") } else { place("app/panes/main/body/dock/composer/entry") } }
+
+fn Area.id(a: Area) -> ui.Id {
+    match a {
+        .Bots => place("app/panes/sidebar/column/bots"),
+        .Talk(side) => if side { place("app/panes/aux/side/body/talk") } else { place("app/panes/main/body/talk") },
+        .Activity => place("app/panes/aux/viewer/activity"),
+        .Viewer => place("app/panes/aux/viewer/content"),
+        .Action(side) => if side { place("app/panes/aux/side/body/dock/approval/action") } else { place("app/panes/main/body/dock/approval/action") },
+        .Upper => place("app/sheet/middle/card/upper"),
+        .Lower => place("app/sheet/middle/card/lower"),
+    }
+}
+
+struct Facts {
+    enabled: bool = false
+    pending: bool = false
+    can_share: bool = false
+    back: u64 = 0
+    way: Way = .Clear
+    status: str = ""
+    can_answer: bool = false
+    can_recover: bool = false
+}
+
+@derive(Copy, Eq)
+enum Way { Clear, ChooseModel, Reconnect }
+
+fn State.facts(s: State, index: u64, side: bool) -> Facts {
+    let w = s.w
+    let t = w.threads[index]
+    let pending = if side { bots.chain(w, index).any({ bot => w.threads[bot].pending_settings }) } else { t.pending_settings }
+    let onboarding = index == 0 && w.onboarding < 2
+    let available = bots.available(w, t)
+    let enabled = !pending && !t.busy && (onboarding || available)
+    let can_share = t.parent > 0 && t.owner == 0 && !pending && !t.busy && !w.threads[t.parent - 1].busy &&
+        t.state == "completed" && t.status.is_empty() && !t.history.is_empty() && !t.history[t.history.len() - 1].mine
+    let way: Way = if pending || t.busy || t.fresh_required || onboarding || available { .Clear } else if bots.reachable(w, t) { .ChooseModel } else if bots.blocker(w, t).ends_with("…") { .Clear } else { .Reconnect }
+    let ended = !t.busy && bots.shows_ending(t)
+    let words = if ended && t.status == t.history[t.history.len() - 1].text { "" } else if !t.status.is_empty() { t.status.clone() } else if pending {
+        "Waiting for the execution settings to take effect."
+    } else if !enabled && !t.busy && !bots.reachable(w, t) { bots.blocker(w, t) } else { "" }
+    Facts {
+        enabled: enabled && !t.fresh_required
+        pending
+        can_share
+        back: if t.parent > 0 && w.threads[t.parent - 1].parent > 0 { t.parent - 1 } else { 0 }
+        way
+        status: status_words(words, if ended { "" } else { t.state }, !t.approval.is_empty())
+        can_answer: (w.connected || t.provider == .Claude) && !t.stopping && !pending
+        can_recover: enabled && available
+    }
+}
+
+fn capitalised(text: str) -> str {
+    if text.is_empty() { return "" }
+    let first = text.byte(0)
+    if first >= 'a' && first <= 'z' { "${std.text.from_scalar((first - 32).to_u32())}${text[1..text.len()]}" } else { text.clone() }
+}
+
+fn status_words(words: str, state: str, approving: bool) -> str {
+    if approving || (words.is_empty() && state == "completed") { return "" }
+    let bad = state == "failed" || state == "interrupted"
+    if !state.is_empty() && !std.text.starts_with(std.text.lower(words), std.text.lower(state)) && (words.is_empty() || bad) {
+        capitalised(if words.is_empty() { state.clone() } else { "${state}. ${words}" })
+    } else { words.clone() }
+}
+
+fn State.chain_active(s: State) -> bool {
+    for i in 0..s.w.threads.len() {
+        if s.w.threads[i].busy && bots.chain(s.w, i).contains(s.selected) { return true }
+    }
+    s.w.threads[s.selected].busy
+}
+
+fn State.chain_has_session(s: State) -> bool {
+    for i in 0..s.w.threads.len() {
+        let t = s.w.threads[i]
+        if (!t.session.is_empty() || t.fresh_required) && (i == s.selected || bots.chain(s.w, i).contains(s.selected)) { return true }
+    }
+    false
+}
+
+fn State.bot_busy(s: State, bot: u64) -> bool {
+    for j in 0..s.w.threads.len() {
+        if s.w.threads[j].busy && (j == bot || bots.root(s.w, j) == bot || bots.owner_of(s.w, j) == bot) { return true }
+    }
+    false
+}
+
+fn State.unread(s: State, bot: u64) -> u64 {
+    let sum = s.chats[bot].unread
+    if bot != s.selected {
+        for j in 0..s.w.threads.len() {
+            if s.w.threads[j].parent > 0 && bots.root(s.w, j) == bot { sum += s.chats[j].unread }
+        }
+    }
+    sum
+}
+
+fn State.stops_work(s: State) -> bool { s.w.threads.any({ t => t.busy && t.provider == .Codex }) }
+
+fn State.can_reconnect(s: State, provider: bots.Provider) -> bool {
+    provider == .Claude || !s.w.connected || !s.stops_work() ||
+        s.w.threads.any({ t => t.busy && t.provider == .Codex && (t.stopping || t.status.starts_with("Stop unconfirmed.")) })
+}
+
+fn State.shows_provider(s: State, provider: bots.Provider) -> bool {
+    (s.w.missing && s.w.claude.missing) || !(match provider { .Codex => s.w.missing, .Claude => s.w.claude.missing })
+}
+
+fn State.memory_reserved(s: State) -> u64 { if s.selected == 0 && s.w.onboarding < 2 { 2 - s.w.onboarding.to_u64() } else { 0 } }
+
+fn State.edit(s: State, field: Field) -> view Edit from { s } {
+    match field {
+        .Composer(i) => s.chats[i].edit
+        .Name => s.form.name
+        .About => s.form.about
+        .Memory => s.form.memory
+    }
+}
+
+fn State.can_send(s: State, index: u64, side: bool) -> bool {
+    s.ready && s.facts(index, side).enabled && s.chats[index].sending.is_empty() && !s.chats[index].edit.text.trim().is_empty()
+}
+
+fn mode_name(mode: bots.Permission) -> str {
+    match mode {
+        .AskMe => "AskMe",
+        .ApproveForMe => "ApproveForMe",
+        .FullAccess => "FullAccess",
+    }
+}
+
+fn State.model_name(s: State, provider: bots.Provider, model: str) -> str {
+    if provider == .Claude {
+        for m in s.w.claude.models { if m.id == model { return m.name.clone() } }
+    }
+    if model.is_empty() { "None" } else { model.clone() }
+}
+
+fn State.execution_changed(s: State) -> bool {
+    let t = s.w.threads[s.selected]
+    !t.pending_settings && bots.offers(s.w, s.form.provider, s.form.model) && (t.model != s.form.model || t.provider != s.form.provider || t.permission != s.form.mode)
+}
+
+fn State.can_agree(s: State) -> bool {
+    if s.sheets.is_empty() { return false }
+    match s.sheets[s.sheets.len() - 1] {
+        .NewBot => !s.form.name.text.trim().is_empty()
+        .Settings => s.execution_changed() || s.form.face != s.face_of(s.selected)
+        .Remember => !s.form.memory.text.trim().is_empty()
+        _ => true
+    }
+}

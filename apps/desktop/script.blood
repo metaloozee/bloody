@@ -1,0 +1,112 @@
+namespace desktop
+
+struct Script { from: u32, to: u32, sample: u32 }
+
+const SCRIPTS: [Script; 14] = [
+    Script { from: 0x0590, to: 0x05ff, sample: 0x05d0 },
+    Script { from: 0x0600, to: 0x08ff, sample: 0x0645 },
+    Script { from: 0x0900, to: 0x097f, sample: 0x0915 },
+    Script { from: 0x0980, to: 0x09ff, sample: 0x0995 },
+    Script { from: 0x0a00, to: 0x0a7f, sample: 0x0a15 },
+    Script { from: 0x0a80, to: 0x0aff, sample: 0x0a95 },
+    Script { from: 0x0b80, to: 0x0bff, sample: 0x0b95 },
+    Script { from: 0x0c00, to: 0x0c7f, sample: 0x0c15 },
+    Script { from: 0x0c80, to: 0x0cff, sample: 0x0c95 },
+    Script { from: 0x0d00, to: 0x0d7f, sample: 0x0d15 },
+    Script { from: 0x0e00, to: 0x0e7f, sample: 0x0e01 },
+    Script { from: 0x1100, to: 0x11ff, sample: 0xac00 },
+    Script { from: 0x2e80, to: 0x3ffff, sample: 0x6f22 },
+    Script { from: 0x1f000, to: 0x1faff, sample: 0x1f389 },
+]
+const EMOJI: u64 = 13
+const HANGUL: u64 = 11
+const FIRST_SCRIPT_FACE: u64 = 32
+const LONGEST_PATH: u64 = 1024
+
+fn script_of(c: u32) -> Option<u64> {
+    if c < SCRIPTS[0].from { return .None }
+    if c >= SCRIPTS[EMOJI].from && c <= SCRIPTS[EMOJI].to { return .Some(EMOJI) }
+    if c >= 0xac00 && c <= 0xd7af || c >= 0x3130 && c <= 0x318f { return .Some(HANGUL) }
+    for i in 0..SCRIPTS.len { if c >= SCRIPTS[i].from && c <= SCRIPTS[i].to { return .Some(i) } }
+    .None
+}
+
+fn joins(c: u32) -> bool { c == 0x200c || c == 0x200d || c >= 0xfe00 && c <= 0xfe0f }
+
+fn script_face(c: u32, t: Face) -> u8 {
+    match script_of(c) {
+        .Some(i) => (FIRST_SCRIPT_FACE + i).to_u8()
+        .None => t.slant()
+    }
+}
+
+fn is_plain(text: str) -> bool {
+    let bytes: [u8] = text
+    for c in bytes { if c >= 0xd6 && c != 0xe2 { return false } }
+    true
+}
+
+fn run_end(text: str, from: u64) -> u64 {
+    let bytes: [u8] = text
+    let script = script_of(text.scalar_at(from))
+    let at = from
+    let solid = from
+    while at < bytes.len {
+        let c = text.scalar_at(at)
+        let next = at + step_of(bytes[at])
+        if joins(c) || script_of(c) == script { solid = next } else if script.is_none() || c != 32 { return solid }
+        at = next
+    }
+    bytes.len
+}
+
+fn runs(mut v: ui.View<Msg>, key: str, text: str, t: Face, look: ui.StyleId, color: ui.Color) {
+    if is_plain(text) {
+        v.text(key, text, look)
+        return
+    }
+    v.row(key, ui.Box { w: .Hug, h: pt(t.line()) }) { mut v =>
+        let from: u64 = 0
+        while from < text.len() {
+            let to = run_end(text, from)
+            let font = ui.Font { line_height: t.line(), ..ui.Font.sized(t.size(), script_face(text.scalar_at(from), t)) }
+            let shown = v.style(ui.Style { font, color: .Some(color) })
+            let wide = v.measure_text(text[from..to], font) + 0.5
+            v.row_ix(from, ui.Box { w: pt(wide) }) { mut v => v.text("run", text[from..to], shown) }
+            from = to
+        }
+    }
+}
+
+fn width_before(mut v: ui.View<Msg>, text: str, t: Face) -> f32 {
+    let sum: f32 = 0.0
+    let from: u64 = 0
+    while from < text.len() {
+        let to = run_end(text, from)
+        sum += v.measure_text(text[from..to], ui.Font.sized(t.size(), script_face(text.scalar_at(from), t)))
+        from = to
+    }
+    sum
+}
+
+fn add_script_fonts(mut fonts: ui.app.FontSet) needs { Host } {
+    for i in 0..SCRIPTS.len {
+        let path = Vec.filled<u8>(LONGEST_PATH, 0)
+        let size = Host.font_for(SCRIPTS[i].sample, mut path)
+        if size > 0 { fonts.add((FIRST_SCRIPT_FACE + i).to_u8(), std.text.from_utf8(path[0..size].to_vec()) ?? "") }
+    }
+}
+
+test "a line splits where the writing system changes, and a space stays inside a phrase" {
+    let text = "Hi 漢字 漢字 — مرحبا بك ok"
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = run_end(text, from)
+        parts.push(text[from..to].clone())
+        from = to
+    }
+    assert parts == ["Hi ", "漢字 漢字", " — ", "مرحبا بك", " ok"]
+    assert is_plain("₹9,600 • naïve — “café”")
+    assert !is_plain(text)
+}

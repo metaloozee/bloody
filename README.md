@@ -23,15 +23,15 @@ Then open **Bloody** from the application menu. Opening it again brings the open
 
 ## Build and verify
 
-Use the pinned Blood toolchain alongside Codex CLI or Claude Code, Clang, Make, Python 3 and the GTK 3, GLib, SQLite and json-c development packages. On Ubuntu the packages are `clang make python3 pkg-config libgtk-3-dev libsqlite3-dev libjson-c-dev`. Use SQLite 3.38 or newer with JSON support, and a Linux display or WSLg to open the desktop. [Blood toolchain](https://github.com/anomalyco/blood#readme)
+Use the pinned Blood toolchain alongside Codex CLI or Claude Code, Clang 19 or newer, Make, Python 3 and the development packages for GLib, SQLite, json-c and Blood’s UI toolkit. On Ubuntu, besides Clang, the packages are `make python3 pkg-config curl unzip libglib2.0-dev libsqlite3-dev libjson-c-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev`. The first build downloads a pinned [wgpu-native](https://github.com/gfx-rs/wgpu-native) for x86-64 or ARM64 into `build/` and checks it. Use SQLite 3.38 or newer with JSON support. To open the desktop you need a Linux display or WSLg and a Vulkan driver, such as `mesa-vulkan-drivers`. [Blood toolchain](https://github.com/anomalyco/blood#readme)
 
 - `make check` builds both programs, runs Blood tests, checks and lints the workspace, then exercises the daemon with stand-ins for Codex CLI and Claude Code in a temporary directory.
 - After `make build`, run `python3 tests/live_codex.py --run` to verify two streamed replies and session resumption across a service restart. This sends two synthetic prompts from a temporary workspace using your signed-in ChatGPT subscription.
 - `python3 tests/live_codex.py --run --threads` checks side threads the same way. The model starts two threads, one is interrupted by a service restart, and the bot has to report on both by itself. It takes about six model turns and prints the bot’s conclusions and your remaining usage.
 - `python3 tests/live_codex.py --run --bots` has one bot ask another and report the answer, in about three model turns.
 - `python3 tests/live_claude.py --run` checks the same with your signed-in Claude Code: a resumed session, a declined file, one bot asking another and your usage. It takes about six model turns. Its sessions stay in Claude Code’s own history.
-- `make install` puts both binaries in `~/.local/bin`, adds Bloody to the application menu and starts the background service at login, so schedules run before you open the window. Both keep the PATH of the shell that ran `make install`, so run it from one where `codex` and `claude` work.
-- For local headers outside the system paths, set `CFLAGS`, `GTK_LIBS` and `SYS_LIBS` in the optional untracked `build/local.mk`.
+- `make install` puts both binaries in `~/.local/bin` and the graphics library in `~/.local/lib/bloody`, adds Bloody to the application menu and starts the background service at login, so schedules run before you open the window. Both keep the PATH of the shell that ran `make install`, so run it from one where `codex` and `claude` work.
+- For local headers outside the system paths, set `CFLAGS` and `SYS_LIBS` in the optional untracked `build/local.mk`.
 
 ## Local data
 
@@ -44,6 +44,6 @@ If upgrading from the original Linux preview, stop the old background service be
 This milestone covers one Codex account and one Claude account, with specialists the user creates and side threads that bots start, including work they hand to each other. Live browser views and other providers remain future work.
 
 - Product scope, vocabulary and target contracts. [PRD](PRD.md), [glossary](GLOSSARY.md), [domain model](docs/specs/01-domain.md)
-- Layout and visual scale. [Interface](docs/specs/08-interface.md), [ADR 0001](docs/adr/0001-conversation-first-interface.md), [ADR 0002](docs/adr/0002-bots-report-back.md), [ADR 0003](docs/adr/0003-bots-ask-each-other.md), [ADR 0004](docs/adr/0004-claude-code.md), [ADR 0005](docs/adr/0005-ended-work-leaves-a-line.md)
+- Layout and visual scale. [Interface](docs/specs/08-interface.md), [ADR 0001](docs/adr/0001-conversation-first-interface.md), [ADR 0002](docs/adr/0002-bots-report-back.md), [ADR 0003](docs/adr/0003-bots-ask-each-other.md), [ADR 0004](docs/adr/0004-claude-code.md), [ADR 0005](docs/adr/0005-ended-work-leaves-a-line.md), [ADR 0006](docs/adr/0006-native-blood-interface.md)
 - Conversation and model behavior. [Response guide](docs/specs/02-responses.md), [providers](docs/specs/03-providers.md), [notifications](docs/specs/05-notifications.md), [schedules](docs/specs/06-schedules.md), [views](docs/specs/09-views.md)
 - Local data and context. [Workspace persistence](docs/specs/04-persistence.md), [saved memory](docs/specs/07-memory.md)

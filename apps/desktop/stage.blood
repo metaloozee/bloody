@@ -1,0 +1,160 @@
+namespace desktop
+
+const OPENING: f32 = 320.0
+const CLOSING: f32 = 260.0
+
+@derive(Copy, Eq)
+struct Stage { left: f32 = 0.0, right: f32 = 0.0 }
+
+@derive(Copy)
+struct Slide { from: Stage = Stage {}, to: Stage = Stage {}, since: u64 = 0, lasts: f32 = 0.0 }
+
+@derive(Copy, Eq)
+struct Parting { side: u64 = 0, kind: Viewing = .Nothing, room: f32 = 0.0 }
+
+@derive(Copy, Eq)
+struct Sight { main: f32, main_room: f32, gap: f32, aux: f32, aux_room: f32, bots_room: f32 }
+
+fn glided(share: f32) -> f32 {
+    if share <= 0.0 { return 0.0 }
+    if share >= 1.0 { return 1.0 }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0..20 {
+        let u = (low + high) / 2.0
+        let left = 1.0 - u
+        if 3.0 * left * left * u * 0.32 + u * u * u < share { low = u } else { high = u }
+    }
+    let u = (low + high) / 2.0
+    let left = 1.0 - u
+    3.0 * left * left * u * 0.72 + 3.0 * left * u * u + u * u * u
+}
+
+fn Plan.stage(p: Plan) -> Stage { Stage { left: p.sidebar, right: if p.aux > 0.0 && !p.narrow { p.aux + DIVIDER } else { p.aux } } }
+
+fn Slide.at(m: Slide, now: u64) -> Stage {
+    let part = glided((now - m.since).to_f32() / (m.lasts * 1000000.0))
+    Stage { left: m.from.left + (m.to.left - m.from.left) * part, right: m.from.right + (m.to.right - m.from.right) * part }
+}
+
+fn State.slides(s: State) -> bool { s.slide.since > 0 }
+
+fn State.move_panes(mut s: State) -> bool {
+    let goal = s.plan().stage()
+    let before = s.stage
+    if goal != s.slide.to {
+        let grows = goal.left > s.stage.left || goal.right > s.stage.right
+        s.slide = Slide { from: s.stage, to: goal, since: if s.shifting { s.now } else { 0 }, lasts: if grows { OPENING } else { CLOSING } }
+    }
+    s.shifting = false
+    if s.slides() && s.lively() && (s.now - s.slide.since).to_f32() < s.slide.lasts * 1000000.0 {
+        let at = s.slide.at(s.now)
+        s.stage = Stage { left: std.f32.round(at.left * s.scale) / s.scale, right: std.f32.round(at.right * s.scale) / s.scale }
+    } else {
+        if s.slides() { s.touched = true }
+        s.slide.since = 0
+        s.stage = goal
+        s.parting = Parting {}
+        s.unveiling = false
+    }
+    if s.stage != before {
+        s.rearranged = true
+        s.repoint = true
+    }
+    s.stage != before
+}
+
+fn State.part(mut s: State, before: Plan, side: u64, kind: Viewing, room: f32) {
+    let after = s.plan()
+    if (before.sidebar > 0.0) == (after.sidebar > 0.0) && (before.aux > 0.0) == (after.aux > 0.0) { return }
+    s.shifting = true
+    if before.aux > 0.0 && after.aux == 0.0 { s.parting = Parting { side, kind, room } }
+    if before.aux == 0.0 && after.aux > 0.0 {
+        s.parting = Parting {}
+        s.unveiling = true
+    }
+}
+
+fn State.sight(s: State) -> Sight {
+    let p = s.plan()
+    let main = most(0.0, s.width - s.stage.left - s.stage.right)
+    let gap = least(DIVIDER, if p.narrow { least(s.stage.right, main) } else { s.stage.right })
+    let aux = most(0.0, s.stage.right - gap)
+    let aux_room = if p.aux == 0.0 { s.parting.room } else if s.unveiling { p.aux } else { aux }
+    Sight { main, main_room: if main <= 0.0 { 0.0 } else if p.narrow { s.width } else { main }, gap, aux, aux_room, bots_room: if p.narrow { s.width } else { SIDEBAR } }
+}
+
+fn State.aux_kind(s: State) -> Viewing { if s.plan().aux == 0.0 { s.parting.kind } else { s.viewer.kind } }
+
+fn State.sidebar_shows(s: State) -> bool { s.plan().sidebar > 0.0 }
+
+test "a pane's edge starts gently, never turns back and lands on its place" {
+    let before: f32 = 0.0
+    for i in 0..=100 {
+        let at = glided(i.to_f32() / 100.0)
+        assert at >= before
+        assert at - before < 0.05
+        before = at
+    }
+    assert glided(0.0) == 0.0
+    assert glided(1.0) == 1.0
+}
+
+priv fn staged(width: f32) -> State {
+    let s = State { width, notice: "", now: 1000 * MS }
+    s.w.threads.push(bots.Thread { name: "Bloody", instructions: "" })
+    let _ = s.move_panes()
+    s
+}
+
+priv fn State.turn(mut s: State, sidebar: Sidebar) {
+    let before = s.plan()
+    s.sidebar = sidebar
+    s.part(before, 0, .Nothing, 0.0)
+    let _ = s.move_panes()
+}
+
+test "the conversation takes up exactly what the sidebar gives up, all the way" {
+    let s = staged(1000.0)
+    s.turn(.Closed)
+    let widest = s.sight().main
+    assert widest == 760.0
+    for _ in 0..12 {
+        s.now += 16 * MS
+        let _ = s.move_panes()
+        assert s.stage.left + s.sight().main == 1000.0
+        assert s.sight().main >= widest
+        widest = s.sight().main
+    }
+    s.now += 100 * MS
+    let _ = s.move_panes()
+    assert s.sight().main == 1000.0
+    assert !s.slides()
+}
+
+test "a sidebar turned around halfway goes on from where it is" {
+    let s = staged(1000.0)
+    s.turn(.Closed)
+    s.now += 60 * MS
+    let _ = s.move_panes()
+    let halfway = s.stage.left
+    assert halfway > 0.0 && halfway < 240.0
+    s.turn(.Open)
+    assert s.stage.left == halfway
+    s.now += 16 * MS
+    let _ = s.move_panes()
+    assert s.stage.left >= halfway
+}
+
+test "the keyboard and a resized window move the panes at once" {
+    let s = staged(1000.0)
+    s.keys = true
+    s.turn(.Closed)
+    assert s.stage.left == 0.0
+    s.keys = false
+    s.turn(.Open)
+    s.width = 900.0
+    s.sidebar = .Closed
+    let _ = s.move_panes()
+    assert s.stage.left == 0.0
+}

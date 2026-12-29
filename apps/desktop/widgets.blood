@@ -1,0 +1,428 @@
+namespace desktop
+
+const ROUND: f32 = 8.0
+const ROUNDER: f32 = 12.0
+const CONTROL: f32 = 32.0
+
+fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom, specified: true } }
+
+fn pt(size: f32) -> ui.Sizing { ui.Sizing.Fixed { pt: size } }
+
+fn typeface(t: Face) -> ui.Font { ui.Font { line_height: t.line(), ..t.font() } }
+
+fn ink(t: Face, color: ui.Color) -> ui.Style { ui.Style { font: typeface(t), color: .Some(color) } }
+
+fn say(mut v: ui.View<Msg>, key: str, text: str, t: Face, color: ui.Color) {
+    let look = v.style(ink(t, color))
+    runs(mut v, key, text, t, look, color)
+}
+
+fn State.picture(s: State, id: ui.Id, face: u64, size: u64) -> ui.ImageId {
+    for l in s.live { if l.id == id && !l.image.is_none() { return l.image } }
+    s.faces.lookup(face * 1000 + size) ?? ui.ImageId.none()
+}
+
+fn portrait(mut v: ui.View<Msg>, s: State, id: ui.Id, face: u64, size: u64) {
+    let side = size.to_f32()
+    v.image("imp", ui.Size { w: side, h: side }, s.picture(id, face, size))
+}
+
+fn glyph(mut v: ui.View<Msg>, s: State, icon: Icon, tone: Tone) {
+    v.image("icon", ui.Size { w: ICON_SIZE, h: ICON_SIZE }, s.icons.image(icon, tone))
+}
+
+@derive(Copy, Eq)
+enum Skin { Plain, Primary, Chosen, Card, Raised, RaisedPrimary }
+
+fn State.skin(s: State, id: ui.Id, skin: Skin, live: bool) -> ui.Style {
+    let c = s.colors
+    let focused = live && !s.ring.is_none() && id == s.ring
+    let chosen = mix(c.surface, c.ink, 0.12)
+    let base = ui.Style { radius: ROUND }
+    let dressed = match skin {
+        .Plain => if live { ui.Style { hover_bg: .Some(c.surface), pressed_bg: .Some(chosen), ..base } } else { base }
+        .Chosen => ui.Style { bg: .Some(chosen), hover_bg: .Some(chosen), pressed_bg: .Some(chosen), ..base }
+        .Card => ui.Style { border_w: 1.0, border: .Some(c.surface), hover_bg: .Some(c.surface), pressed_bg: .Some(chosen), ..base }
+        .Raised => if live { ui.Style { hover_bg: .Some(c.ground), pressed_bg: .Some(mix(c.ground, c.ink, 0.12)), ..base } } else { base }
+        .Primary | .RaisedPrimary => if live { ui.Style { bg: .Some(c.ink), hover_bg: .Some(c.ink), pressed_bg: .Some(mix(c.ink, c.ground, 0.2)), ..base } } else { base }
+    }
+    let idle = dressed.bg ?? ui.Color.clear()
+    let steady: Option<ui.Color> = if live && s.pressed == id { dressed.pressed_bg } else if live && s.hovered == id { .Some(dressed.hover_bg ?? idle) } else { .Some(idle) }
+    if focused && skin != .Primary && skin != .RaisedPrimary {
+        ui.Style { border_w: 2.0, border: .Some(c.ink), hover_border: .Some(c.ink), pressed_border: .Some(c.ink), pressed_bg: steady, ..dressed }
+    } else { ui.Style { pressed_bg: steady, ..dressed } }
+}
+
+fn ring_inside(mut v: ui.View<Msg>, s: State, id: ui.Id) {
+    if s.ring.is_none() || id != s.ring { return }
+    let line = v.style(ui.Style { radius: ROUND - 2.0, border_w: 2.0, border: .Some(s.colors.ground) })
+    v.col("inset", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(2.0) }) { mut v => v.rect("line", ui.Box { w: .Fill, h: .Fill, style: line }) }
+}
+
+fn button(mut v: ui.View<Msg>, s: State, key: str, label: str, skin: Skin, live: bool, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let look = v.style(s.skin(id, skin, live))
+    let primary = skin == .Primary || skin == .RaisedPrimary
+    let color = if !live { s.colors.muted } else if primary { s.colors.ground } else { s.colors.ink }
+    v.stack(key, ui.Box { w: .Hug, h: pt(CONTROL), style: look, align: .Center }) { mut v =>
+        if primary { ring_inside(mut v, s, id) }
+        v.row("label", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => say(mut v, "words", label, .Body, color) }
+    }
+    if live { v.on_click(move msg) }
+}
+
+fn icon_button(mut v: ui.View<Msg>, s: State, key: str, name: str, icon: Icon, skin: Skin, live: bool, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let look = v.style(s.skin(id, skin, live))
+    let primary = skin == .Primary
+    let tone: Tone = if !live { .Muted } else if primary { .Ground } else { .Ink }
+    v.stack(key, ui.Box { w: pt(CONTROL), h: pt(CONTROL), style: look }) { mut v =>
+        if primary { ring_inside(mut v, s, id) }
+        v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let shrunk = v.style(ui.Style { scale: if live && s.pressed == id { 0.9 } else { 1.0 }, animate: s.desktop_moves })
+            v.image_styled("icon", ui.Size { w: ICON_SIZE, h: ICON_SIZE }, s.icons.image(icon, tone), shrunk)
+        }
+    }
+    v.describe(0u8, name)
+    if live { v.on_click(move msg) }
+}
+
+fn count(mut v: ui.View<Msg>, s: State, n: u64) {
+    if n == 0 { return }
+    let look = v.style(ui.Style { bg: .Some(s.colors.accent), radius: ROUND })
+    v.row("count", ui.Box { w: .Hug, h: pt(16.0), min_w: 20.0, pad: ui.Insets.xy(4.0, 0.0), justify: .Center, align: .Center, style: look }) { mut v =>
+        say(mut v, "n", if n > 99 { "99+" } else { "${n}" }, .Small, s.colors.on_accent)
+    }
+}
+
+fn with_imp(mut v: ui.View<Msg>, s: State, id: ui.Id, face: u64, size: u64, left: f32, top: f32, move msg: Msg) {
+    let side = size.to_f32()
+    v.on_input({ move e =>
+        let x = (e.x - left) / side - 0.5
+        let y = (e.y - top) / side - 0.5
+        let inside = face > 0 && x > -0.5 && x < 0.5 && y > -0.5 && y < 0.5
+        let at = s.live_at(id)
+        let held = at < s.live.len() && s.live[at].portrait.grabbed
+        let hovering = at < s.live.len() && s.live[at].portrait.hovering
+        match e.kind {
+            .Move => if held { ui.Reply<Msg>.Send(.Portrait { id, face, size, touch: .Pull { x, y } }) } else if inside {
+                .Send(.Portrait { id, face, size, touch: .Hover { x, y } })
+            } else if hovering { .Send(.Portrait { id, face, size, touch: .Leave }) } else { .Pass }
+            .Down { button, .. } => if button != .Left { .Pass } else if inside { .Send(.Portrait { id, face, size, touch: .Grab { x, y } }) } else { .Take }
+            .Up { .. } => if held && s.live[at].pulled { .Send(.Portrait { id, face, size, touch: .Release }) } else if e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h {
+                .Send(msg.clone())
+            } else if held { .Send(.Portrait { id, face, size, touch: .Release }) } else { .Take }
+            .Cancel | .Leave => if held || hovering { .Send(.Portrait { id, face, size, touch: .Leave }) } else { .Pass }
+            .Key { key, repeat } => if !repeat && (key is .Enter || key is .Space) { .Send(msg.clone()) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+const SPARE: f32 = 12.0
+
+fn paragraph(mut v: ui.View<Msg>, key: str, text: str, rows: Vec<Row>, first: u64, end: u64, t: Face, color: ui.Color, from: u64, to: u64, picked_ink: ui.Color, picked_bg: ui.Color) {
+    let plain_look = v.style(ink(t, color))
+    let picked_look = v.style(ink(t, picked_ink))
+    let behind = v.style(ui.Style { bg: .Some(picked_bg) })
+    v.col(key, ui.Box { w: .Hug }) { mut v =>
+        for i in first..end {
+            let row = rows[i]
+            let a = if from > row.from { from } else { row.from }
+            let b = if to < row.to { to } else { row.to }
+            if a < b {
+                v.row_ix(i, ui.Box { w: pt(row.width + SPARE), h: pt(t.line()) }) { mut v =>
+                    if a > row.from { runs(mut v, "before", text[row.from..a], t, plain_look, color) }
+                    v.row("behind", ui.Box { w: .Hug, h: .Fill, style: behind }) { mut v => runs(mut v, "picked", text[a..b], t, picked_look, picked_ink) }
+                    if b < row.to { runs(mut v, "after", text[b..row.to], t, plain_look, color) }
+                }
+            } else {
+                v.row_ix(i, ui.Box { w: .Hug, h: pt(t.line()) }) { mut v => if row.width > 0.0 { runs(mut v, "all", text[row.from..row.to].trim_end(), t, plain_look, color) } }
+            }
+        }
+    }
+}
+
+fn State.picked_in(s: State, area: Area, item: u64) -> (u64, u64) {
+    let p = s.picked
+    if p.area != area || p.item != item { (0, 0) } else if p.from < p.to { (p.from, p.to) } else { (p.to, p.from) }
+}
+
+fn State.area_text(s: State, area: Area, item: u64) -> str {
+    match area {
+        .Talk(side) => {
+            let t = s.talks[if side { 1u64 } else { 0u64 }]
+            if item < t.items.len() { t.items[item].text.clone() } else { "" }
+        }
+        .Activity => if item < s.marks.len() { s.marks[item].text.clone() } else { "" }
+        .Viewer => match s.viewer.content {
+            .Text { text, .. } => text.clone()
+            .Note(text) => text.clone()
+            _ => ""
+        }
+        .Action(side) => s.w.threads[s.index_of(side)].action.clone()
+        .Upper => if s.top() is .Some(.Schedule(id)) && id > 0 { s.w.threads[s.selected].schedules[id - 1].task.clone() } else { "" }
+        _ => ""
+    }
+}
+
+fn State.face_hit(s: State, area: Area, x: f32, raw_y: f32) -> Option<(u64, f32, f32)> {
+    let .Talk(side) = area else { return .None }
+    let t = s.talks[if side { 1u64 } else { 0u64 }]
+    let track = s.tracks[area.slot()]
+    let left = most(MARGIN, std.f32.floor((s.room(side) - t.width) / 2.0))
+    let y = raw_y + track.offset - most(0.0, track.view - t.height)
+    for i in 0..t.items.len() {
+        let item = t.items[i]
+        if item.speaks && x >= left && x < left + FACE && y >= item.y && y < item.y + FACE { return .Some((i, (x - left) / FACE - 0.5, (y - item.y) / FACE - 0.5)) }
+    }
+    .None
+}
+
+fn State.face_touch(s: State, area: Area, i: u64, move touch: Touch) -> Msg {
+    let .Talk(side) = area else { return .Nothing }
+    .Portrait { id: area.id().child("face").index(i), face: s.face_of(s.talks[if side { 1u64 } else { 0u64 }].items[i].author - 1), size: 32, touch: move touch }
+}
+
+fn State.face_under(s: State, area: Area) -> Option<(u64, bool)> {
+    let .Talk(side) = area else { return .None }
+    let n = s.talks[if side { 1u64 } else { 0u64 }].items.len()
+    for l in s.live {
+        if !l.portrait.hovering && !l.portrait.grabbed { continue }
+        for i in 0..n { if area.id().child("face").index(i) == l.id { return .Some((i, l.portrait.grabbed)) } }
+    }
+    .None
+}
+
+fn State.live_center(s: State, area: Area, i: u64) -> (f32, f32) {
+    let .Talk(side) = area else { return (0.0, 0.0) }
+    let t = s.talks[if side { 1u64 } else { 0u64 }]
+    let track = s.tracks[area.slot()]
+    (most(MARGIN, std.f32.floor((s.room(side) - t.width) / 2.0)) + FACE / 2.0, t.items[i].y + most(0.0, track.view - t.height) - track.offset + FACE / 2.0)
+}
+
+fn State.area_hit(s: State, area: Area, x: f32, raw_y: f32) -> Option<(u64, u64)> {
+    let track = s.tracks[area.slot()]
+    let y = raw_y + track.offset
+    match area {
+        .Talk(side) => {
+            let t = s.talks[if side { 1u64 } else { 0u64 }]
+            let left = most(MARGIN, std.f32.floor((s.room(side) - t.width) / 2.0))
+            let up = most(0.0, track.view - t.height)
+            for i in 0..t.items.len() {
+                let item = t.items[i]
+                if y < item.y + up || y >= item.y + item.h + up || x < left + item.x || x >= left + item.x + item.w { continue }
+                if item.shape is .Bubble(_) { return .Some((i, s.ruler.at_point(item.text, item.rows, x - left - item.x - 12.0, y - up - item.y - 8.0, .Large))) }
+                if item.shape is .Note { return .Some((i, s.ruler.at_point(item.text, item.rows, x - left - item.x, y - up - item.y - 4.0, .Body))) }
+            }
+            .None
+        }
+        .Activity => {
+            for i in 0..s.marks.len() {
+                let m = s.marks[i]
+                if y < m.y || y >= m.y + m.h { continue }
+                if m.entry is .Under { typed } { return .Some((i, s.ruler.at_point(m.text, m.rows, x - UNDER_LEFT, y - m.y - 8.0, if typed { .Mono } else { .Body }))) }
+            }
+            .None
+        }
+        .Viewer => match s.viewer.content {
+            .Text { text, rows, .. } => .Some((0u64, s.ruler.at_point(text, rows, x - 16.0, y - 8.0, .Mono)))
+            _ => .None
+        }
+        .Action(side) => {
+            let text = s.w.threads[s.index_of(side)].action
+            .Some((0u64, s.ruler.at_point(text, s.ruler.wrap(text, column_width(s.room(side)) - 24.0, .Mono), x, y, .Mono)))
+        }
+        .Upper => {
+            let text = s.area_text(area, 0)
+            if text.is_empty() { .None } else { .Some((0u64, s.ruler.at_point(text, s.ruler.wrap(text, s.card_width() - 32.0, .Body), x - 8.0, y - 4.0, .Body))) }
+        }
+        _ => .None
+    }
+}
+
+const UNDER_LEFT: f32 = 65.0
+
+fn State.room(s: State, side: bool) -> f32 { if side { s.sight().aux_room } else { s.sight().main_room } }
+
+fn State.card_width(s: State) -> f32 { least(400.0, s.width - 32.0) }
+
+fn open_area(mut v: ui.View<Msg>, s: State, key: str, area: Area, h: ui.Sizing, max_h: f32) -> (ui.Group, ui.Group, ui.Group) {
+    let id = v.scope_id().child(key)
+    let look = v.style(if id == s.ring { ui.Style { radius: ROUND, border_w: 2.0, border: .Some(s.colors.ink) } } else { ui.Style {} })
+    let outer = v.open_stack(key, ui.Box { w: .Fill, h, max_h, style: look })
+    let offset = std.f32.round(s.tracks[area.slot()].offset * s.scale) / s.scale
+    let list = v.open_list("view", ui.Box { w: .Fill, h, max_h }, ui.ListAt { first: 0, end: 1, anchor: 0, top: -offset, sticky: .None, count: 1 })
+    let all = v.open_col("all", ui.Box { w: .Fill })
+    (move outer, move list, move all)
+}
+
+fn close_area(mut v: ui.View<Msg>, s: State, area: Area, move groups: (ui.Group, ui.Group, ui.Group)) {
+    let (outer, list, all) = move groups
+    v.end(move all)
+    v.end(move list)
+    let t = s.tracks[area.slot()]
+    let hovered = v.hover_within(area.id()) || t.since > 0
+    if hovered && t.overflows() {
+        let tall = most(24.0, (t.view - 8.0) * t.view / t.content)
+        let down = 4.0 + (t.view - 8.0 - tall) * least(1.0, t.offset / (t.content - t.view))
+        let look = v.style(ui.Style { bg: .Some(s.colors.muted), radius: 2.0, opacity: 0.6 })
+        v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: insets(0.0, down, 2.0, 0.0) }) { mut v => v.rect("thumb", ui.Box { w: pt(4.0), h: pt(tall), style: look }) }
+    }
+    v.end(move outer)
+    v.on_input({ move e =>
+        match e.kind {
+            .Wheel { dy, precise, .. } => if t.overflows() { ui.Reply<Msg>.Send(.Wheel { area, by: dy, precise }) } else { .Pass }
+            .Down { button, clicks } => if button != .Left { .Pass } else if s.face_hit(area, e.x, e.y) is .Some((i, x, y)) {
+                .Send(s.face_touch(area, i, .Grab { x, y }))
+            } else {
+                match s.area_hit(area, e.x, e.y) {
+                    .Some((item, at)) => {
+                        let text = s.area_text(area, item)
+                        if clicks == 2 {
+                            let (a, b) = ui.edit_run(text, 0, text.len(), at)
+                            .Send(.Pick { area, item, from: a, to: b })
+                        } else if clicks > 2 { .Send(.Pick { area, item, from: 0, to: text.len() }) } else {
+                            .Send(.Pick { area, item, from: if e.mods.shift && s.picked.area == area && s.picked.item == item { s.picked.from } else { at }, to: at })
+                        }
+                    }
+                    .None => if s.picked.from != s.picked.to { .Send(.Pick { area, item: 0, from: 0, to: 0 }) } else { .Pass }
+                }
+            }
+            .Move => if s.picked.held && s.picked.area == area {
+                let text = s.area_text(area, s.picked.item)
+                let to = match s.area_hit(area, e.x, e.y) {
+                    .Some((item, at)) => if item == s.picked.item { at } else if item < s.picked.item { 0u64 } else { text.len() }
+                    .None => s.picked.to
+                }
+                if to == s.picked.to { .Take } else { .Send(.Pick { area, item: s.picked.item, from: s.picked.from, to }) }
+            } else if s.face_under(area) is .Some((i, held)) {
+                match s.face_hit(area, e.x, e.y) {
+                    .Some((j, x, y)) => .Send(s.face_touch(area, i, if held { .Pull { x, y } } else if i == j { .Hover { x, y } } else { .Leave }))
+                    .None => if held { .Send(s.face_touch(area, i, .Pull { x: (e.x - s.live_center(area, i).0) / FACE, y: (e.y - s.live_center(area, i).1) / FACE })) } else { .Send(s.face_touch(area, i, .Leave)) }
+                }
+            } else if s.face_hit(area, e.x, e.y) is .Some((i, x, y)) { .Send(s.face_touch(area, i, .Hover { x, y })) } else {
+                let over = s.area_hit(area, e.x, e.y) is .Some(_)
+                if over != s.over_text { .Send(.OverText(over)) } else { .Pass }
+            }
+            .Up { .. } | .Cancel => if s.face_under(area) is .Some((i, _)) { .Send(s.face_touch(area, i, .Release)) } else { .Send(.LetGo) }
+            .Leave => if s.face_under(area) is .Some((i, _)) { .Send(s.face_touch(area, i, .Leave)) } else if s.over_text { .Send(.OverText(false)) } else { .Pass }
+            .Key { key, .. } => match key {
+                .Up => .Send(.Nudge { area, by: -40.0 })
+                .Down => .Send(.Nudge { area, by: 40.0 })
+                .PageUp => .Send(.Nudge { area, by: -t.view * 0.9 })
+                .PageDown | .Space => .Send(.Nudge { area, by: t.view * 0.9 })
+                .Home => .Send(.Nudge { area, by: -t.content })
+                .End => .Send(.Nudge { area, by: t.content })
+                _ => {
+                    let text = s.area_text(area, s.picked.item)
+                    let (a, b) = s.picked_in(area, s.picked.item)
+                    match ui.edit_key(key, e.mods) {
+                        .Copy => if a < b && b <= text.len() { .Send(.Copy(text[a..b].clone())) } else { .Pass }
+                        .SelectAll => .Send(.Pick { area, item: s.picked.item, from: 0, to: text.len() })
+                        _ => .Pass
+                    }
+                }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+fn Field.face(field: Field) -> Face { if field is .Composer(_) { .Large } else { .Body } }
+
+@derive(Copy)
+struct FieldLook { left: f32, top: f32, right: f32, bottom: f32, least: f32, tallest: f32, bg: Option<ui.Color>, face: Face }
+
+fn field(mut v: ui.View<Msg>, s: State, key: str, field: Field, placeholder: str, look: FieldLook) {
+    let id = v.scope_id().child(key)
+    let e: Edit = s.edit(field).to_owned()
+    let t = look.face
+    let line = t.line()
+    let all = e.rows.len().to_f32() * line
+    let view = most(look.least - look.top - look.bottom, least(all, look.tallest - look.top - look.bottom))
+    let ringed = id == s.ring && !(field is .Composer(_))
+    let border: Option<ui.Color> = if ringed { .Some(s.colors.ink) } else { .None }
+    let shell = v.style(ui.Style { bg: look.bg, radius: ROUND, border_w: if ringed { 2.0 } else { 0.0 }, border })
+    let focused = s.focus == id && s.focused
+    let (a, b) = e.range()
+    v.stack(key, ui.Box { w: .Fill, h: pt(view + look.top + look.bottom), style: shell, pad: insets(look.left, look.top, look.right, look.bottom) }) { mut v =>
+        if e.text.is_empty() { say(mut v, "placeholder", s.ruler.elide(placeholder, e.width, t), t, s.colors.muted) }
+        let first = (e.scroll / line).to_u64()
+        let end = least((first + (view / line).to_u64() + 2).to_f32(), e.rows.len().to_f32()).to_u64()
+        v.list("text", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first: 0, end: 1, anchor: 0, top: first.to_f32() * line - e.scroll, sticky: .None, count: 1 }) { mut v =>
+            if focused && a == b && !e.rows.is_empty() {
+                let at = row_at(e.rows, e.caret)
+                let row = e.rows[at]
+                v.stack("lines", ui.Box { w: .Fill }) { mut v =>
+                    paragraph(mut v, "words", e.text, e.rows, first, end, t, s.colors.ink, 0, 0, s.colors.ground, s.colors.ink)
+                    if s.caret_on && at >= first && at < end {
+                        let x = if e.caret > row.from { width_before(mut v, e.text[row.from..e.caret], t) } else { 0.0 }
+                        let ink = v.style(ui.Style { bg: .Some(s.colors.ink) })
+                        v.row("caret", ui.Box { w: .Fill, pad: insets(x, (at - first).to_f32() * line + 1.0, 0.0, 0.0) }) { mut v => v.rect("line", ui.Box { w: pt(1.0), h: pt(line - 2.0), style: ink }) }
+                    }
+                }
+            } else { paragraph(mut v, "words", e.text, e.rows, first, end, t, s.colors.ink, a, b, s.colors.ground, s.colors.ink) }
+        }
+        if all > view + 0.5 {
+            let tall = most(16.0, view * view / all)
+            let thumb = v.style(ui.Style { bg: .Some(s.colors.muted), radius: 2.0, opacity: 0.6 })
+            v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: insets(0.0, (view - tall) * e.scroll / (all - view), 0.0, 0.0) }) { mut v => v.rect("thumb", ui.Box { w: pt(4.0), h: pt(tall), style: thumb }) }
+        }
+    }
+    v.on_input({ move ev =>
+        let hit = s.ruler.at_point(e.text, e.rows, ev.x - look.left, ev.y - look.top + e.scroll, t)
+        match ev.kind {
+            .Wheel { dy, .. } => if all > view + 0.5 { ui.Reply<Msg>.Send(.Edited { field, change: .Scroll(dy) }) } else { .Pass }
+            .Down { button, clicks } => if button != .Left { .Pass } else if clicks == 2 {
+                let (from, to) = ui.edit_run(e.text, 0, e.text.len(), hit)
+                .Send(.Edited { field, change: .Select { from, to } })
+            } else if clicks > 2 { .Send(.Edited { field, change: .Select { from: 0, to: e.text.len() } }) } else {
+                .Send(.Grasp { field, at: hit, extend: ev.mods.shift })
+            }
+            .Move => if s.held != .Words(field) { .Pass } else if hit == e.caret { .Take } else { .Send(.Edited { field, change: .Place { at: hit, extend: true, goal: .None } }) }
+            .Up { .. } | .Cancel => .Send(.Hold(.Nothing))
+            .Text { text } => .Send(.Edited { field, change: .Insert(text) })
+            .Key { key: pressed, .. } => field_key(s, field, e, pressed, ev.mods)
+            _ => .Pass
+        }
+    })
+}
+
+fn field_key(s: State, field: Field, e: Edit, key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
+    let t = field.face()
+    match key {
+        .Enter => {
+            if field == .Name { return .Send(.Agree) }
+            if field is .Composer(index) {
+                if !mods.shift && !mods.cmd && !mods.ctrl && !mods.opt { return if s.w.threads[index].busy { .Take } else { .Send(.Compose(index)) } }
+            }
+            .Send(.Edited { field, change: .Insert("\n") })
+        }
+        .Space => if mods.cmd || mods.ctrl { .Pass } else { .Send(.Edited { field, change: .Insert(" ") }) }
+        .Up | .Down | .PageUp | .PageDown => {
+            if e.rows.is_empty() || mods.cmd || mods.ctrl { return .Pass }
+            let at = row_at(e.rows, e.caret)
+            let x: f32 = e.goal ?? s.ruler.reach(e.text, e.rows[at].from, e.caret, t)
+            let leap: u64 = if key is .PageUp || key is .PageDown { 5 } else { 1 }
+            let up = key is .Up || key is .PageUp
+            if up && at == 0 { return .Send(.Edited { field, change: .Place { at: 0, extend: mods.shift, goal: .Some(x) } }) }
+            let last = e.rows.len() - 1
+            if !up && at == last { return .Send(.Edited { field, change: .Place { at: e.text.len(), extend: mods.shift, goal: .Some(x) } }) }
+            let to = if up { if at > leap { at - leap } else { 0 } } else if at + leap < last { at + leap } else { last }
+            .Send(.Edited { field, change: .Place { at: s.ruler.at_x(e.text, e.rows[to], x, t), extend: mods.shift, goal: .Some(x) } })
+        }
+        .Tab | .Escape => .Pass
+        _ => match ui.edit_key(key, mods) {
+            .Move { unit, right, extend } => .Send(.Edited { field, change: .Step { unit, right, extend } })
+            .Delete { unit, right } => .Send(.Edited { field, change: .Erase { unit, right } })
+            .SelectAll => .Send(.Edited { field, change: .Select { from: 0, to: e.text.len() } })
+            .Copy => if e.from != e.caret { .Send(.Copy(e.selected())) } else { .Take }
+            .Cut => .Send(.Cut(field))
+            .Paste => .Send(.Paste(field))
+            .Undo => .Send(.Edited { field, change: .Undo })
+            .Redo => .Send(.Edited { field, change: .Redo })
+            .Pass => .Pass
+        }
+    }
+}

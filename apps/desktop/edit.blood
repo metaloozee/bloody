@@ -1,0 +1,171 @@
+namespace desktop
+
+@derive(Eq)
+struct Past { text: str, caret: u64, from: u64 }
+
+struct Edit {
+    text: str = ""
+    caret: u64 = 0
+    from: u64 = 0
+    goal: Option<f32> = .None
+    past: Vec<Past> = []
+    future: Vec<Past> = []
+    typing: bool = false
+    limit: u64 = 0
+    rows: Vec<Row> = []
+    width: f32 = 0.0
+    scroll: f32 = 0.0
+    fitted: bool = false
+}
+
+enum Change {
+    Insert(str)
+    Place { at: u64, extend: bool, goal: Option<f32> }
+    Select { from: u64, to: u64 }
+    Step { unit: ui.CaretUnit, right: bool, extend: bool }
+    Erase { unit: ui.CaretUnit, right: bool }
+    Scroll(f32)
+    Undo
+    Redo
+}
+
+const UNDO_STEPS: u64 = 200
+
+priv fn Edit.holding(text: str) -> Edit { Edit { text: text.clone(), caret: text.len(), from: text.len() } }
+
+fn Edit.range(e: Edit) -> (u64, u64) { if e.from < e.caret { (e.from, e.caret) } else { (e.caret, e.from) } }
+
+fn Edit.selected(e: Edit) -> str {
+    let (a, b) = e.range()
+    e.text[a..b].clone()
+}
+
+fn Edit.set(mut e: Edit, text: str) {
+    e.text = text.clone()
+    e.caret = text.len()
+    e.from = text.len()
+    e.past.clear()
+    e.future.clear()
+    e.typing = false
+    e.fitted = false
+}
+
+fn Edit.keep(mut e: Edit, typing: bool) {
+    e.future.clear()
+    if typing && e.typing { return }
+    e.typing = typing
+    if e.past.len() == UNDO_STEPS { e.past.drop_front(1) }
+    e.past.push(Past { text: e.text.clone(), caret: e.caret, from: e.from })
+}
+
+fn Edit.replace(mut e: Edit, a: u64, b: u64, text: str) {
+    e.text = "${e.text[0..a]}${text}${e.text[b..e.text.len()]}"
+    e.caret = a + text.len()
+    e.from = e.caret
+    e.goal = .None
+    e.fitted = false
+}
+
+fn Edit.restore(mut e: Edit, p: Past) {
+    e.text = p.text.clone()
+    e.caret = p.caret
+    e.from = p.from
+    e.goal = .None
+    e.typing = false
+    e.fitted = false
+}
+
+fn Edit.step(e: Edit, unit: ui.CaretUnit, right: bool) -> u64 {
+    if unit is .Line && !e.rows.is_empty() {
+        let row = e.rows[row_at(e.rows, e.caret)]
+        if !right { return row.from }
+        let end = row.to
+        let bytes: [u8] = e.text
+        return if end < bytes.len && bytes[end] != '\n' && end > row.from { ui.prev_utf8_cluster(bytes, row.from, end) } else { end }
+    }
+    ui.edit_step(e.text, 0, e.text.len(), e.caret, right, unit)
+}
+fn Edit.apply(mut e: Edit, change: Change) -> bool {
+    let (a, b) = e.range()
+    match change {
+        .Insert(raw) => {
+            let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+            let kept = e.text.len() - (b - a)
+            if e.limit > 0 && kept + text.len() > e.limit {
+                text = text[0..text.floor_char_boundary(e.limit - (if kept < e.limit { kept } else { e.limit }))].clone()
+            }
+            if text.is_empty() && a == b { return false }
+            e.keep(a == b && text.len() <= 4 && text != " " && text != "\n")
+            e.replace(a, b, text)
+            true
+        }
+        .Place { at, extend, goal } => {
+            e.typing = false
+            e.caret = if at < e.text.len() { at } else { e.text.len() }
+            if !extend { e.from = e.caret }
+            e.goal = goal
+            false
+        }
+        .Select { from, to } => {
+            e.typing = false
+            e.from = from
+            e.caret = to
+            e.goal = .None
+            false
+        }
+        .Step { unit, right, extend } => {
+            e.typing = false
+            e.goal = .None
+            e.caret = if a != b && !extend && unit is .Grapheme { if right { b } else { a } } else { e.step(unit, right) }
+            if !extend { e.from = e.caret }
+            false
+        }
+        .Erase { unit, right } => {
+            let other = if a != b { b } else { e.step(unit, right) }
+            let from = if a != b { a } else { e.caret }
+            if other == from { return false }
+            e.keep(false)
+            if from < other { e.replace(from, other, "") } else { e.replace(other, from, "") }
+            true
+        }
+        .Scroll(by) => {
+            e.scroll += by
+            false
+        }
+        .Undo => {
+            let p = e.past.pop() ?? { return false }
+            e.future.push(Past { text: e.text.clone(), caret: e.caret, from: e.from })
+            e.restore(p)
+            true
+        }
+        .Redo => {
+            let p = e.future.pop() ?? { return false }
+            e.past.push(Past { text: e.text.clone(), caret: e.caret, from: e.from })
+            e.restore(p)
+            true
+        }
+    }
+}
+
+test "typing replaces the selection and one undo takes a run of typing back" {
+    let e = Edit.holding("hello world")
+    e.apply(.Select { from: 6, to: 11 })
+    e.apply(.Insert("t"))
+    e.apply(.Insert("h"))
+    e.apply(.Insert("e"))
+    assert e.text == "hello the"
+    e.apply(.Undo)
+    e.apply(.Undo)
+    assert e.text == "hello world"
+    assert e.selected() == "world"
+    e.apply(.Redo)
+    assert e.caret == 7
+}
+
+test "an edit never grows past its limit or splits a letter" {
+    let e = Edit { limit: 5 }
+    e.apply(.Insert("abcéé"))
+    assert e.text == "abcé"
+    e.apply(.Erase { unit: .Grapheme, right: false })
+    assert e.text == "abc"
+}

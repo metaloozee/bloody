@@ -1,0 +1,264 @@
+namespace desktop
+
+@derive(Copy, Eq)
+struct Row { from: u64, to: u64, width: f32 }
+
+struct Ruler {
+    widths: Vec<f32> = []
+    rare: Map<u64, f32> = Map.new<u64, f32>()
+    kerns: Vec<f32> = []
+}
+
+const FACES: [Face; 6] = [.Body, .Strong, .Large, .Heading, .Small, .Mono]
+const TAB: f32 = 8.0
+const UNMET: f32 = 1000.0
+const PAIRS: u64 = 16384
+const KERNED_AT: f32 = 16.0
+
+fn is_wide(c: u32) -> bool { c >= 0x2e80 }
+
+fn step_of(first: u8) -> u64 {
+    if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+}
+
+fn Ruler.learn(mut r: Ruler, measure: |str, Face| -> f32) {
+    r.widths.clear()
+    r.rare.clear()
+    r.kerns = Vec.filled<f32>(2 * PAIRS, UNMET)
+    for t in FACES {
+        for c in 0..128u64 {
+            r.widths.push(if c < 32 { 0.0 } else { measure(std.text.from_scalar(c.to_u32()), t) })
+        }
+        r.widths[t.slot() * 128 + 9] = TAB * r.widths[t.slot() * 128 + 32]
+    }
+}
+
+fn rare_key(c: u32, t: Face) -> u64 { t.slot() * 0x100000000 + c.to_u64() }
+
+fn Ruler.meet(mut r: Ruler, text: str, measure: |str, Face| -> f32) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len {
+        if bytes[at] >= 128 {
+            let c = text.scalar_at(at)
+            if !r.rare.contains(rare_key(c, .Body)) {
+                for t in FACES { r.rare.insert(rare_key(c, t), measure(std.text.from_scalar(c), t)) }
+            }
+        }
+        if at + 1 < bytes.len && bytes[at] > 32 && bytes[at] < 128 && bytes[at + 1] > 32 && bytes[at + 1] < 128 { r.meet_pair(bytes[at].to_u64(), bytes[at + 1].to_u64(), measure) }
+        at += step_of(bytes[at])
+    }
+}
+
+fn Ruler.meet_pair(mut r: Ruler, a: u64, b: u64, measure: |str, Face| -> f32) {
+    let at = a * 128 + b
+    if r.kerns.is_empty() || r.kerns[at] != UNMET { return }
+    let pair = "${std.text.from_scalar(a.to_u32())}${std.text.from_scalar(b.to_u32())}"
+    r.kerns[at] = measure(pair, .Large) - r.advance(a.to_u32(), .Large) - r.advance(b.to_u32(), .Large)
+    r.kerns[PAIRS + at] = measure(pair, .Heading) - r.advance(a.to_u32(), .Heading) - r.advance(b.to_u32(), .Heading)
+}
+
+fn Ruler.kern(r: Ruler, bytes: [u8], at: u64, t: Face) -> f32 {
+    if t == .Mono || r.kerns.is_empty() || bytes[at] >= 128 || bytes[at - 1] >= 128 { return 0.0 }
+    let pair = bytes[at - 1].to_u64() * 128 + bytes[at].to_u64()
+    let kern = r.kerns[if t.slant() == SEMIBOLD { PAIRS + pair } else { pair }]
+    if kern == UNMET { 0.0 } else { kern * t.size() / KERNED_AT }
+}
+
+fn Ruler.advance(r: Ruler, c: u32, t: Face) -> f32 {
+    if c < 128 {
+        if r.widths.is_empty() { t.size() * 0.5 } else { r.widths[t.slot() * 128 + c.to_u64()] }
+    } else {
+        r.rare.lookup(rare_key(c, t)) ?? (if is_wide(c) { t.size() } else { t.size() * 0.6 })
+    }
+}
+
+fn Ruler.reach(r: Ruler, text: str, from: u64, to: u64, t: Face) -> f32 {
+    let bytes: [u8] = text
+    let sum: f32 = 0.0
+    let at = from
+    while at < to {
+        sum += r.advance(text.scalar_at(at), t)
+        if at > from { sum += r.kern(bytes, at, t) }
+        at += step_of(bytes[at])
+    }
+    sum
+}
+
+fn Ruler.step(r: Ruler, text: str, start: u64, from: u64, to: u64, t: Face) -> f32 {
+    r.reach(text, from, to, t) + (if from > start { r.kern(text, from, t) } else { 0.0 })
+}
+
+fn Ruler.width(r: Ruler, text: str, t: Face) -> f32 { r.reach(text, 0, text.len(), t) }
+
+fn Ruler.wrap(r: Ruler, text: str, width: f32, t: Face) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let at: u64 = 0
+    let used: f32 = 0.0
+    let solid: f32 = 0.0
+    while at < bytes.len {
+        if bytes[at] == '\n' {
+            rows.push(Row { from: start, to: at, width: solid })
+            at += 1
+            start = at
+            used = 0.0
+            solid = 0.0
+            continue
+        }
+        if bytes[at] == ' ' || bytes[at] == '\t' {
+            used += r.advance(bytes[at].to_u32(), t)
+            at += 1
+            continue
+        }
+        let end = at
+        while end < bytes.len && bytes[end] != ' ' && bytes[end] != '\t' && bytes[end] != '\n' {
+            let wide = is_wide(text.scalar_at(end))
+            if wide && end > at { break }
+            end += step_of(bytes[end])
+            if wide { break }
+        }
+        let word = r.reach(text, at, end, t)
+        if used + word > width && at > start {
+            rows.push(Row { from: start, to: at, width: solid })
+            start = at
+            used = 0.0
+        }
+        if word > width {
+            while at < end {
+                let next = ui.next_utf8_cluster(bytes, at, end)
+                let step = r.step(text, start, at, next, t)
+                if used + step > width && at > start {
+                    rows.push(Row { from: start, to: at, width: used })
+                    start = at
+                    used = 0.0
+                }
+                used += step
+                at = next
+            }
+        } else {
+            used += word
+            at = end
+        }
+        solid = used
+    }
+    rows.push(Row { from: start, to: bytes.len, width: solid })
+    rows
+}
+
+fn widest(rows: Vec<Row>) -> f32 {
+    let most: f32 = 0.0
+    for row in rows { if row.width > most { most = row.width } }
+    most
+}
+
+fn row_at(rows: Vec<Row>, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..rows.len() { if rows[i].from <= at { found = i } }
+    found
+}
+
+fn Ruler.at_x(r: Ruler, text: str, row: Row, x: f32, t: Face) -> u64 {
+    let bytes: [u8] = text
+    let left: f32 = 0.0
+    let at = row.from
+    while at < row.to {
+        let next = ui.next_utf8_cluster(bytes, at, row.to)
+        let step = r.step(text, row.from, at, next, t)
+        if x < left + step / 2.0 { return at }
+        left += step
+        at = next
+    }
+    if row.to > row.from && row.to < bytes.len && bytes[row.to] != '\n' {
+        ui.prev_utf8_cluster(bytes, row.from, row.to)
+    } else { row.to }
+}
+
+fn Ruler.at_point(r: Ruler, text: str, rows: Vec<Row>, x: f32, y: f32, t: Face) -> u64 {
+    if rows.is_empty() || y < 0.0 { return 0 }
+    let line = (y / t.line()).to_u64()
+    if line >= rows.len() { return text.len() }
+    r.at_x(text, rows[line], x, t)
+}
+
+fn Ruler.elide(r: Ruler, text: str, width: f32, t: Face) -> str {
+    if r.reach(text, 0, text.len(), t) <= width { return text.clone() }
+    let bytes: [u8] = text
+    let room = width - r.advance(0x2026, t)
+    let used: f32 = 0.0
+    let at: u64 = 0
+    while at < bytes.len {
+        let next = ui.next_utf8_cluster(bytes, at, bytes.len)
+        used += r.step(text, 0, at, next, t)
+        if used > room { break }
+        at = next
+    }
+    "${text[0..at].trim_end()}…"
+}
+
+fn one_line(text: str) -> str { text.replace("\r", " ").replace("\n", " ").replace("\t", " ") }
+
+fn plain(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let line: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == 27 && i + 1 < bytes.len && bytes[i + 1] == '[' {
+            i += 2
+            while i < bytes.len && !(bytes[i] >= '@' && bytes[i] <= '~') { i += 1 }
+        } else if c == 27 && i + 1 < bytes.len && bytes[i + 1] == ']' {
+            i += 2
+            while i < bytes.len && bytes[i] != 7 && !(bytes[i] == 27 && i + 1 < bytes.len && bytes[i + 1] == '\\') { i += 1 }
+            if i < bytes.len && bytes[i] == 27 { i += 1 }
+        } else if c == 27 {
+            i += 1
+        } else if c == '\r' {
+            if i + 1 < bytes.len && bytes[i + 1] != '\n' { out.truncate(line) }
+        } else if c == '\n' || c == '\t' || c >= 32 {
+            out.push_byte(c)
+            if c == '\n' { line = out.len() }
+        }
+        i += 1
+    }
+    out.to_str() ?? { return "" }
+}
+
+priv fn test_ruler() -> Ruler {
+    let r = Ruler {}
+    r.learn({ glyphs, _ => glyphs.len().to_f32() * 10.0 })
+    r
+}
+
+test "text wraps at spaces, splits a word only when it cannot fit, and keeps blank lines" {
+    let text = "one two three\n\nabcdefghijkl"
+    let rows = test_ruler().wrap(text, 80.0, .Body)
+    let lines: Vec<str> = []
+    for row in rows { lines.push(text[row.from..row.to].trim_end()) }
+    assert lines == ["one two", "three", "", "abcdefgh", "ijkl"]
+    assert rows[0].width == 70.0
+}
+
+test "a pair set closer together takes less room" {
+    let r = Ruler {}
+    r.learn({ _, _ => 10.0 })
+    r.meet("to", { glyphs, _ => if glyphs == "to" { 18.0 } else { 10.0 } })
+    assert r.width("toto", .Large) == 36.0
+    assert r.width("toto", .Mono) == 40.0
+}
+
+test "a click lands on the nearest side of a letter" {
+    let r = test_ruler()
+    let text = "one two three"
+    let rows = r.wrap(text, 80.0, .Body)
+    assert r.at_point(text, rows, 14.0, 5.0, .Body) == 1
+    assert r.at_point(text, rows, 16.0, 5.0, .Body) == 2
+    assert r.at_point(text, rows, 500.0, 25.0, .Body) == text.len()
+    assert r.at_point(text, rows, 500.0, 5.0, .Body) == 7
+}
+
+test "command output drops colours and keeps the last of each rewritten line" {
+    assert plain("\u{1b}[31mred\u{1b}[0m\n10%\r100%\ndone") == "red\n100%\ndone"
+}

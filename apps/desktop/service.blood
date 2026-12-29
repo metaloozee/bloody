@@ -1,0 +1,172 @@
+namespace desktop
+
+const TRIES: u64 = 100
+const CHUNK: u64 = 1048576
+const LOST: str = "Lost the local service connection. Reopen Bloody to reconnect."
+const OLDER: str = "Bloody is connected to an older local service. Wait for active work to finish in the previous version, stop bloodyd, then reopen Bloody."
+const UNREADABLE: str = "Bloody could not load the workspace. Reopen Bloody to reconnect."
+const UNREACHABLE: str = "Could not reach the local service. Reopen Bloody to reconnect."
+
+fn folder(variable: str, fallback: str) -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var(variable) ?? ""
+    if set.is_empty() { "${std.sys.Env.var("HOME") ?? "."}/${fallback}/bloody" } else { "${set}/bloody" }
+}
+
+fn dial(path: str) -> i32 needs { std.sys.Unix } {
+    let fd = std.sys.Unix.connect(path) ?? { return -1 }
+    std.os.into_raw(move fd)
+}
+
+fn start_service() -> bool needs { std.sys.Process } {
+    let own = std.sys.Process.self_path() ?? { return false }
+    let at = own.rfind("/") ?? { return false }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(std.sys.command("${own[0..at]}/bloodyd"), options) ?? { return false }
+    match (move child).detach() {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child: kept, .. } = move e
+            (move kept).abort()
+            false
+        }
+    }
+}
+
+fn reach_service(path: str) -> i32 needs { std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let fd = dial(path)
+    if fd >= 0 || !start_service() { return fd }
+    for _ in 0..TRIES {
+        std.sys.Clock.sleep(std.time.millis(30))
+        fd = dial(path)
+        if fd >= 0 { return fd }
+    }
+    -1
+}
+
+fn hang_up(raw: i32) needs { std.sys.Net } {
+    if raw < 0 { return }
+    std.sys.Net.close(std.os.from_raw(raw)) ?? {}
+}
+
+fn receive(raw: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let n = std.sys.Net.recv_upto(fd, mut into, CHUNK) ?? 0u64
+    let _ = std.os.into_raw(move fd)
+    n > 0
+}
+
+fn State.tell(mut s: State, request: Request) needs { std.sys.Net } {
+    if s.socket < 0 { return }
+    let line = "${std.json.encode<Request>(request)}\n"
+    let fd = std.os.from_raw(s.socket)
+    let sent = true
+    std.sys.Net.send(fd, line) ?? { sent = false }
+    let _ = std.os.into_raw(move fd)
+    if !sent { s.cut_off(LOST) }
+}
+
+fn State.cut_off(mut s: State, notice: str) needs { std.sys.Net } {
+    hang_up(s.socket)
+    s.socket = -1
+    s.lose(notice)
+}
+
+@derive(std.Json, Copy)
+struct Pointer { open: u64, side: u64 = 0 }
+
+fn last_break(bytes: [u8], end: u64) -> Option<u64> {
+    let at = end
+    while at > 0 {
+        at -= 1
+        if bytes[at] == '\n' { return .Some(at) }
+    }
+    .None
+}
+
+fn State.read_lines(mut s: State, mut inbox: std.bytes.Bytes) needs { std.sys.Net } {
+    let .Some(end) = last_break(inbox.view_of(), inbox.len()) else { return }
+    let lines = std.text.from_utf8_lossy(inbox.view_of()[0..end])
+    let rest = inbox.len() - end - 1
+    inbox.copy_within(0, end + 1, rest)
+    inbox.truncate(rest)
+    let latest = ""
+    for line in lines.split("\n") {
+        if line.starts_with("{\"open\":") {
+            let c = std.json.Cursor.new(line)
+            let to = c.decode<Pointer>() ?? { continue }
+            s.errands.push(.Raise)
+            s.sheets.clear()
+            s.before.clear()
+            s.selected = to.open
+            s.side = to.side
+            s.viewer.kind = .Nothing
+        } else if !line.is_empty() { latest = line.clone() }
+    }
+    if latest.is_empty() {
+        if s.ready { s.take(s.w.clone()) }
+        return
+    }
+    let c = std.json.Cursor.new(latest)
+    if (c.u64_or("protocol", 0) ?? 0u64) != 1 {
+        s.cut_off(OLDER)
+        return
+    }
+    let w = c.decode<bots.Workspace>() ?? {
+        s.cut_off(UNREADABLE)
+        return
+    }
+    s.take(move w)
+}
+
+fn State.load_preferences(mut s: State, path: str) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? { return }
+    for line in text.lines() {
+        let at = line.find("=") ?? { continue }
+        let value = line[at + 1..line.len()].trim()
+        match line[0..at].trim() {
+            "appearance" => s.scheme = if value == "light" { .Light } else if value == "dark" { .Dark } else { .System }
+            "width" => s.width = most(320.0, (std.num.parse_u64(value) ?? 1080u64).to_f32())
+            "height" => s.height = most(320.0, (std.num.parse_u64(value) ?? 740u64).to_f32())
+            "maximized" => s.maximized = value == "true"
+            "pane" => s.pane = (std.num.parse_u64(value) ?? 0u64).to_f32()
+            _ => {}
+        }
+    }
+}
+
+fn State.keep_preferences(s: State, path: str) needs { std.sys.Fs } {
+    let appearance = match s.scheme {
+        .Light => "light",
+        .Dark => "dark",
+        .System => "system",
+    }
+    let text = "[window]\nappearance=${appearance}\nwidth=${s.kept_width.to_u64()}\nheight=${s.kept_height.to_u64()}\nmaximized=${s.maximized}\npane=${s.pane.to_u64()}\n"
+    let at = path.rfind("/") ?? { return }
+    std.sys.Fs.make_dir_all(path[0..at]) ?? {}
+    std.sys.Fs.write_atomic(path, text) ?? {}
+}
+
+fn is_picture(bytes: [u8]) -> bool {
+    let header = image.inspect(bytes, image.Caps.default()) ?? { return false }
+    header.w > 0
+}
+
+fn content_of(path: str) -> Loaded needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? { return .Note("This file is no longer there.") }
+    if stat.len > 32 * CHUNK { return .Note("This file is too large to show.") }
+    let bytes = std.sys.Fs.read(path) ?? { return .Note("This file can’t be shown.") }
+    if is_picture(bytes.view_of()) {
+        let art = image.decode(bytes.view_of(), image.Caps.default()) ?? { return .Note("This file can’t be shown.") }
+        return .Picture(move art)
+    }
+    if stat.len > CHUNK { return .Note("This file is too large to show.") }
+    let text = std.text.from_utf8(bytes) ?? { return .Note("This file can’t be shown.") }
+    .Text(move text)
+}
+
+enum Loaded { Note(str), Text(str), Picture(image.Image) }
+
+fn stamp_of(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? { return "gone" }
+    "${stat.modified.ns}/${stat.len}"
+}

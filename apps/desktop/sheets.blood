@@ -1,0 +1,417 @@
+namespace desktop
+
+const INNER_PAD: f32 = 8.0
+
+fn appearance_menu(mut v: ui.View<Msg>, s: State) {
+    let c = s.colors
+    let layer = v.style(ui.Style { overlay: true })
+    let look = v.style(ui.Style { bg: .Some(c.ground), radius: ROUND, border_w: 1.0, border: .Some(c.surface), fade_enter: s.lively(), enter_dy: 4.0 })
+    let width = s.plan().sidebar - 16.0
+    v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Menu(false))
+        v.stack("around", ui.Box { w: .Fill, h: .Fill }) { mut v => v.spacer("fill", .Fill, .Fill) }
+        v.on_click(.Menu(false))
+        v.col("place", ui.Box { w: pt(width + 8.0), h: .Fill, justify: .End, pad: insets(8.0, 0.0, 0.0, 52.0) }) { mut v =>
+            v.col("box", ui.Box { w: .Fill, pad: ui.Insets.all(5.0), style: look }) { mut v =>
+                for scheme in [Scheme.Light, Scheme.Dark, Scheme.System] {
+                    let id = place("app/menu/place/box").child("choice").index(scheme.slot())
+                    let lit = v.is_hovered(id) || s.ring == id
+                    let row = v.style(ui.Style { radius: ROUND, bg: if lit { .Some(c.ink) } else { .None } })
+                    v.row_at("choice", scheme.slot(), ui.Box { w: .Fill, h: pt(CONTROL), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: row }) { mut v =>
+                        if s.scheme == scheme { glyph(mut v, s, .Check, if lit { .Ground } else { .Ink }) } else { v.spacer("icon", pt(ICON_SIZE), pt(ICON_SIZE)) }
+                        say(mut v, "words", match scheme { .Light => "Light", .Dark => "Dark", .System => "System" }, .Body, if lit { c.ground } else { c.ink })
+                    }
+                    v.on_click(.Appearance(scheme))
+                }
+            }
+        }
+    }
+}
+
+fn sheet_view(mut v: ui.View<Msg>, s: State, sheet: Sheet) {
+    let c = s.colors
+    let layer = v.style(ui.Style { overlay: true, bg: .Some(c.ground.with_alpha(0.7)), fade_enter: s.lively(), fade_exit: s.may_close() })
+    let look = v.style(ui.Style { bg: .Some(c.surface), radius: ROUNDER, enter_dy: if s.lively() { 8.0 } else { 0.0 } })
+    let width = s.card_width()
+    v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.stack("shade", ui.Box { w: .Fill, h: .Fill }) { mut v => v.spacer("fill", .Fill, .Fill) }
+        v.on_input({ move e =>
+            let inside = s.card.contains(e.rect.x + e.x, e.rect.y + e.y)
+            if e.kind is .Down { button: .Left, .. } && !inside { ui.Reply<Msg>.Send(.Dismiss) } else { .Pass }
+        })
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("card", ui.Box { w: pt(width), gap: 16.0, pad: ui.Insets.xy(8.0, 16.0), style: look }) { mut v =>
+                match sheet {
+                    .NewBot | .Settings => bot_form(mut v, s, sheet == .NewBot, width - 16.0)
+                    .Model => model_list(mut v, s, width - 16.0)
+                    .Portrait => portraits(mut v, s)
+                    .Memory => memories(mut v, s, width - 16.0)
+                    .Remember => remember_form(mut v, s, width - 16.0)
+                    .Schedules => schedule_list(mut v, s, width - 16.0)
+                    .Schedule(id) => schedule_detail(mut v, s, id, width - 16.0)
+                    .Usage => usage(mut v, s, width - 16.0)
+                    .Files(paths) => file_list(mut v, s, paths, width - 16.0)
+                    .Confirm(ask) => question(mut v, s, ask, width - 16.0)
+                }
+            }
+        }
+    }
+}
+
+fn heading(mut v: ui.View<Msg>, s: State, text: str, width: f32) {
+    let rows = s.ruler.wrap(text, width - 16.0, .Heading)
+    v.col("heading", ui.Box { w: .Fill, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v => paragraph(mut v, "words", text, rows, 0, rows.len(), .Heading, s.colors.ink, 0, 0, s.colors.ink, s.colors.ink) }
+}
+
+fn words(mut v: ui.View<Msg>, s: State, key: str, text: str, width: f32, color: ui.Color) {
+    let rows = s.ruler.wrap(text, width - 16.0, .Body)
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v => paragraph(mut v, "words", text, rows, 0, rows.len(), .Body, color, 0, 0, color, color) }
+}
+
+fn actions(mut v: ui.View<Msg>, s: State, cancel: bool, ok: str, extra: |mut ui.View<Msg>| -> ()) {
+    v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        extra(mut v)
+        v.space()
+        if cancel { button(mut v, s, "cancel", "Cancel", .Raised, true, .Dismiss) }
+        if !ok.is_empty() { button(mut v, s, "ok", ok, .RaisedPrimary, s.can_agree(), .Agree) }
+    }
+}
+
+fn option(mut v: ui.View<Msg>, s: State, name: str, i: u64, text: str, value: str, width: f32, chosen: bool, live: bool, move msg: Msg) {
+    let c = s.colors
+    let id = v.id_at(name, i)
+    let look = v.style(s.skin(id, .Raised, live))
+    let room = width - 16.0 - (if chosen { 24.0 } else { 0.0 })
+    let taken = least(s.ruler.width(value, .Body), room * 0.6)
+    let shown = if value.is_empty() { s.ruler.elide(text, room, .Body) } else { s.ruler.elide(text, room - taken - 8.0, .Body) }
+    v.row_at(name, i, ui.Box { w: .Fill, h: pt(CONTROL), align: .Center, gap: 8.0, pad: ui.Insets.xy(INNER_PAD, 4.0), style: look }) { mut v =>
+        say(mut v, "name", shown, .Body, if live { c.ink } else { c.muted })
+        v.space()
+        if !value.is_empty() { say(mut v, "value", s.ruler.elide(value, taken + 1.0, .Body), .Body, c.muted) }
+        if chosen { glyph(mut v, s, .Check, .Ink) }
+    }
+    if live { v.on_click(move msg) }
+}
+
+fn line(mut v: ui.View<Msg>, s: State, i: u64, left: str, right: str, width: f32) {
+    let taken = s.ruler.width(right, .Body)
+    v.row_at("line", i, ui.Box { w: .Fill, h: pt(28.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v =>
+        say(mut v, "left", s.ruler.elide(left, width - 16.0 - taken - 12.0, .Body), .Body, s.colors.ink)
+        v.space()
+        if !right.is_empty() { say(mut v, "right", right, .Body, s.colors.muted) }
+    }
+}
+
+fn portrait_button(mut v: ui.View<Msg>, s: State) {
+    let id = v.scope_id().child("portrait")
+    let look = v.style(s.skin(id, .Raised, true))
+    v.row("portrait", ui.Box { w: pt(64.0), h: pt(64.0), pad: ui.Insets.all(8.0), style: look }) { mut v => portrait(mut v, s, id, s.form.face, 48) }
+    with_imp(mut v, s, id, s.form.face, 48, 8.0, 8.0, .Show(.Portrait))
+}
+
+fn radio(mut v: ui.View<Msg>, s: State, i: u64, text: str, mode: bots.Permission, live: bool) {
+    let c = s.colors
+    let on = s.form.mode == mode
+    let look = v.style(s.skin(v.id_at("mode", i), .Raised, live))
+    let dot = v.style(ui.Style { radius: 8.0, border_w: if on { 4.0 } else { 1.0 }, border: .Some(if on && live { c.ink } else { c.muted }) })
+    v.row_at("mode", i, ui.Box { w: .Fill, h: pt(28.0), align: .Center, gap: 8.0, pad: insets(12.0, 4.0, 8.0, 4.0), style: look }) { mut v =>
+        v.rect("dot", ui.Box { w: pt(16.0), h: pt(16.0), style: dot })
+        say(mut v, "words", text, .Body, if live { c.ink } else { c.muted })
+    }
+    if live { v.on_click(.Mode(mode)) }
+    v.describe_radio(on)
+}
+
+fn label(mut v: ui.View<Msg>, s: State, text: str) {
+    v.row("label", ui.Box { w: .Fill, h: pt(28.0), align: .Center, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v => say(mut v, "words", text, .Body, s.colors.ink) }
+}
+
+fn State.box_look(s: State, tall: f32) -> FieldLook { FieldLook { left: 8.0, top: if tall > 32.0 { 4.0 } else { 6.0 }, right: 8.0, bottom: if tall > 32.0 { 4.0 } else { 6.0 }, least: tall, tallest: tall, bg: .Some(s.colors.ground), face: .Body } }
+
+fn bot_form(mut v: ui.View<Msg>, s: State, creating: bool, width: f32) {
+    let c = s.colors
+    let t = s.w.threads[s.selected]
+    let editable = creating || (!s.models().is_empty() && !t.pending_settings)
+    v.row("who", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+        portrait_button(mut v, s)
+        if creating {
+            v.col("field", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                label(mut v, s, "Name")
+                field(mut v, s, "name", .Name, "", s.box_look(32.0))
+            }
+        } else {
+            v.row("title", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0, 4.0) }) { mut v => say(mut v, "words", s.ruler.elide(t.name, width - 92.0, .Heading), .Heading, c.ink) }
+        }
+    }
+    if creating {
+        v.col("role", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            label(mut v, s, "Instructions")
+            field(mut v, s, "about", .About, "", s.box_look(80.0))
+        }
+    }
+    v.col("access", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        label(mut v, s, "Permissions")
+        v.col("modes", ui.Box { w: .Fill }) { mut v =>
+            radio(mut v, s, 0, "Ask me", .AskMe, editable)
+            radio(mut v, s, 1, "Approve for me", .ApproveForMe, editable)
+            radio(mut v, s, 2, "Full access", .FullAccess, editable)
+        }
+    }
+    v.col("options", ui.Box { w: .Fill }) { mut v =>
+        option(mut v, s, "option", 0, "Model", s.model_name(s.form.provider, s.form.model), width, false, editable && !s.models().is_empty(), .Show(.Model))
+        if !creating {
+            option(mut v, s, "option", 1, "Memory", "${t.memory.len()}", width, false, true, .Show(.Memory))
+            let live: u64 = 0
+            for item in t.schedules { if item.state != .Stopped { live += 1 } }
+            if !t.schedules.is_empty() { option(mut v, s, "option", 2, "Schedules", "${live}", width, false, true, .Show(.Schedules)) }
+            for i in 0..PROVIDERS.len {
+                let p = PROVIDERS[i]
+                if !s.shows_provider(p) { continue }
+                let account = match p { .Codex => s.w.account.clone(), .Claude => s.w.claude.account.clone() }
+                let name = bots.provider_name(p)
+                option(mut v, s, "provider", i, if account.is_empty() { name } else { "${name} · ${account}" }, "Reconnect", width, false, s.can_reconnect(p), .Reconnect(p))
+            }
+        }
+    }
+    if !creating {
+        for i in 0..PROVIDERS.len {
+            let p = PROVIDERS[i]
+            let note = s.connection_of(p)
+            if s.shows_provider(p) && !bots.linked(s.w, p) && !note.is_empty() { words(mut v, s, if i == 0 { "codex" } else { "claude" }, note, width, c.muted) }
+        }
+    }
+    actions(mut v, s, true, if creating { "Create" } else { "Save" }, { mut _v => () })
+}
+
+fn State.list_height(s: State, wanted: f32) -> f32 { least(wanted, most(120.0, s.height - 200.0)) }
+
+fn model_list(mut v: ui.View<Msg>, s: State, width: f32) {
+    heading(mut v, s, "Model", width)
+    let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(400.0))
+    let all = s.models()
+    for p in PROVIDERS {
+        if !bots.linked(s.w, p) { continue }
+        if p == .Claude && s.w.connected { v.spacer("gap", .Fill, pt(16.0)) }
+        v.row(bots.provider_name(p), ui.Box { w: .Fill, h: pt(28.0), align: .Center, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v => say(mut v, "words", bots.provider_name(p), .Strong, s.colors.ink) }
+        for i in 0..all.len() {
+            let m = all[i]
+            if m.provider == p { option(mut v, s, "model", i, m.name, "", width, p == s.form.provider && m.id == s.form.model, true, .PickModel { provider: p, id: m.id.clone() }) }
+        }
+    }
+    close_area(mut v, s, .Upper, move g)
+    actions(mut v, s, true, "", { mut _v => () })
+}
+
+const IMPS_IN_ROW: u64 = 4
+
+fn portraits(mut v: ui.View<Msg>, s: State) {
+    heading(mut v, s, "Portrait", 384.0)
+    v.col("imps", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        for r in 0..3u64 {
+            v.row_at("row", r, ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0..IMPS_IN_ROW {
+                    let face = r * IMPS_IN_ROW + i + 1
+                    let id = v.id_at("imp", face)
+                    let look = v.style(ui.Style { bg: if face == s.form.face { .Some(s.colors.ground) } else { .None }, ..s.skin(id, .Raised, true) })
+                    v.row_at("imp", face, ui.Box { w: pt(64.0), h: pt(64.0), pad: ui.Insets.all(8.0), style: look }) { mut v => portrait(mut v, s, id, face, 48) }
+                    with_imp(mut v, s, id, face, 48, 8.0, 8.0, .PickFace(face))
+                }
+            }
+        }
+    }
+    actions(mut v, s, true, "", { mut _v => () })
+}
+
+fn memories(mut v: ui.View<Msg>, s: State, width: f32) {
+    let t = s.w.threads[s.selected]
+    let idle = !s.chain_active() && !t.pending_settings
+    heading(mut v, s, "Memory", width)
+    if !t.memory.is_empty() {
+        let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(320.0))
+        for i in 0..t.memory.len() {
+            let m = t.memory[i]
+            v.row_at("memory", i, ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: insets(0.0, if i > 0 { 8.0 } else { 0.0 }, 0.0, 0.0) }) { mut v =>
+                v.col("text", ui.Box { w: pt(width - 78.0) }) { mut v => words(mut v, s, "words", if m.always { "${m.text} (every conversation)" } else { m.text.clone() }, width - 78.0, s.colors.ink) }
+                button(mut v, s, "forget", "Forget", .Raised, idle, .Show(.Confirm(.Forget(m.id))))
+            }
+        }
+        close_area(mut v, s, .Upper, move g)
+    }
+    actions(mut v, s, false, "Done", { mut v => button(mut v, s, "add", "Add memory", .Raised, t.memory.len() < 64 - s.memory_reserved(), .Show(.Remember)) })
+}
+
+fn remember_form(mut v: ui.View<Msg>, s: State, width: f32) {
+    let c = s.colors
+    heading(mut v, s, "Add memory", width)
+    field(mut v, s, "memory", .Memory, "", s.box_look(104.0))
+    let pinned: u64 = 0
+    for m in s.w.threads[s.selected].memory { if m.always { pinned += 1 } }
+    if pinned < 4 - s.memory_reserved() {
+        let look = v.style(s.skin(v.scope_id().child("always"), .Raised, true))
+        let tick = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(if s.form.always { c.ink } else { c.muted }), bg: if s.form.always { .Some(c.ink) } else { .None } })
+        v.row("always", ui.Box { w: .Fill, h: pt(28.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: look }) { mut v =>
+            v.row("tick", ui.Box { w: pt(16.0), h: pt(16.0), align: .Center, justify: .Center, style: tick }) { mut v => if s.form.always { glyph(mut v, s, .Check, .Ground) } }
+            say(mut v, "words", "Use in every conversation", .Body, c.ink)
+        }
+        v.on_click(.Always)
+        v.describe_switch(s.form.always)
+    }
+    actions(mut v, s, true, "Save", { mut _v => () })
+}
+
+fn schedule_list(mut v: ui.View<Msg>, s: State, width: f32) {
+    heading(mut v, s, "Schedules", width)
+    let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(320.0))
+    let all = s.w.threads[s.selected].schedules
+    for i in 0..all.len() {
+        let item = all[i]
+        option(mut v, s, "schedule", i, item.title, if item.state == .Stopped { "Stopped" } else if item.state == .Paused { "Paused" } else { item.next_at.clone() }, width, false, true, .Show(.Schedule(item.id)))
+    }
+    close_area(mut v, s, .Upper, move g)
+    actions(mut v, s, false, "Done", { mut _v => () })
+}
+
+fn schedule_detail(mut v: ui.View<Msg>, s: State, id: u64, width: f32) {
+    let c = s.colors
+    let t = s.w.threads[s.selected]
+    if id == 0 || id > t.schedules.len() { return }
+    let item = t.schedules[id - 1]
+    let stopped = item.state == .Stopped
+    let paused = item.state == .Paused
+    heading(mut v, s, item.title, width)
+    let g = open_area(mut v, s, "upper", .Upper, .Hug, 160.0)
+    let rows = s.ruler.wrap(item.task, width - 16.0, .Body)
+    let (from, to) = s.picked_in(.Upper, 0)
+    v.col("task", ui.Box { w: .Fill, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v => paragraph(mut v, "words", item.task, rows, 0, rows.len(), .Body, c.ink, from, to, c.ground, c.ink) }
+    close_area(mut v, s, .Upper, move g)
+    let below = open_area(mut v, s, "lower", .Lower, .Hug, s.list_height(240.0))
+    line(mut v, s, 0, bots.cadence(item), if stopped { "Stopped" } else if paused { "Paused" } else { "" }, width)
+    if !stopped && !paused { line(mut v, s, 1, item.next_at, "Next", width) }
+    for i in 0..item.runs.len() {
+        let run = item.runs[item.runs.len() - 1 - i]
+        line(mut v, s, i + 2, run.at, bots.outcome_name(run.outcome), width)
+    }
+    close_area(mut v, s, .Lower, move below)
+    let can_run = s.facts(s.selected, false).enabled && !t.busy && !bots.running(item)
+    actions(mut v, s, false, "Done", { mut v =>
+        if !stopped {
+            button(mut v, s, "pause", if paused { "Resume" } else { "Pause" }, .Raised, true, .ScheduleDo { id, action: if paused { "resume" } else { "pause" } })
+            button(mut v, s, "stop", "Stop", .Raised, true, .Show(.Confirm(.StopSchedule(id))))
+        }
+        button(mut v, s, "run", "Run now", .Raised, can_run, .ScheduleDo { id, action: "run" })
+    })
+}
+
+fn limit_name(l: bots.Limit) -> str {
+    let span = if l.minutes > 1440 && l.minutes % 1440 == 0 { "${l.minutes / 1440} days" } else if l.minutes > 0 && l.minutes % 60 == 0 {
+        if l.minutes == 60 { "1 hour" } else { "${l.minutes / 60} hours" }
+    } else if l.minutes > 0 { "${l.minutes} minutes" } else { "" }
+    if !span.is_empty() && !l.name.is_empty() { "${l.name}, ${span}" } else if !span.is_empty() { span } else if !l.name.is_empty() { l.name.clone() } else { "Limit" }
+}
+
+test "a limit reads as its name and how long it covers" {
+    assert limit_name(bots.Limit { minutes: 300 }) == "5 hours"
+    assert limit_name(bots.Limit { name: "Opus", minutes: 10080 }) == "Opus, 7 days"
+    assert limit_name(bots.Limit { minutes: 60 }) == "1 hour"
+    assert limit_name(bots.Limit { minutes: 90 }) == "90 minutes"
+    assert limit_name(bots.Limit {}) == "Limit"
+}
+
+fn reset_text(at: u64, wall: u64) -> str needs { Host } {
+    if at <= wall { return "" }
+    if Host.same_day(at, wall) { "resets at ${date(at, 2)}" } else if at - wall < 6 * 86400 { "resets ${date(at, 3)}" } else { "resets ${date(at, 4)}" }
+}
+
+fn State.connection_of(s: State, p: bots.Provider) -> str { match p { .Codex => s.w.connection.clone(), .Claude => s.w.claude.connection.clone() } }
+
+fn State.usage_of(s: State, p: bots.Provider) -> bots.Usage { match p { .Codex => s.w.usage.clone(), .Claude => s.w.claude.usage.clone() } }
+
+fn usage(mut v: ui.View<Msg>, s: State, width: f32) {
+    let c = s.colors
+    heading(mut v, s, "Usage", width)
+    let g = open_area(mut v, s, "upper", .Upper, .Hug, most(200.0, least(480.0, s.height - 200.0)))
+    let widest_time: f32 = 0.0
+    for p in PROVIDERS {
+        let u = s.usage_of(p)
+        for l in u.limits { widest_time = most(widest_time, s.ruler.width(s.resets.lookup(l.resets_at) ?? "", .Body)) }
+    }
+    let first = true
+    for i in 0..PROVIDERS.len {
+        let p = PROVIDERS[i]
+        if !s.shows_provider(p) { continue }
+        let linked = bots.linked(s.w, p)
+        let u = s.usage_of(p)
+        let connection = s.connection_of(p)
+        let note = if !linked { connection } else if u.state.is_empty() { "Loading…" } else if u.state == "ready" && u.limits.is_empty() && u.credits.is_empty() && u.reason.is_empty() {
+            "No limits reported for this account."
+        } else { u.reason.clone() }
+        v.col_at("provider", i, ui.Box { w: .Fill, pad: insets(0.0, if first { 0.0 } else { 16.0 }, 0.0, 0.0) }) { mut v =>
+            v.row("name", ui.Box { w: .Fill, h: pt(28.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v =>
+                glyph(mut v, s, logo(p), .Ink)
+                say(mut v, "words", bots.provider_name(p), .Strong, c.ink)
+            }
+            if !note.is_empty() { words(mut v, s, "note", note, width, c.muted) }
+            if linked {
+                for j in 0..u.limits.len() { limit(mut v, s, j, u.limits[j], width, widest_time) }
+                if !u.credits.is_empty() { line(mut v, s, 0, "Credits", u.credits, width) }
+            }
+        }
+        first = false
+    }
+    close_area(mut v, s, .Upper, move g)
+    actions(mut v, s, false, "Done", { mut _v => () })
+}
+
+fn limit(mut v: ui.View<Msg>, s: State, i: u64, l: bots.Limit, width: f32, times: f32) {
+    let c = s.colors
+    let left = if l.left < 100 { l.left } else { 100 }
+    let room = width - 16.0 - (if times > 0.0 { times + 13.0 } else { 0.0 })
+    let trough = v.style(ui.Style { bg: .Some(c.ground), radius: 2.0 })
+    let bar = v.style(ui.Style { bg: .Some(if left <= 10 { c.accent } else { c.ink }), radius: 2.0 })
+    v.col_at("limit", i, ui.Box { w: .Fill, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v =>
+        v.row("top", ui.Box { w: .Fill }) { mut v =>
+            say(mut v, "name", s.ruler.elide(limit_name(l), width - 100.0, .Body), .Body, c.ink)
+            v.space()
+            say(mut v, "left", "${left}% left", .Body, c.muted)
+        }
+        v.row("under", ui.Box { w: .Fill, h: pt(20.0), align: .Center }) { mut v =>
+            v.stack("trough", ui.Box { w: pt(room), h: pt(4.0), style: trough }) { mut v => v.rect("bar", ui.Box { w: pt(room * (if left > 2 { left } else { 2 }).to_f32() / 100.0), h: pt(4.0), style: bar }) }
+            v.space()
+            say(mut v, "time", s.resets.lookup(l.resets_at) ?? "", .Body, c.muted)
+        }
+    }
+    v.describe(0u8, "${limit_name(l)}, ${left}% left")
+}
+
+fn folder_of(path: str) -> str {
+    let at = path.rfind("/") ?? { return "" }
+    file_name(path[0..at].clone())
+}
+
+fn file_list(mut v: ui.View<Msg>, s: State, paths: Vec<str>, width: f32) {
+    heading(mut v, s, "Files", width)
+    let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(320.0))
+    for i in 0..paths.len() { option(mut v, s, "file", i, file_name(paths[i]), folder_of(paths[i]), width, false, true, .Preview(paths[i].clone())) }
+    close_area(mut v, s, .Upper, move g)
+    actions(mut v, s, true, "", { mut _v => () })
+}
+
+fn question(mut v: ui.View<Msg>, s: State, ask: Ask, width: f32) {
+    let (title, detail, verb) = match ask {
+        .Forget(_) => ("Forget this memory?", "Conversations that used it will need a fresh session.", "Forget"),
+        .StopSchedule(_) => ("Stop this schedule?", "It won’t run again.", "Stop"),
+        .Reconnect => ("Stop all active work and reconnect?", "Check what each bot last did before you retry.", "Stop and reconnect"),
+        .FullAccess => ("Enable Full access?", "This bot can run commands outside the workspace, without a sandbox.", "Enable"),
+        .StopAndChange => ("Stop this bot’s work and change settings?", "Its threads stop too. Check what they last did before you continue.", "Stop and change"),
+        .Change => ("Change settings?", "This bot’s conversations will need a fresh session. Messages stay.", "Change"),
+        .Fresh(i) => if s.w.threads[i].retry_pending {
+            ("Retry your last message in a fresh session?", "First check whether the last attempt already changed anything.", "Retry")
+        } else { ("Start a fresh session?", "Messages stay.", "Start") },
+    }
+    v.col("words", ui.Box { w: .Fill }) { mut v =>
+        heading(mut v, s, title, width)
+        words(mut v, s, "detail", detail, width, s.colors.ink)
+    }
+    actions(mut v, s, true, verb, { mut _v => () })
+}

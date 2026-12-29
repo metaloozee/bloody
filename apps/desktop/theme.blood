@@ -1,0 +1,67 @@
+namespace desktop
+
+@derive(Copy)
+struct Palette {
+    ground: ui.Color
+    surface: ui.Color
+    ink: ui.Color
+    muted: ui.Color
+    accent: ui.Color
+    on_accent: ui.Color
+}
+
+fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette { ground: rgb(0x19191a), surface: rgb(0x2a2a2b), ink: rgb(0xf3f3f4), muted: rgb(0xa9a9ab), accent: rgb(0xcf1b36), on_accent: rgb(0xf3f3f4) }
+    } else {
+        Palette { ground: rgb(0xfdfdfe), surface: rgb(0xededf0), ink: rgb(0x161617), muted: rgb(0x5c5c5f), accent: rgb(0xcf1b36), on_accent: rgb(0xfdfdfe) }
+    }
+}
+
+fn mix(a: ui.Color, b: ui.Color, share: f32) -> ui.Color { ui.Color.mix_srgb(a, b, share) }
+
+@derive(Copy, Eq)
+enum Face { Body, Strong, Large, Heading, Small, Mono }
+
+const REGULAR: u8 = 16
+const SEMIBOLD: u8 = 17
+const MONO: u8 = 18
+
+fn Face.slot(t: Face) -> u64 {
+    match t {
+        .Body => 0,
+        .Strong => 1,
+        .Large => 2,
+        .Heading => 3,
+        .Small => 4,
+        .Mono => 5,
+    }
+}
+
+fn Face.size(t: Face) -> f32 {
+    match t {
+        .Large | .Heading => 16.0,
+        .Small => 12.0,
+        _ => 14.0,
+    }
+}
+
+fn Face.slant(t: Face) -> u8 {
+    match t {
+        .Strong | .Heading | .Small => SEMIBOLD,
+        .Mono => MONO,
+        _ => REGULAR,
+    }
+}
+
+fn Face.line(t: Face) -> f32 {
+    match t {
+        .Large | .Heading => 22.0,
+        .Small => 16.0,
+        _ => 20.0,
+    }
+}
+
+fn Face.font(t: Face) -> ui.Font { ui.Font.sized(t.size(), t.slant()) }

@@ -1,5 +1,15 @@
 Package {
     name: "desktop"
-    ffi: Ffi { symbols: ["bloody_desktop", "window_*"] }
-    deps: [Dep { name: "bots", caps: [] }]
+    entry: "desktop.main"
+    deps: [
+        Dep { name: "bots", caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["bloody_*"]
+        linux: Link { c_sources: ["host.c"], c_flags: ["-std=c23"], libs: ["gio-2.0", "gobject-2.0", "glib-2.0", "fontconfig", "wayland-client", "wayland-cursor"] }
+    }
 }

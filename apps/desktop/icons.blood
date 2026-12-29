@@ -1,0 +1,113 @@
+namespace desktop
+
+extern service Host {
+    fn icon(which: u64, mut out: [u8]) -> u64 = "bloody_icon"
+    fn font(which: u64) -> i32 = "bloody_font"
+    fn font_for(character: u32, mut path: [u8]) -> u64 = "bloody_font_for"
+    fn date(at: u64, style: u64, mut out: [u8]) -> u64 = "bloody_date"
+    fn same_day(a: u64, b: u64) -> bool = "bloody_same_day"
+    fn follow_desktop() -> i32 = "bloody_follow_desktop"
+    fn meet_desktop(maximized: bool) = "bloody_meet_desktop"
+    fn join_window() -> bool = "bloody_join_window"
+    fn point(look: u64, scale: f32) -> bool = "bloody_point"
+    fn window_maximized(width: f32, height: f32) -> bool = "bloody_window_maximized"
+    fn ask_window(what: u64, edge: u32) = "bloody_ask_window"
+}
+
+@derive(Copy, Eq)
+enum Icon { Add, Appearance, Back, Caret, Check, Claude, Clock, Close, Codex, Decision, Done, Edit, File, Maximize, Minimize, Note, Problem, Restore, Search, Send, Settings, Sidebar, Stop, Terminal, Tool, Usage, Web }
+
+const ICONS: [Icon; 27] = [.Add, .Appearance, .Back, .Caret, .Check, .Claude, .Clock, .Close, .Codex, .Decision, .Done, .Edit, .File, .Maximize, .Minimize, .Note, .Problem, .Restore, .Search, .Send, .Settings, .Sidebar, .Stop, .Terminal, .Tool, .Usage, .Web]
+const ICON_SIZE: f32 = 16.0
+const LARGEST_ICON: u64 = 16384
+
+fn Icon.slot(icon: Icon) -> u64 {
+    for i in 0..ICONS.len { if ICONS[i] == icon { return i } }
+    0
+}
+
+@derive(Copy, Eq)
+enum Tone { Ink, Muted, Ground, Accent }
+
+const TONES: [Tone; 4] = [.Ink, .Muted, .Ground, .Accent]
+
+fn Tone.slot(tone: Tone) -> u64 {
+    match tone {
+        .Ink => 0,
+        .Muted => 1,
+        .Ground => 2,
+        .Accent => 3,
+    }
+}
+
+fn Palette.tone(p: Palette, tone: Tone) -> ui.Color {
+    match tone {
+        .Ink => p.ink,
+        .Muted => p.muted,
+        .Ground => p.ground,
+        .Accent => p.accent,
+    }
+}
+
+struct Icons {
+    masks: Vec<Vec<u8>> = []
+    images: Vec<ui.ImageId> = []
+    size: u64 = 0
+}
+
+fn Icon.mask(icon: Icon, size: u64) -> Vec<u8> needs { Host } {
+    let source = Vec.filled<u8>(LARGEST_ICON, 0u8)
+    let length = Host.icon(icon.slot(), mut source.items.slice_mut(0, LARGEST_ICON))
+    let art = svg.render(source.view_of()[0..length], size, size) ?? { return Vec.filled<u8>(size * size, 0u8) }
+    let mask = Vec.with_capacity<u8>(size * size)
+    for i in 0..size * size { mask.push(art.pixels[i * 4 + 3]) }
+    mask
+}
+
+fn evened(alpha: u8, color: ui.Color, behind: ui.Color) -> u8 {
+    if alpha == 0 || alpha == 255 { return alpha }
+    let wanted = mix(behind, color, alpha.to_f32() / 255.0)
+    let share = (wanted.g - behind.g) / (color.g - behind.g)
+    (most(0.0, least(1.0, share)) * 255.0 + 0.5).to_u8()
+}
+
+fn tinted(mask: Vec<u8>, color: ui.Color, behind: ui.Color) -> Vec<u8> {
+    let r = ui.linear_to_srgb_u8(color.r)
+    let g = ui.linear_to_srgb_u8(color.g)
+    let b = ui.linear_to_srgb_u8(color.b)
+    let out = Vec.with_capacity<u8>(mask.len() * 4)
+    for alpha in mask {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(evened(alpha, color, behind))
+    }
+    out
+}
+
+fn Icons.show(mut icons: Icons, mut window: ui.Window, scale: f32, colors: Palette) needs { ui.WindowHost, Host } {
+    let size = (ICON_SIZE * scale + 0.5).to_u64()
+    if size != icons.size {
+        for id in icons.images { window.release_image(id) }
+        icons.images.clear()
+        icons.masks.clear()
+        for icon in ICONS { icons.masks.push(icon.mask(size)) }
+        icons.size = size
+    }
+    let first = icons.images.is_empty()
+    for i in 0..ICONS.len {
+        for tone in TONES {
+            let pixels = tinted(icons.masks[i], colors.tone(tone), if tone == .Ground { colors.ink } else { colors.ground })
+            if first {
+                icons.images.push(window.upload_image(pixels.view_of(), size, size))
+            } else {
+                window.replace_image(icons.images[i * TONES.len + tone.slot()], pixels.view_of(), size, size)
+            }
+        }
+    }
+}
+
+fn Icons.image(icons: Icons, icon: Icon, tone: Tone) -> ui.ImageId {
+    let at = icon.slot() * TONES.len + tone.slot()
+    if at < icons.images.len() { icons.images[at] } else { ui.ImageId.none() }
+}

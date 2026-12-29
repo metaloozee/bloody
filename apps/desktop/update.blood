@@ -1,0 +1,593 @@
+namespace desktop
+
+const PENDING_SEND: u64 = 3000
+const TYPING_PAUSE: u64 = 500
+const TIME_TO_SEE_REQUEST: u64 = 500
+const NOTCH: f32 = 24.0
+const USAGE_AGE: u64 = 60000
+
+fn State.aim(mut s: State, mut cmds: ui.Cmds<Msg>, id: ui.Id) {
+    s.aimed = id
+    cmds.focus(id)
+}
+
+fn State.ask(mut s: State, move request: Request) { s.errands.push(.Ask(move request)) }
+
+fn State.leave_sidebar(mut s: State) { if s.sidebar == .Open { s.sidebar = .Auto } }
+
+fn State.open_bot(mut s: State, bot: u64, mut cmds: ui.Cmds<Msg>) {
+    s.leave_sidebar()
+    if s.selected != bot || s.width < NARROW {
+        s.selected = bot
+        s.side = 0
+        s.viewer.kind = .Nothing
+    }
+    s.settled()
+    s.aim(mut cmds, entry_id(false))
+}
+
+fn State.open_side(mut s: State, side: u64, mut cmds: ui.Cmds<Msg>) {
+    s.side = side
+    s.viewer.kind = .Nothing
+    s.leave_sidebar()
+    s.settled()
+    s.aim(mut cmds, entry_id(s.has_side()))
+}
+
+fn State.settled(mut s: State) {
+    s.menu = false
+    s.picked = Picked {}
+    s.rearranged = true
+    for side in [false, true] {
+        let i: u64 = if side { 1 } else { 0 }
+        if side && !s.has_side() { continue }
+        let index = s.index_of(side)
+        if index >= s.w.threads.len() { continue }
+        if s.asked[i] != s.w.threads[index].approval {
+            s.asked[i] = s.w.threads[index].approval.clone()
+            s.asked_at[i] = s.now
+            s.answered[i] = false
+        }
+        s.chats[index].unread = 0
+    }
+    let now = if s.focused { s.shown() + 1 } else { 0 }
+    if s.ready && now != s.told {
+        s.told = now
+        s.ask(Request { op: "focus", index: s.shown(), text: if now > 0 { "active" } else { "" } })
+    }
+}
+
+fn State.view(mut s: State, kind: Viewing, owner: u64, path: str, mut cmds: ui.Cmds<Msg>) {
+    let opener = s.focus
+    s.viewer.kind = kind
+    s.viewer.owner = owner
+    s.viewer.path = path.clone()
+    s.viewer.stamp = ""
+    s.viewer.opener = opener
+    s.viewer.content = .Nothing
+    let area: Area = if kind == .Activity { .Activity } else { .Viewer }
+    s.tracks[area.slot()] = Track { follows: kind == .Activity }
+    s.folded.clear()
+    s.unfolded.clear()
+    s.leave_sidebar()
+    s.settled()
+    s.aim(mut cmds, area.id())
+}
+
+fn State.take(mut s: State, move w: bots.Workspace) {
+    s.w = move w
+    s.ready = true
+    s.notice = ""
+    if s.selected >= s.w.threads.len() { s.selected = 0 }
+    while s.chats.len() < s.w.threads.len() { s.chats.push(Chat {}) }
+    for i in 0..s.w.threads.len() {
+        let replies: u64 = 0
+        let last_sent = ""
+        for m in s.w.threads[i].history {
+            if m.mine { last_sent = m.text.clone() } else if m.schedule == 0 && m.files.is_empty() && !m.unfinished && m.ended != "stopped" { replies += 1 }
+        }
+        let messages = s.w.threads[i].history.len()
+        let unsent = s.w.threads[i].unsent.clone()
+        let c = s.chats[i].clone()
+        if !c.met && !unsent.is_empty() { c.edit.set(unsent) }
+        if c.met && replies > c.replies { c.unread += replies - c.replies }
+        if !c.sending.is_empty() && messages > c.messages && c.sending.trim() == last_sent {
+            if c.edit.text == c.sending { c.edit.set("") }
+            c.sending = ""
+        }
+        c.saved = unsent
+        c.met = true
+        c.replies = replies
+        c.messages = messages
+        s.chats[i] = move c
+    }
+    let connected = s.w.connected || s.w.claude.connected
+    if connected != s.told_connected {
+        s.told_connected = connected
+        s.usage_at = 0
+    }
+    s.recovering = false
+    for i in 0..s.sheets.len() {
+        if s.sheets[i] is .Schedule(id) {
+            if id == 0 || id > s.w.threads[s.selected].schedules.len() {
+                s.sheets.truncate(i)
+                break
+            }
+        }
+    }
+    s.refresh_usage()
+    s.settled()
+}
+
+fn State.refresh_usage(mut s: State) {
+    if !s.sheets.contains(.Usage) || !s.told_connected { return }
+    if s.usage_at == 0 || s.now - s.usage_at >= USAGE_AGE * MS {
+        s.usage_at = s.now
+        s.ask(Request { op: "usage", index: 0 })
+    }
+}
+
+fn State.lose(mut s: State, notice: str) {
+    s.ready = false
+    s.notice = notice.clone()
+    s.sheets.clear()
+    s.before.clear()
+    s.menu = false
+}
+
+fn State.save_drafts(mut s: State, all: bool) {
+    for i in 0..s.chats.len() {
+        if !s.chats[i].met || s.chats[i].edit.text == s.chats[i].saved { continue }
+        if !all && s.now - s.chats[i].typed_at < TYPING_PAUSE * MS { continue }
+        s.chats[i].saved = s.chats[i].edit.text.clone()
+        s.ask(Request { op: "draft", index: i, text: s.chats[i].saved.clone() })
+    }
+}
+
+fn State.top(s: State) -> Option<Sheet> { if s.sheets.is_empty() { .None } else { .Some(s.sheets[s.sheets.len() - 1].clone()) } }
+
+fn State.show(mut s: State, move sheet: Sheet, mut cmds: ui.Cmds<Msg>) {
+    if !s.ready || (s.sheets.is_empty() && sheet == .Model) { return }
+    s.menu = false
+    s.tip = ""
+    s.before.push(s.focus)
+    let t = s.w.threads[s.selected].clone()
+    let known = bots.offers(s.w, t.provider, t.model)
+    if sheet == .NewBot {
+        s.form = Form { face: imp.automatic(s.w.threads.len()), provider: t.provider, model: if known { t.model.clone() } else { "" } }
+    } else if sheet == .Settings {
+        s.form = Form { face: s.face_of(s.selected), provider: t.provider, model: t.model.clone(), mode: t.permission }
+    } else if sheet == .Remember {
+        s.form.memory = Edit { limit: 2000 }
+        s.form.always = false
+    }
+    s.tracks[Area.Upper.slot()] = Track {}
+    s.tracks[Area.Lower.slot()] = Track {}
+    s.sheets.push(move sheet)
+    s.refresh_usage()
+    s.aim(mut cmds, s.first_focus())
+}
+
+fn State.first_focus(s: State) -> ui.Id {
+    let ok = place("app/sheet/middle/card/actions/ok")
+    let .Some(sheet) = s.top() else { return ui.Id.none() }
+    match sheet {
+        .NewBot => place("app/sheet/middle/card/who/field/name")
+        .Settings => place("app/sheet/middle/card/who/portrait")
+        .Remember => place("app/sheet/middle/card/memory")
+        .Portrait => place("app/sheet/middle/card/imps").child("row").index((s.form.face - 1) / IMPS_IN_ROW).child("imp").index(s.form.face)
+        .Model => place("app/sheet/middle/card/upper/view/all").child("model").index(s.chosen_model())
+        .Files(_) => place("app/sheet/middle/card/upper/view/all").child("file").index(0)
+        .Confirm(_) => place("app/sheet/middle/card/actions/cancel")
+        _ => ok
+    }
+}
+
+struct Choice { provider: bots.Provider, id: str, name: str }
+
+fn State.models(s: State) -> Vec<Choice> {
+    let all: Vec<Choice> = []
+    if s.w.connected { for m in s.w.models { all.push(Choice { provider: .Codex, id: m.clone(), name: m.clone() }) } }
+    if s.w.claude.connected { for m in s.w.claude.models { all.push(Choice { provider: .Claude, id: m.id.clone(), name: m.name.clone() }) } }
+    all
+}
+
+fn State.chosen_model(s: State) -> u64 {
+    let all = s.models()
+    for i in 0..all.len() { if all[i].provider == s.form.provider && all[i].id == s.form.model { return i } }
+    0
+}
+
+fn State.dismiss(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let closed = s.sheets.pop() ?? { return }
+    let back = s.before.pop() ?? ui.Id.none()
+    s.form.agreed_full = false
+    s.tracks[Area.Upper.slot()] = Track {}
+    s.tracks[Area.Lower.slot()] = Track {}
+    if closed == .Model && s.form.choosing {
+        s.form.choosing = false
+        s.dismiss(mut cmds)
+        return
+    }
+    s.aim(mut cmds, back)
+}
+
+fn State.close_sheets(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let back = if s.before.is_empty() { ui.Id.none() } else { s.before[0] }
+    s.sheets.clear()
+    s.before.clear()
+    s.aim(mut cmds, back)
+}
+
+fn State.confirm(mut s: State, ask: Ask, mut cmds: ui.Cmds<Msg>) { s.show(.Confirm(ask), mut cmds) }
+
+fn State.reconnect(mut s: State, name: str, mut cmds: ui.Cmds<Msg>) {
+    if name != "Claude" && s.stops_work() {
+        s.reconnecting = name.clone()
+        s.confirm(.Reconnect, mut cmds)
+    } else {
+        s.ask(Request { op: "reconnect", index: 0, text: name.clone() })
+    }
+}
+
+fn State.create_bot(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let f = s.form.clone()
+    s.ask(Request {
+        op: "new"
+        index: s.selected
+        text: f.name.text.trim()
+        role: f.about.text
+        face: f.face
+        model: f.model
+        provider: bots.provider_name(f.provider)
+        mode: mode_name(f.mode)
+    })
+    s.close_sheets(mut cmds)
+}
+
+fn State.save_settings(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let f = s.form.clone()
+    if f.face != s.face_of(s.selected) { s.ask(Request { op: "portrait", index: s.selected, face: f.face }) }
+    if s.execution_changed() {
+        s.ask(Request { op: "settings", index: s.selected, text: f.model.clone(), model: f.model.clone(), provider: bots.provider_name(f.provider), mode: mode_name(f.mode) })
+    }
+    s.close_sheets(mut cmds)
+}
+
+fn State.agree(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(sheet) = s.top() else { return }
+    if !s.can_agree() { return }
+    match sheet {
+        .NewBot => if s.form.mode == .FullAccess && !s.form.agreed_full { s.confirm(.FullAccess, mut cmds) } else { s.create_bot(mut cmds) }
+        .Settings => {
+            let execution = s.execution_changed()
+            if execution && s.form.mode == .FullAccess && s.w.threads[s.selected].permission != .FullAccess && !s.form.agreed_full {
+                s.confirm(.FullAccess, mut cmds)
+            } else if execution && s.chain_active() {
+                s.confirm(.StopAndChange, mut cmds)
+            } else if execution && s.chain_has_session() {
+                s.confirm(.Change, mut cmds)
+            } else { s.save_settings(mut cmds) }
+        }
+        .Remember => {
+            s.ask(Request { op: "remember", index: s.selected, text: s.form.memory.text.clone(), always: s.form.always })
+            s.dismiss(mut cmds)
+        }
+        .Confirm(ask) => {
+            s.dismiss(mut cmds)
+            match ask {
+                .FullAccess => {
+                    s.form.agreed_full = true
+                    s.agree(mut cmds)
+                }
+                .StopAndChange | .Change => s.save_settings(mut cmds)
+                .Forget(id) => {
+                    if !s.chain_active() && !s.w.threads[s.selected].pending_settings {
+                        s.ask(Request { op: "forget", index: s.selected, id })
+                        s.aim(mut cmds, place("app/sheet/middle/card/actions/add"))
+                    }
+                }
+                .StopSchedule(id) => s.ask(Request { op: "schedule", index: s.selected, text: "stop", id })
+                .Reconnect => if s.can_reconnect(.Codex) { s.ask(Request { op: "reconnect", index: 0, text: s.reconnecting.clone() }) }
+                .Fresh(index) => {
+                    s.recovering = true
+                    s.ask(Request { op: "fresh", index })
+                }
+            }
+        }
+        _ => s.dismiss(mut cmds)
+    }
+}
+
+fn State.compose(mut s: State, index: u64) {
+    if index >= s.w.threads.len() { return }
+    let side = index != s.selected
+    if s.w.threads[index].busy {
+        if !s.w.threads[index].stopping {
+            s.ask(Request { op: "stop", index })
+            s.w.threads[index].stopping = true
+        }
+    } else if s.can_send(index, side) {
+        let text = s.chats[index].edit.text.clone()
+        s.ask(Request { op: "send", index, text: text.clone() })
+        s.chats[index].sending = text
+        s.chats[index].sent_at = s.now
+        s.chats[index].follows = true
+    }
+}
+
+fn State.scroll(mut s: State, area: Area, by: f32, glide: bool) {
+    let i = area.slot()
+    let t = s.tracks[i]
+    let end = most(0.0, t.content - t.view)
+    let from = if t.since > 0 { t.goal } else { t.offset }
+    let to = most(0.0, least(end, from + by))
+    s.menu = false
+    s.tip = ""
+    if glide && s.desktop_moves {
+        s.tracks[i].start = t.offset
+        s.tracks[i].goal = to
+        s.tracks[i].since = s.now
+    } else {
+        s.tracks[i].offset = to
+        s.tracks[i].since = 0
+    }
+    s.tracks[i].follows = end - to <= 24.0
+}
+
+fn State.field(mut s: State, field: Field, change: Change) {
+    s.caret_on = true
+    let edit: Edit = s.edit(field).to_owned()
+    let changed = edit.apply(change)
+    if !(change is .Scroll(_)) { edit.fitted = false }
+    if changed { edit.rows = s.ruler.wrap(edit.text, edit.width, field.face()) }
+    match field {
+        .Composer(i) => {
+            s.chats[i].edit = move edit
+            if changed { s.chats[i].typed_at = s.now }
+        }
+        .Name => s.form.name = move edit
+        .About => s.form.about = move edit
+        .Memory => s.form.memory = move edit
+    }
+    if changed { s.rearranged = true }
+}
+
+fn State.live_at(s: State, id: ui.Id) -> u64 {
+    for i in 0..s.live.len() { if s.live[i].id == id { return i } }
+    s.live.len()
+}
+
+const DRAG_STARTS: f32 = 4.0
+
+fn State.touch(mut s: State, id: ui.Id, face: u64, size: u64, touch: Touch) {
+    let at = s.live_at(id)
+    if at == s.live.len() {
+        if touch is .Leave || touch is .Release { return }
+        s.live.push(Live { id, face, size, portrait: imp.Portrait.of(face), image: ui.ImageId.none(), x: 0.0, y: 0.0, pulled: false })
+    }
+    match touch {
+        .Hover { x, y } => s.live[at].portrait.hover(x, y, s.now)
+        .Grab { x, y } => {
+            s.live[at].x = x
+            s.live[at].y = y
+            s.live[at].pulled = false
+            s.live[at].portrait.grab(s.now)
+        }
+        .Pull { x, y } => {
+            let dx = x - s.live[at].x
+            let dy = y - s.live[at].y
+            let far = std.f32.sqrt(dx * dx + dy * dy) * size.to_f32()
+            if far > DRAG_STARTS { s.live[at].pulled = true }
+            if s.live[at].pulled { s.live[at].portrait.pull(dx, dy, s.now) }
+        }
+        .Release | .Leave => {
+            s.live[at].pulled = false
+            s.live[at].portrait.release(s.now)
+        }
+    }
+}
+
+fn State.release_imps(mut s: State) {
+    for i in 0..s.live.len() { if s.live[i].portrait.grabbed { s.live[i].portrait.release(s.now) } }
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if !(msg is .Blink || msg is .Nothing) { s.touched = true }
+    let resized = msg is .WindowChanged { .. }
+    let before = s.plan()
+    let (side, kind, room) = (s.side, s.viewer.kind, s.sight().aux_room)
+    s.answer(move msg, mut cmds)
+    if !resized { s.part(before, side, kind, room) }
+}
+
+fn State.answer(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Open(bot) => {
+            s.release_imps()
+            if bot < s.w.threads.len() { s.open_bot(bot, mut cmds) }
+        }
+        .Thread(index) => {
+            s.release_imps()
+            if index < s.w.threads.len() { s.open_side(index, mut cmds) }
+        }
+        .LeaveThread => s.open_side(if s.has_side() { s.facts(s.side, true).back } else { 0 }, mut cmds)
+        .Activity(owner) => s.view(.Activity, owner, "", mut cmds)
+        .Preview(path) => {
+            s.sheets.clear()
+            s.before.clear()
+            s.view(.Preview, s.shown(), path, mut cmds)
+        }
+        .LeaveView => {
+            s.viewer.kind = .Nothing
+            s.settled()
+            s.aim(mut cmds, if s.viewer.opener.is_none() { entry_id(s.has_side()) } else { s.viewer.opener })
+        }
+        .ToggleSidebar => {
+            s.sidebar = if s.sidebar_shows() { .Closed } else { .Open }
+            s.settled()
+            s.aim(mut cmds, toggle_id())
+        }
+        .Edited { field, change } => s.field(field, change)
+        .Copy(text) => s.errands.push(.Copy(text))
+        .Cut(field) => {
+            let e = s.edit(field)
+            if e.caret != e.from {
+                s.errands.push(.Copy(e.selected()))
+                s.field(field, .Erase { unit: .Grapheme, right: false })
+            }
+        }
+        .Paste(field) => s.errands.push(.Paste(field))
+        .Pasted { field, text } => s.field(field, .Insert(if field == .Name { one_line(text) } else { text }))
+        .Compose(index) => s.compose(index)
+        .Recover(index) => if !s.recovering { s.confirm(.Fresh(index), mut cmds) }
+        .Unblock(side) => {
+            let index = s.index_of(side)
+            let t = s.w.threads[index].clone()
+            let way = s.facts(index, side).way
+            if way == .Reconnect {
+                s.reconnect(if t.model.is_empty() { "" } else { bots.provider_name(t.provider) }, mut cmds)
+            } else if way == .ChooseModel {
+                let bot = bots.owner_of(s.w, index)
+                if bot != s.selected { s.open_bot(bot, mut cmds) }
+                s.show(.Settings, mut cmds)
+                s.show(.Model, mut cmds)
+                s.form.choosing = true
+            }
+        }
+        .Answer { side, accept } => {
+            let i: u64 = if side { 1 } else { 0 }
+            if s.answered[i] || s.asked[i].is_empty() || s.now - s.asked_at[i] < TIME_TO_SEE_REQUEST * MS { return }
+            s.answered[i] = true
+            s.ask(Request { op: "answer", index: s.index_of(side), text: if accept { "accept" } else { "decline" }, token: s.asked[i].clone() })
+        }
+        .Share => s.ask(Request { op: "report", index: s.side })
+        .Wheel { area, by, precise } => s.scroll(area, if precise { by } else { by / NOTCH * std.f32.pow(s.tracks[area.slot()].view, 2.0 / 3.0) }, !precise)
+        .Nudge { area, by } => s.scroll(area, by, false)
+        .Pick { area, item, from, to } => {
+            s.menu = false
+            s.picked = Picked { area, item, from, to, held: true }
+        }
+        .LetGo => s.picked.held = false
+        .OverText(over) => s.over_text = over
+        .Unfold { work, step } => {
+            let i = Area.Activity.slot()
+            s.tracks[i].follows = false
+            if step.is_empty() {
+                if s.folded.contains(work) { s.folded.retain({ id => id != work }) } else { s.folded.push(work) }
+                s.reveal = if s.folded.contains(work) { "" } else { "${work}" }
+            } else {
+                let key = "${work}/${step}"
+                if s.unfolded.contains(key) { s.unfolded.retain({ id => id != key }) } else { s.unfolded.push(key.clone()) }
+                s.reveal = if s.unfolded.contains(key) { key } else { "" }
+            }
+            s.rearranged = true
+        }
+        .Show(sheet) => {
+            s.release_imps()
+            s.show(move sheet, mut cmds)
+        }
+        .Dismiss => s.dismiss(mut cmds)
+        .Agree => s.agree(mut cmds)
+        .Mode(mode) => s.form.mode = mode
+        .PickModel { provider, id } => {
+            s.form.provider = provider
+            s.form.model = id
+            s.form.choosing = false
+            s.dismiss(mut cmds)
+        }
+        .PickFace(face) => {
+            s.release_imps()
+            s.form.face = face
+            s.dismiss(mut cmds)
+        }
+        .Always => s.form.always = !s.form.always
+        .Reconnect(provider) => {
+            s.close_sheets(mut cmds)
+            s.reconnect(bots.provider_name(provider), mut cmds)
+        }
+        .ScheduleDo { id, action } => s.ask(Request { op: "schedule", index: s.selected, text: action, id })
+        .Portrait { id, face, size, touch } => s.touch(id, face, size, touch)
+        .Divide(width) => {
+            s.pane = width
+            s.pane = s.pane_width(s.width - s.plan().sidebar)
+            s.rearranged = true
+            s.errands.push(.KeepPreferences)
+        }
+        .Hold(held) => s.held = held
+        .Grasp { field, at, extend } => {
+            s.held = .Words(field)
+            s.field(field, .Place { at, extend, goal: .None })
+        }
+        .DivideReset => {
+            s.pane = 0.0
+            s.rearranged = true
+            s.errands.push(.KeepPreferences)
+        }
+        .Menu(open) => {
+            s.menu = open
+            s.aim(mut cmds, if open { place("app/menu/place/box").child("choice").index(s.scheme.slot()) } else { place("app/panes/sidebar/column/links/appearance") })
+        }
+        .Appearance(scheme) => {
+            s.scheme = scheme
+            s.menu = false
+            s.errands.push(.KeepPreferences)
+            s.aim(mut cmds, place("app/panes/sidebar/column/links/appearance"))
+        }
+        .Grip { x, y } => {
+            s.held = .Header
+            s.grip_x = x
+            s.grip_y = y
+            s.carried = false
+            s.menu = false
+            if !s.focus.is_none() { s.aim(mut cmds, s.focus) }
+        }
+        .Frame(control) => {
+            s.held = .Nothing
+            s.carried = control == .Move
+            s.tip = ""
+            s.menu = false
+            if (control is .Resize(_) || control == .Menu) && !s.focus.is_none() { s.aim(mut cmds, s.focus) }
+            s.errands.push(.Frame(control))
+        }
+        .OverEdge(edge) => s.edge = edge
+        .WindowChanged { width, height, scale, focused } => {
+            s.width = width
+            s.height = height
+            s.scale = scale
+            s.focused = focused
+            s.menu = false
+            s.tip = ""
+            s.settled()
+        }
+        .Readable => s.readable = true
+        .DesktopChanged => s.desktop_changed = true
+        .Knocked => s.knocked = true
+        .Refocus => s.aim(mut cmds, if s.top() is .Some(_) { s.first_focus() } else { entry_id(s.has_side()) })
+        .Blink => s.caret_on = !s.caret_on
+        .Minute => {
+            s.aged = true
+            s.refresh_usage()
+        }
+        .Settle => {
+            for i in 0..s.chats.len() {
+                if !s.chats[i].sending.is_empty() && s.now - s.chats[i].sent_at >= PENDING_SEND * MS { s.chats[i].sending = "" }
+            }
+            s.save_drafts(false)
+        }
+        .Nothing => {}
+        .Close => {
+            s.save_drafts(true)
+            s.errands.push(.KeepPreferences)
+            cmds.quit()
+        }
+    }
+}
+
+fn Scheme.slot(scheme: Scheme) -> u64 {
+    match scheme {
+        .Light => 0,
+        .Dark => 1,
+        .System => 2,
+    }
+}

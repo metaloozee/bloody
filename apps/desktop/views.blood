@@ -1,0 +1,496 @@
+namespace desktop
+
+const PROVIDERS: [bots.Provider; 2] = [.Codex, .Claude]
+
+fn logo(p: bots.Provider) -> Icon {
+    match p {
+        .Codex => .Codex,
+        .Claude => .Claude,
+    }
+}
+
+const CONTROLS: f32 = 112.0
+const STEADY_HAND: f32 = 3.0
+
+fn frame_controls(mut v: ui.View<Msg>, s: State) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("frame", ui.Box { w: .Fill, h: pt(48.0), gap: 4.0, justify: .End, pad: ui.Insets.xy(8.0, 8.0), style: layer }) { mut v =>
+        icon_button(mut v, s, "minimize", "Minimize", .Minimize, .Plain, true, .Frame(.Minimize))
+        icon_button(mut v, s, "maximize", if s.maximized { "Restore" } else { "Maximize" }, if s.maximized { .Restore } else { .Maximize }, .Plain, true, .Frame(.Maximize))
+        icon_button(mut v, s, "close", "Close", .Close, .Plain, true, .Close)
+    }
+}
+
+fn toggle_id() -> ui.Id { place("app/bar/bots") }
+
+fn State.toggle_name(s: State) -> str { if s.sidebar_shows() { "Hide bots" } else { "Show bots" } }
+
+fn sidebar_toggle(mut v: ui.View<Msg>, s: State) {
+    let ready = !s.w.threads.is_empty()
+    if s.stage.left <= 0.0 && (!ready || s.width - s.stage.right < 48.0) { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let x = 8.0 + std.f32.round(8.0 * s.stage.left / s.sight().bots_room * s.scale) / s.scale
+    v.row("bar", ui.Box { w: .Fill, h: pt(48.0), pad: insets(x, 8.0, 0.0, 8.0), style: layer }) { mut v =>
+        icon_button(mut v, s, "bots", s.toggle_name(), .Sidebar, .Plain, ready, .ToggleSidebar)
+    }
+}
+
+fn leaving(mut v: ui.View<Msg>, s: State) {
+    let p = s.plan()
+    v.row("leaving", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if p.sidebar == 0.0 && s.stage.left > 0.0 {
+            v.spacer("bots", pt(s.stage.left), .Fill)
+            v.on_input({ move _e => ui.Reply<Msg>.Take })
+        }
+        v.space()
+        if p.aux == 0.0 && s.stage.right > 0.0 {
+            v.spacer("aux", pt(s.stage.right), .Fill)
+            v.on_input({ move _e => ui.Reply<Msg>.Take })
+        }
+    }
+}
+
+fn carries_window(mut v: ui.View<Msg>, s: State) {
+    if !s.framed { return }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button, clicks } => if button == .Right { .Send(.Frame(.Menu)) } else if button != .Left { .Pass } else if clicks == 2 && !s.carried { ui.Reply<Msg>.Send(.Frame(.Maximize)) } else { .Send(.Grip { x: e.x, y: e.y }) }
+            .Move => {
+                let dx = e.x - s.grip_x
+                let dy = e.y - s.grip_y
+                if s.held == .Header && dx * dx + dy * dy >= STEADY_HAND * STEADY_HAND { .Send(.Frame(.Move)) } else { .Pass }
+            }
+            .Up { .. } | .Cancel => if s.held == .Header { .Send(.Hold(.Nothing)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+const EDGE: f32 = 6.0
+const CORNER: f32 = 16.0
+const EDGES: [str; 4] = ["top", "left", "right", "bottom"]
+
+fn edge_id(name: str) -> ui.Id { place(if name == "left" || name == "right" { "app/edges/sides/${name}" } else { "app/edges/${name}" }) }
+
+fn edges(mut v: ui.View<Msg>, s: State) {
+    let line = v.style(ui.Style { overlay: true, blocks_input: false, border_w: 1.0, border: .Some(mix(s.colors.surface, s.colors.ink, 0.12)) })
+    v.col("edges", ui.Box { w: .Fill, h: .Fill, style: line }) { mut v =>
+        v.spacer("top", .Fill, pt(EDGE))
+        resizes(mut v, s)
+        v.row("sides", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("left", pt(EDGE), .Fill)
+            resizes(mut v, s)
+            v.space()
+            v.spacer("right", pt(EDGE), .Fill)
+            resizes(mut v, s)
+        }
+        v.spacer("bottom", .Fill, pt(EDGE))
+        resizes(mut v, s)
+    }
+}
+
+fn resizes(mut v: ui.View<Msg>, s: State) {
+    v.on_input({ move e =>
+        let x = e.rect.x + e.x
+        let y = e.rect.y + e.y
+        let across = x < EDGE || x >= s.width - EDGE
+        let along = y < EDGE || y >= s.height - EDGE
+        let edge = Edge {
+            up: y < EDGE || (across && y < CORNER)
+            down: y >= s.height - EDGE || (across && y >= s.height - CORNER)
+            left: x < EDGE || (along && x < CORNER)
+            right: x >= s.width - EDGE || (along && x >= s.width - CORNER)
+        }
+        match e.kind {
+            .Move => if edge != s.edge { ui.Reply<Msg>.Send(.OverEdge(edge)) } else { .Take }
+            .Leave => .Send(.OverEdge(Edge {}))
+            .Down { button, .. } => if button == .Left { .Send(.Frame(.Resize(edge))) } else { .Take }
+            _ => .Pass
+        }
+    })
+}
+
+fn header(mut v: ui.View<Msg>, s: State, title: str, room: f32, before: f32, after: f32, kept: f32, left: |mut ui.View<Msg>| -> (), right: |mut ui.View<Msg>| -> ()) {
+    let end = room - after - kept
+    let words = s.ruler.elide(title, most(24.0, end - before), .Strong)
+    let width = s.ruler.width(words, .Strong)
+    let start = most(before, least(end - width, std.f32.floor((room - width) / 2.0)))
+    v.stack("header", ui.Box { w: pt(room), h: pt(48.0) }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: insets(start, 0.0, 0.0, 0.0) }) { mut v =>
+            say(mut v, "words", words, .Strong, s.colors.ink)
+        }
+        v.row("tools", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: insets(8.0, 8.0, 8.0 + kept, 8.0) }) { mut v =>
+            left(mut v)
+            v.space()
+            right(mut v)
+        }
+    }
+    carries_window(mut v, s)
+}
+
+fn State.kept_for_frame(s: State, side: bool) -> f32 { if !s.framed { 0.0 } else if side || s.plan().narrow { CONTROLS } else { most(0.0, CONTROLS - s.stage.right) } }
+
+fn waiting(mut v: ui.View<Msg>, s: State, width: f32) {
+    v.col("main", ui.Box { w: pt(width), h: .Fill }) { mut v => header(mut v, s, "Bloody", width, 16.0, 16.0, s.kept_for_frame(false), { mut _v => () }, { mut _v => () }) }
+}
+
+fn sidebar(mut v: ui.View<Msg>, s: State, width: f32, narrow: bool) {
+    let look = v.style(ui.Style { bg: if narrow { .None } else { .Some(mix(s.colors.ground, s.colors.surface, 0.5)) }, clip_children: true })
+    let room = s.sight().bots_room
+    let edge = v.style(ui.Style { bg: .Some(s.colors.surface) })
+    v.stack("sidebar", ui.Box { w: pt(width), h: .Fill, style: look }) { mut v =>
+        v.col("column", ui.Box { w: pt(room), h: .Fill }) { mut v => sidebar_body(mut v, s, room) }
+        if width < s.width { v.row("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => v.rect("line", ui.Box { w: pt(1.0), h: .Fill, style: edge }) } }
+    }
+}
+
+fn sidebar_body(mut v: ui.View<Msg>, s: State, width: f32) {
+    v.row("header", ui.Box { w: .Fill, h: pt(48.0) }) { mut v => v.space() }
+    carries_window(mut v, s)
+    let area = open_area(mut v, s, "bots", .Bots, .Fill, 0.0)
+    v.col("rows", ui.Box { w: .Fill, gap: 4.0, pad: insets(8.0, 0.0, 8.0, 16.0) }) { mut v =>
+        for i in 0..s.w.threads.len() { if s.w.threads[i].parent == 0 { bot_row(mut v, s, i, width - 16.0) } }
+    }
+    close_area(mut v, s, .Bots, move area)
+    if !s.notice.is_empty() {
+        let look = v.style(ui.Style { bg: .Some(s.colors.surface), radius: ROUND })
+        v.col("notice", ui.Box { w: .Fill, pad: insets(8.0, 0.0, 8.0, 8.0) }) { mut v =>
+            v.col("box", ui.Box { w: .Fill, style: look, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                let rows = s.ruler.wrap(s.notice, width - 40.0, .Body)
+                paragraph(mut v, "words", s.notice, rows, 0, rows.len(), .Body, s.colors.ink, 0, 0, s.colors.ink, s.colors.ink)
+            }
+        }
+    }
+    v.col("links", ui.Box { w: .Fill, gap: 4.0, pad: insets(8.0, 0.0, 8.0, 16.0) }) { mut v =>
+        sidebar_link(mut v, s, "new", .Add, "New bot", s.ready, .Show(.NewBot))
+        sidebar_link(mut v, s, "usage", .Usage, "Usage", s.ready, .Show(.Usage))
+        sidebar_link(mut v, s, "appearance", .Appearance, "Appearance", true, .Menu(!s.menu))
+    }
+}
+
+fn sidebar_link(mut v: ui.View<Msg>, s: State, key: str, icon: Icon, text: str, live: bool, move msg: Msg) {
+    let look = v.style(s.skin(v.scope_id().child(key), .Plain, live))
+    v.row(key, ui.Box { w: .Fill, h: pt(CONTROL), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: look }) { mut v =>
+        v.row("space", ui.Box { w: pt(32.0), h: pt(24.0), align: .Center, justify: .Center }) { mut v => glyph(mut v, s, icon, if live { .Ink } else { .Muted }) }
+        say(mut v, "words", text, .Body, if live { s.colors.ink } else { s.colors.muted })
+    }
+    if live { v.on_click(move msg) }
+}
+
+fn bot_row(mut v: ui.View<Msg>, s: State, bot: u64, width: f32) {
+    let id = v.id_at("bot", bot)
+    let selected = bot == s.selected
+    let busy = s.bot_busy(bot)
+    let unread = s.unread(bot)
+    let t: Face = if selected { .Strong } else { .Body }
+    let face = s.face_of(bot)
+    let look = v.style(s.skin(id, if selected { .Chosen } else { .Plain }, true))
+    let room = width - 16.0 - 48.0 - (if busy { 20.0 } else { 0.0 }) - (if unread > 0 { 36.0 } else { 0.0 })
+    v.row_at("bot", bot, ui.Box { w: .Fill, h: pt(40.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: look }) { mut v =>
+        portrait(mut v, s, id, face, 32)
+        say(mut v, "name", s.ruler.elide(s.w.threads[bot].name, room, t), t, s.colors.ink)
+        v.space()
+        if busy { say(mut v, "busy", "…", .Body, s.colors.muted) }
+        count(mut v, s, unread)
+    }
+    with_imp(mut v, s, id, face, 32, 8.0, 4.0, .Open(bot))
+}
+
+fn conversation(mut v: ui.View<Msg>, s: State, side: bool, visible: f32, width: f32) {
+    let index = s.index_of(side)
+    let t = s.w.threads[index]
+    let f = s.facts(index, side)
+    let worked = !t.work.is_empty()
+    let before: f32 = if side || width > visible { 48.0 } else { most(16.0, 48.0 - s.stage.left) }
+    let after: f32 = 16.0 + (if worked { 40.0 } else { 0.0 }) + (if !side { 40.0 } else if f.can_share { s.ruler.width("Share result", .Body) + 32.0 } else { 0.0 })
+    let look = v.style(if side { s.pane_style() } else { ui.Style { clip_children: visible < width } })
+    v.col(if side { "side" } else { "main" }, ui.Box { w: pt(visible), h: .Fill, align: if s.stage.left > 0.0 { .End } else { .Start }, style: look }) { mut v =>
+        header(mut v, s, t.name, width, before, after, s.kept_for_frame(side), { mut v =>
+            if side { icon_button(mut v, s, "back", if f.back > 0 { "Back" } else { "Close thread" }, .Back, .Plain, true, .LeaveThread) }
+        }, { mut v =>
+            if worked { icon_button(mut v, s, "activity", "Activity", .Terminal, .Plain, true, .Activity(index)) }
+            if side { if f.can_share { button(mut v, s, "share", "Share result", .Plain, true, .Share) } } else { icon_button(mut v, s, "settings", "Settings", .Settings, .Plain, s.ready, .Show(.Settings)) }
+        })
+        v.col("body", ui.Box { w: pt(width), h: .Fill }) { mut v =>
+            talk(mut v, s, side, width)
+            dock(mut v, s, side, index, f, width)
+        }
+    }
+}
+
+fn talk(mut v: ui.View<Msg>, s: State, side: bool, width: f32) {
+    let t = s.talks[if side { 1u64 } else { 0u64 }]
+    let area: Area = .Talk(side)
+    let track = s.tracks[area.slot()]
+    let left = most(MARGIN, std.f32.floor((width - t.width) / 2.0))
+    let up = most(0.0, track.view - t.height)
+    let g = open_area(mut v, s, "talk", area, .Fill, 0.0)
+    let y: f32 = 0.0
+    v.spacer("up", .Fill, pt(up))
+    for i in 0..t.items.len() {
+        let item = t.items[i]
+        if item.y + item.h < track.offset - 400.0 || item.y > track.offset + track.view + 400.0 { continue }
+        v.col_at("item", i, ui.Box { w: .Fill, pad: insets(left + (if item.shape is .Bubble(false) { 0.0 } else { item.x }), item.y - y, 0.0, 0.0) }) { mut v => message(mut v, s, area, i, item) }
+        y = item.y + item.h
+    }
+    v.spacer("down", .Fill, pt(most(0.0, t.height - y)))
+    close_area(mut v, s, area, move g)
+}
+
+fn message(mut v: ui.View<Msg>, s: State, area: Area, i: u64, item: Item) {
+    let (from, to) = s.picked_in(area, i)
+    let c = s.colors
+    match item.shape {
+        .Bubble(mine) => {
+            let look = v.style(ui.Style { bg: .Some(if mine { c.accent } else { c.surface }), radius: ROUNDER, fade_enter: item.fresh && s.desktop_moves })
+            v.row("line", ui.Box { w: .Hug, h: pt(item.h), gap: 8.0 }) { mut v =>
+                if item.author > 0 {
+                    if item.speaks { portrait(mut v, s, area.id().child("face").index(i), s.face_of(item.author - 1), 32) } else { v.spacer("under", pt(FACE), pt(FACE)) }
+                }
+                v.row("bubble", ui.Box { w: pt(item.w), h: .Fill, pad: ui.Insets.xy(12.0, 8.0), style: look }) { mut v =>
+                    paragraph(mut v, "words", item.text, item.rows, 0, item.rows.len(), .Large, if mine { c.on_accent } else { c.ink }, from, to, if mine { c.accent } else { c.ground }, if mine { c.on_accent } else { c.ink })
+                }
+            }
+        }
+        .Note => v.col("note", ui.Box { w: .Fill, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            paragraph(mut v, "words", item.text, item.rows, 0, item.rows.len(), .Body, c.muted, from, to, c.ground, c.ink)
+        }
+        .Card { index, urgent, open } => {
+            let face = if item.face > 0 { s.face_of(item.face - 1) } else { 0 }
+            card(mut v, s, item, open, urgent, s.chats[index].unread, face, .None, .Thread(index))
+        }
+        .Planned { id, urgent } => card(mut v, s, item, false, urgent, 0, 0, .Some(.Clock), .Show(.Schedule(id)))
+        .Papers(paths) => card(mut v, s, item, false, false, 0, 0, .Some(.File), if paths.len() > 1 { .Show(.Files(paths.clone())) } else { .Preview(paths[0].clone()) })
+    }
+}
+
+fn card(mut v: ui.View<Msg>, s: State, item: Item, open: bool, urgent: bool, unread: u64, face: u64, icon: Option<Icon>, move msg: Msg) {
+    let id = v.scope_id().child("card")
+    let look = v.style(s.skin(id, if open { .Chosen } else { .Card }, true))
+    let pictured = face > 0 || icon is .Some(_)
+    let room = item.w - 26.0 - (if pictured { 44.0 } else { 0.0 }) - (if unread > 0 { 36.0 } else { 0.0 })
+    v.row("card", ui.Box { w: pt(item.w), h: pt(item.h), align: .Center, gap: 12.0, pad: ui.Insets.xy(13.0, 9.0), style: look }) { mut v =>
+        if face > 0 { portrait(mut v, s, id, face, 32) }
+        if icon is .Some(which) { v.row("picture", ui.Box { w: pt(32.0), h: pt(32.0), align: .Center, justify: .Center }) { mut v => glyph(mut v, s, which, .Ink) } }
+        v.col("text", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            say(mut v, "title", s.ruler.elide(one_line(item.text), room, .Strong), .Strong, s.colors.ink)
+            if !item.detail.is_empty() { say(mut v, "detail", s.ruler.elide(item.detail, room, .Body), .Body, if urgent { s.colors.ink } else { s.colors.muted }) }
+        }
+        count(mut v, s, unread)
+    }
+    with_imp(mut v, s, id, face, 32, 13.0, 15.0, move msg)
+}
+
+fn dock(mut v: ui.View<Msg>, s: State, side: bool, index: u64, f: Facts, room: f32) {
+    let t = s.w.threads[index]
+    let width = column_width(room)
+    let left = most(MARGIN, std.f32.floor((room - width) / 2.0))
+    let c = s.colors
+    v.col("dock", ui.Box { w: .Fill, gap: 8.0, pad: insets(left, 0.0, room - left - width, 16.0) }) { mut v =>
+        if !f.status.is_empty() {
+            let rows = s.ruler.wrap(f.status, width, .Body)
+            paragraph(mut v, "status", f.status, rows, 0, rows.len(), .Body, c.muted, 0, 0, c.ink, c.ink)
+        }
+        if t.fresh_required { button(mut v, s, "recover", "Continue with a fresh session", .Primary, f.can_recover && !s.recovering, .Recover(index)) }
+        if f.way != .Clear { button(mut v, s, "unblock", if f.way == .Reconnect { "Reconnect" } else { "Choose model" }, .Primary, s.ready, .Unblock(side)) }
+        if !t.approval.is_empty() { approval(mut v, s, side, t, f, width) }
+        composer(mut v, s, side, index, t)
+    }
+}
+
+fn approval(mut v: ui.View<Msg>, s: State, side: bool, t: bots.Thread, f: Facts, width: f32) {
+    let look = v.style(ui.Style { bg: .Some(s.colors.surface), radius: ROUND, fade_enter: s.lively(), enter_dy: 8.0 })
+    let area: Area = .Action(side)
+    let live = f.can_answer && !s.answered[if side { 1u64 } else { 0u64 }]
+    v.col("approval", ui.Box { w: .Fill, gap: 12.0, pad: ui.Insets.all(12.0), style: look }) { mut v =>
+        let rows = s.ruler.wrap(t.action, width - 24.0, .Mono)
+        let (from, to) = s.picked_in(area, 0)
+        let g = open_area(mut v, s, "action", area, .Hug, 240.0)
+        paragraph(mut v, "words", t.action, rows, 0, rows.len(), .Mono, s.colors.ink, from, to, s.colors.ground, s.colors.ink)
+        close_area(mut v, s, area, move g)
+        v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            button(mut v, s, "allow", "Allow once", .Primary, live, .Answer { side, accept: true })
+            button(mut v, s, "decline", "Decline", .Raised, live, .Answer { side, accept: false })
+        }
+    }
+}
+
+fn composer(mut v: ui.View<Msg>, s: State, side: bool, index: u64, t: bots.Thread) {
+    let c = s.colors
+    let focused = !s.ring.is_none() && s.ring == entry_id(side)
+    let look = v.style(ui.Style { bg: .Some(c.surface), radius: ROUND, border_w: if focused { 2.0 } else { 0.0 }, border: if focused { .Some(c.ink) } else { .None } })
+    v.row("composer", ui.Box { w: .Fill, align: .End, gap: 4.0, pad: ui.Insets.all(4.0), style: look }) { mut v =>
+        field(mut v, s, "entry", .Composer(index), "Message ${t.name}", ENTRY)
+        if t.busy { icon_button(mut v, s, "send", if t.stopping { "Stopping" } else { "Stop work" }, .Stop, .Primary, s.ready && !t.stopping, .Compose(index)) } else {
+            icon_button(mut v, s, "send", "Send message", .Send, .Primary, s.can_send(index, side), .Compose(index))
+        }
+    }
+}
+
+const ENTRY: FieldLook = FieldLook { left: 8.0, top: 6.0, right: 8.0, bottom: 4.0, least: 32.0, tallest: 144.0, bg: .None, face: .Large }
+
+fn viewer(mut v: ui.View<Msg>, s: State, width: f32) {
+    let c = s.colors
+    let kind = s.aux_kind()
+    let title = if kind == .Activity { "Activity" } else { file_name(s.viewer.path) }
+    let look = v.style(s.pane_style())
+    v.col("viewer", ui.Box { w: pt(width), h: .Fill, style: look }) { mut v =>
+        header(mut v, s, title, width, 48.0, 16.0, s.kept_for_frame(true), { mut v => icon_button(mut v, s, "back", "Close view", .Back, .Plain, true, .LeaveView) }, { mut _v => () })
+        if kind == .Activity { activity(mut v, s, width) } else {
+            let track = s.tracks[Area.Viewer.slot()]
+            let g = open_area(mut v, s, "content", .Viewer, .Fill, 0.0)
+            match s.viewer.content {
+                .Text { text, rows, .. } => {
+                    let first = (most(0.0, track.offset - 200.0) / 20.0).to_u64()
+                    let end = least(rows.len().to_f32(), (track.offset + track.view + 200.0) / 20.0 + 1.0).to_u64()
+                    let (from, to) = s.picked_in(.Viewer, 0)
+                    v.col("text", ui.Box { w: .Fill, h: pt(rows.len().to_f32() * 20.0 + 24.0), pad: insets(16.0, 8.0 + first.to_f32() * 20.0, 16.0, 0.0) }) { mut v =>
+                        paragraph(mut v, "words", text, rows, first, end, .Mono, c.ink, from, to, c.ground, c.ink)
+                    }
+                }
+                .Picture { image, w, h } => v.row("picture", ui.Box { w: .Fill, justify: .Center, pad: insets(8.0, 0.0, 8.0, 8.0) }) { mut v => v.image("art", ui.Size { w, h }, image) }
+                .Note(text) => {
+                    let rows = s.ruler.wrap(text, width - 32.0, .Body)
+                    v.col("note", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 4.0) }) { mut v => paragraph(mut v, "words", text, rows, 0, rows.len(), .Body, c.muted, 0, 0, c.ink, c.ink) }
+                }
+                .Nothing => {}
+            }
+            close_area(mut v, s, .Viewer, move g)
+        }
+    }
+}
+
+fn activity(mut v: ui.View<Msg>, s: State, width: f32) {
+    let c = s.colors
+    let track = s.tracks[Area.Activity.slot()]
+    let g = open_area(mut v, s, "activity", .Activity, .Fill, 0.0)
+    let y: f32 = 0.0
+    let line = v.style(ui.Style { bg: .Some(mix(c.surface, c.ink, 0.12)) })
+    for i in 0..s.marks.len() {
+        let m = s.marks[i]
+        if m.y + m.h < track.offset - 400.0 || m.y > track.offset + track.view + 400.0 { continue }
+        let stepped = !(m.entry is .Head { .. })
+        v.stack_at("mark", i, ui.Box { w: .Fill, h: pt(m.y + m.h - y) }) { mut v =>
+            if stepped { v.row("rail", ui.Box { w: .Fill, h: .Fill, pad: insets(24.0, 0.0, 0.0, 0.0) }) { mut v => v.rect("line", ui.Box { w: pt(1.0), h: .Fill, style: line }) } }
+            v.col("at", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => mark(mut v, s, i, m, width) }
+        }
+        y = m.y + m.h
+    }
+    v.spacer("down", .Fill, pt(most(0.0, s.marks_height - y)))
+    close_area(mut v, s, .Activity, move g)
+}
+
+fn mark(mut v: ui.View<Msg>, s: State, i: u64, m: Mark, width: f32) {
+    let c = s.colors
+    match m.entry {
+        .Head { work, open, busy, at } => {
+            let when = if busy { "Working…" } else { s.ages.lookup(at) ?? "" }
+            let id = v.scope_id().child("head").child("button")
+            let ringed = v.style(s.skin(id, .Plain, true))
+            v.row("head", ui.Box { w: .Fill, h: pt(STEP), pad: insets(8.0, 0.0, 8.0, 0.0) }) { mut v =>
+                v.row("button", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: ringed }) { mut v =>
+                    let turn = v.style(ui.Style { rotation: if open { 0.0 } else { -90.0 }, animate: s.lively() })
+                    v.image_styled("caret", ui.Size { w: ICON_SIZE, h: ICON_SIZE }, s.icons.image(.Caret, .Muted), turn)
+                    say(mut v, "title", s.ruler.elide(m.text, width - 16.0 - 16.0 - 24.0 - 8.0 - s.ruler.width(when, .Body), .Strong), .Strong, c.ink)
+                    v.space()
+                    say(mut v, "when", when, .Body, c.muted)
+                }
+                v.on_click(.Unfold { work, step: "" })
+            }
+        }
+        .Step { work, id, icon, split, result, bad, last, at, timed, opens } => {
+            let when = if timed { s.ages.lookup(at) ?? "" } else { "" }
+            let button_id = v.scope_id().child("step").child("button")
+            let look = v.style(s.skin(button_id, .Plain, opens))
+            let color = if last { c.ink } else { c.muted }
+            let room = width - 29.0 - 8.0 - 16.0 - 24.0 - (if result.is_empty() { 0.0 } else { s.ruler.width(result, .Body) + 9.0 }) - (if when.is_empty() { 0.0 } else { s.ruler.width(when, .Body) + 9.0 })
+            v.row("step", ui.Box { w: .Fill, h: pt(STEP), pad: insets(29.0, 0.0, 8.0, 0.0) }) { mut v =>
+                v.row("button", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: look }) { mut v =>
+                    glyph(mut v, s, icon, if bad { .Accent } else if last { .Ink } else { .Muted })
+                    v.row("words", ui.Box { w: .Hug }) { mut v =>
+                        let label = m.text[0..split].clone()
+                        let object = m.text[split..m.text.len()].clone()
+                        let taken = s.ruler.width(label, .Body)
+                        if split > 0 { say(mut v, "label", s.ruler.elide(label, room, .Body), .Body, color) }
+                        if !object.is_empty() && taken + 24.0 < room { say(mut v, "object", s.ruler.elide(object, room - taken, .Mono), .Mono, color) }
+                    }
+                    v.space()
+                    if !result.is_empty() { say(mut v, "result", result, .Body, c.ink) }
+                    if !when.is_empty() { say(mut v, "when", when, .Body, c.muted) }
+                }
+                if opens { v.on_click(.Unfold { work, step: id.clone() }) }
+            }
+        }
+        .Under { typed } => {
+            let (from, to) = s.picked_in(.Activity, i)
+            let look = v.style(ui.Style { bg: .Some(c.surface), radius: ROUND, fade_enter: s.lively() })
+            v.row("under", ui.Box { w: .Fill, h: pt(m.h), pad: insets(UNDER_LEFT - 12.0, 0.0, 16.0, 0.0) }) { mut v =>
+                v.col("box", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 8.0), style: look }) { mut v =>
+                    paragraph(mut v, "words", m.text, m.rows, 0, m.rows.len(), if typed { .Mono } else { .Body }, c.ink, from, to, c.ground, c.ink)
+                }
+            }
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { bg: .Some(s.colors.ground), color: .Some(s.colors.ink) })
+    let g = s.sight()
+    v.stack("app", ui.Box { w: .Fill, h: .Fill, style: look }) { mut v =>
+        sidebar_toggle(mut v, s)
+        v.row("panes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.stage.left > 0.0 { sidebar(mut v, s, s.stage.left, s.plan().narrow) }
+            if g.main > 0.0 { if s.w.threads.is_empty() { waiting(mut v, s, g.main) } else { conversation(mut v, s, false, g.main, g.main_room) } }
+            if g.gap > 0.0 { divider(mut v, s, g.gap) }
+            if g.aux_room > 0.0 { right_pane(mut v, s, g) }
+        }
+        if s.slides() { leaving(mut v, s) }
+        if s.framed { frame_controls(mut v, s) }
+        if s.menu { appearance_menu(mut v, s) }
+        if s.top() is .Some(sheet) { sheet_view(mut v, s, sheet) }
+        if !s.tip.is_empty() { tooltip(mut v, s) }
+        if s.framed && !s.maximized { edges(mut v, s) }
+    }
+}
+
+fn right_pane(mut v: ui.View<Msg>, s: State, g: Sight) {
+    let look = v.style(ui.Style { clip_children: true })
+    v.row("aux", ui.Box { w: pt(g.aux), h: .Fill, justify: .End, style: look }) { mut v =>
+        if s.aux_kind() != .Nothing { viewer(mut v, s, g.aux_room) } else if s.index_of(true) < s.w.threads.len() { conversation(mut v, s, true, g.aux_room, g.aux_room) }
+    }
+}
+
+fn divider(mut v: ui.View<Msg>, s: State, width: f32) {
+    let id = v.scope_id().child("divider")
+    let active = v.is_hovered(id) || s.held == .Divider
+    let look = v.style(ui.Style { bg: .Some(if active { s.colors.muted } else { s.colors.surface }) })
+    let ring = v.style(if s.ring == id { ui.Style { border_w: 2.0, border: .Some(s.colors.ink) } } else { ui.Style {} })
+    v.row("divider", ui.Box { w: pt(width), h: .Fill, justify: .Center, style: ring }) { mut v => v.rect("line", ui.Box { w: pt(1.0), h: .Fill, style: look }) }
+    let aux = s.plan().aux
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button, clicks } => if button != .Left { .Pass } else if clicks == 2 { ui.Reply<Msg>.Send(.DivideReset) } else { .Send(.Hold(.Divider)) }
+            .Move => if s.held != .Divider { .Pass } else { .Send(.Divide(s.width - (e.rect.x + e.x) - DIVIDER / 2.0)) }
+            .Up { .. } | .Cancel => .Send(.Hold(.Nothing))
+            .Key { key, .. } => match key {
+                .Left => .Send(.Divide(aux + 24.0))
+                .Right => .Send(.Divide(aux - 24.0))
+                _ => .Pass
+            }
+            _ => .Pass
+        }
+    })
+}
+
+fn tooltip(mut v: ui.View<Msg>, s: State) {
+    let c = s.colors
+    let w = s.ruler.width(s.tip, .Body) + 16.0
+    let x = most(4.0, least(s.width - w - 4.0, s.tip_at.x + s.tip_at.w / 2.0 - w / 2.0))
+    let below = s.tip_at.y + s.tip_at.h + 4.0
+    let y = if below + 28.0 > s.height { s.tip_at.y - 32.0 } else { below }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let look = v.style(ui.Style { bg: .Some(c.ink), radius: ROUND, fade_enter: s.desktop_moves })
+    v.col("tip", ui.Box { w: .Fill, h: .Fill, pad: insets(x, y, 0.0, 0.0), style: layer }) { mut v =>
+        v.row("box", ui.Box { w: .Hug, h: pt(28.0), align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: look }) { mut v => say(mut v, "words", s.tip, .Body, c.ground) }
+    }
+}

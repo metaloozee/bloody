@@ -1,209 +1,309 @@
 namespace desktop
 
-extern service Window {
-    fn begin(user: [u8], memory_reserved: u64) = "window_begin"
-    fn observe(index: u64, parent: u64, replies: u64, messages: u64, last_sent: [u8], visible: bool) = "window_observe"
-    fn bot(index: u64, name: [u8], look: u64, busy: bool, selected: bool) = "window_bot"
-    fn provider(which: u64, account: [u8], connection: [u8], connected: bool, installed: bool, usage: [u8], reason: [u8], credits: [u8]) = "window_provider"
-    fn providers_end() = "window_providers_end"
-    fn model(provider: u64, id: [u8], name: [u8]) = "window_model"
-    fn settings(provider: u64, model: [u8], mode: u64, active: bool, has_session: bool, pending: bool) = "window_settings"
-    fn memory(id: u64, text: [u8], always: bool) = "window_memory"
-    fn schedule(id: u64, title: [u8], task: [u8], cadence: [u8], next: [u8], paused: bool, stopped: bool, running: bool) = "window_schedule"
-    fn occurrence(at: [u8], outcome: [u8]) = "window_occurrence"
-    fn schedule_card(id: u64, title: [u8], detail: [u8], problem: bool) = "window_schedule_card"
-    fn limit(provider: u64, name: [u8], left: u64, minutes: u64, resets_at: u64) = "window_limit"
-    fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool, back: u64) = "window_panel"
-    fn unblock(way: u64, bot: u64, provider: [u8]) = "window_unblock"
-    fn message(mine: bool, face: u64, text: [u8]) = "window_message"
-    fn note(face: u64, text: [u8]) = "window_note"
-    fn unsent(index: u64, text: [u8]) = "window_unsent"
-    fn files(paths: [u8], count: u64) = "window_files"
-    fn work(id: u64, title: [u8], at: u64, busy: bool) = "window_work"
-    fn step(id: [u8], icon: u64, label: [u8], object: [u8], detail: [u8], result: [u8], at: u64) = "window_step"
-    fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], waiting: bool, open: bool) = "window_card"
-    fn activity(status: [u8], state: [u8], token: [u8], action: [u8], can_answer: bool, fresh: bool, can_recover: bool, retry: bool) = "window_activity"
-    fn end(has_side: bool, can_reconnect: bool, stops_work: bool) = "window_end"
+const DOOR: str = "window.sock"
+
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Bloody", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: s.first_width, h: s.first_height }, min: .Some(ui.app.Size { w: 360.0, h: 360.0 }), close: .Ask }
+        theme: if s.dark() { .Dark } else { .Light }
+        motion: if s.lively() { .Full } else { .Instant }
+        capacity: 1024
+    })
+    sh.on_close(.Close)
+    sh.on_change({ w => Msg.WindowChanged { width: w.w, height: w.h, scale: w.scale, focused: w.focused } })
+    sh.on_quit(.Close)
+    if s.socket >= 0 { sh.fd(s.socket, .Readable) }
+    if s.door >= 0 { sh.fd(s.door, .Knocked) }
+    if s.desktop >= 0 { sh.fd(s.desktop, .DesktopChanged) }
+    if s.focused && s.in_field() { sh.every("blink", std.time.millis(600), .Blink) }
+    if s.viewer.kind != .Nothing || !s.sheets.is_empty() { sh.every("minute", std.time.seconds(5), .Minute) }
+    if s.chats.any({ c => !c.sending.is_empty() || (c.met && c.edit.text != c.saved) }) { sh.every("settle", std.time.millis(250), .Settle) }
+    if s.tip_due > 0 { sh.at("tip", s.tip_due, .Nothing) }
+    if s.moving_imps || s.slides() || s.tracks.any({ t => t.since > 0 }) { sh.frame() }
 }
 
-priv fn mode(p: bots.Permission) -> u64 {
-    match p {
-        .AskMe => 0,
-        .ApproveForMe => 1,
-        .FullAccess => 2,
-    }
+fn State.dark(s: State) -> bool { s.scheme == .Dark || (s.scheme == .System && s.desktop_dark) }
+
+fn State.in_field(s: State) -> bool {
+    s.focus == entry_id(false) || s.focus == entry_id(true) || s.sheets.contains(.NewBot) || s.sheets.contains(.Remember)
 }
 
-priv fn slot(p: bots.Provider) -> u64 {
-    match p {
-        .Codex => 0,
-        .Claude => 1,
-    }
-}
-
-priv fn show_provider(p: bots.Provider, account: str, connection: str, connected: bool, installed: bool, usage: bots.Usage) needs { Window } {
-    Window.provider(slot(p),account,connection,connected,installed,usage.state,usage.reason,usage.credits)
-    for limit in usage.limits { Window.limit(slot(p),limit.name,limit.left,limit.minutes,limit.resets_at) }
-}
-
-/// Names what an idle thread is waiting on: another bot, or its own side thread.
-priv fn awaited(w: bots.Workspace, index: u64) -> str {
-    for t in w.threads {
-        if t.parent == index + 1 && t.report != .Settled {
-            return if t.owner > 0 { w.threads[t.owner - 1].name.clone() } else { t.name.clone() }
+fn State.follow_desktop(mut s: State) needs { std.sys.Fs } {
+    let heard = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(s.desktop)
+    let n = std.sys.Fs.read_some(fd, mut heard) ?? 0u64
+    let _ = std.os.into_raw(move fd)
+    for i in 0..n {
+        match heard.byte(i) {
+            'd' => s.desktop_dark = true
+            'l' => s.desktop_dark = false
+            'm' => s.desktop_moves = true
+            's' => s.desktop_moves = false
+            _ => {}
         }
     }
-    ""
 }
 
-/// A bot's portrait belongs beside its words only where two bots talk.
-priv fn face(t: bots.Thread, m: bots.Message) -> u64 {
-    if t.owner == 0 || m.mine { 0 } else if m.from > 0 { m.from } else { t.owner }
+fn press_tab(mut scene: ui.Scene<Msg>, mut s: State, back: bool) {
+    scene.input_with(mut s, .Key { key: .Tab, mods: ui.Mods { shift: back } }, draw, { mut st, move msg, move cmds =>
+        let queue = move cmds
+        on(mut st, move msg, mut queue)
+        queue
+    })
 }
 
-priv fn schedule_card(s: bots.Schedule) needs { Window } {
-    let running = bots.running(s)
-    let last = bots.last_run(s) ?? bots.Occurrence { due: 0, at: "", outcome: .Completed }
-    let problem = s.state == .Active && !running && last.outcome != .Completed
-    let detail = if s.state == .Stopped { "Stopped" } else if s.state == .Paused { "Paused" } else if problem {
-        "${bots.outcome_name(last.outcome)} ${last.at}"
-    } else if running { "Working…" } else { bots.cadence(s) }
-    Window.schedule_card(s.id,s.title,detail,problem)
+fn find_pointer(mut scene: ui.Scene<Msg>, mut s: State) {
+    let (x, y) = (scene.eph.pointer_x, scene.eph.pointer_y)
+    if x < 0.0 || y < 0.0 { return }
+    scene.input_with(mut s, .Move { x, y }, draw, { mut st, move msg, move cmds =>
+        let queue = move cmds
+        on(mut st, move msg, mut queue)
+        queue
+    })
 }
 
-priv fn card(w: bots.Workspace, index: u64, author: u64, open: u64) needs { Window } {
-    let t = w.threads[index]
-    let expects = !t.busy && !t.fresh_required && bots.waiting(w,index)
-    let detail = if expects {
-        "Waiting for ${awaited(w,index)}"
-    } else if t.busy || !t.approval.is_empty() || !t.status.is_empty() {
-        t.status.clone()
-    } else if t.history.len() > 1 || (!t.history.is_empty() && t.history[0].mine) {
-        t.history[t.history.len() - 1].text.clone()
-    } else { "" }
-    let face = if t.owner > 0 { t.owner } else { 0 }
-    Window.card(index,face,author,t.name,detail,!t.approval.is_empty() || t.fresh_required,index == open)
+fn release_pointer(mut scene: ui.Scene<Msg>, mut s: State) {
+    scene.input_with(mut s, .Cancel, draw, { mut st, move msg, move cmds =>
+        let queue = move cmds
+        on(mut st, move msg, mut queue)
+        queue
+    })
 }
 
-priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open: u64) needs { Window } {
-    let side = t.parent != 0
-    let subtitle = if side { "Side thread" } else if index == 0 { "Chief of staff" } else { t.instructions.clone() }
-    let onboarding = index == 0 && w.onboarding < 2
-    let available = bots.available(w,t)
-    let enabled = !pending && !t.busy && (onboarding || available)
-    let can_share = side && t.owner == 0 && !pending && !t.busy && !w.threads[t.parent - 1].busy &&
-        t.state == "completed" && t.status.is_empty() && !t.history.is_empty() && !t.history[t.history.len() - 1].mine
-    Window.panel(side,index,t.name,subtitle,enabled && !t.fresh_required,t.busy,t.stopping,can_share,if side && w.threads[t.parent - 1].parent > 0 { t.parent - 1 } else { 0 })
-    // Each pane names its own way out: another bot's thread can need another provider.
-    let way: u64 = if pending || t.busy || t.fresh_required || onboarding || available { 0 } else if bots.reachable(w,t) { 1 } else if bots.blocker(w,t).ends_with("…") { 0 } else { 2 }
-    Window.unblock(way,bots.owner_of(w,index),if t.model.is_empty() { "" } else { bots.provider_name(t.provider) })
-    // Threads from before cards existed have no link, so list them first.
-    for i in 0..w.threads.len() {
-        if w.threads[i].parent == index + 1 && !t.history.any({ m => m.thread == i + 1 }) { card(w,i,0,open) }
+fn is_backdrop(id: ui.Id) -> bool {
+    for pane in PANES { if id == pane.header() { return true } }
+    for edge in EDGES { if id == edge_id(edge) { return true } }
+    for path in ["app/sheet/shade", "app/menu/around", "app/leaving/bots", "app/leaving/aux"] { if id == place(path) { return true } }
+    false
+}
+
+fn State.passes(s: State, stop: ui.Id) -> bool {
+    if is_backdrop(stop) { return true }
+    for area in ALL_AREAS { if stop == area.id() { return !s.tracks[area.slot()].overflows() } }
+    false
+}
+
+fn leave_idle_stops(mut scene: ui.Scene<Msg>, mut s: State, back: bool) {
+    for _ in 0..AREAS + PANES.len + EDGES.len {
+        if !s.passes(scene.focused()) { return }
+        press_tab(mut scene, mut s, back)
     }
-    let cut_off = false
-    for m in t.history {
-        if !m.ended.is_empty() {
-            Window.note(face(t,m),if cut_off { "${m.text} The reply above is unfinished." } else { m.text.clone() })
-            continue
-        }
-        cut_off = m.unfinished
-        if m.thread > 0 && m.thread <= w.threads.len() { card(w,m.thread - 1,face(t,m),open) } else if m.schedule > 0 && m.schedule <= t.schedules.len() { schedule_card(t.schedules[m.schedule - 1]) } else if !m.files.is_empty() {
-            Window.files(m.text,m.files.len())
-        } else { Window.message(m.mine,face(t,m),m.text) }
-    }
-    if !t.draft.is_empty() { Window.message(false,t.owner,t.draft) }
-    let ended = !t.busy && bots.shows_ending(t)
-    let status = if ended && t.status == t.history[t.history.len() - 1].text {
-        ""
-    } else if !t.status.is_empty() {
-        t.status.clone()
-    } else if pending {
-        "Waiting for the execution settings to take effect."
-    } else if !enabled && !t.busy && !bots.reachable(w,t) {
-        bots.blocker(w,t)
-    } else { "" }
-    for work in t.work {
-        Window.work(work.id,work.title,work.at,work.outcome.is_empty() && work.id > 0)
-        for s in work.steps {
-            let line = step_line(s)
-            Window.step(s.id,line.icon,line.label,line.object,line.detail,line.result,s.at)
-        }
-        if work.outcome.is_empty() { continue }
-        let line = ending_line(work)
-        Window.step("end",line.icon,line.label,line.object,line.detail,line.result,work.ended)
-    }
-    Window.activity(status,if ended { "" } else { t.state.clone() },t.approval,t.action,(w.connected || t.provider == .Claude) && !t.stopping && !pending,t.fresh_required,enabled && available,t.retry_pending)
 }
 
-@export("bloody_desktop")
-pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
-    let c = std.json.Cursor.new(data)
-    let protocol = c.u64_or("protocol",0) ?? { return 0 }
-    if protocol != 1 { return -1 }
-    let w = c.decode<bots.Workspace>() ?? { return 0 }
-    if selected >= w.threads.len() { return 0 }
-    let t = w.threads[selected]
-    let has_side = side > 0 && side < w.threads.len() && side != selected && bots.root(w,side) == selected
-    let memory_reserved: u64 = if selected == 0 && w.onboarding < 2 { 2 - w.onboarding.to_u64() } else { 0 }
-    Window.begin(bots.user_name(w),memory_reserved)
-    // Without either program, both rows say what to install.
-    let neither = w.missing && w.claude.missing
-    show_provider(.Codex,w.account,w.connection,w.connected,!w.missing || neither,w.usage)
-    for m in w.models { Window.model(0,m,m) }
-    show_provider(.Claude,w.claude.account,w.claude.connection,w.claude.connected,!w.claude.missing || neither,w.claude.usage)
-    for m in w.claude.models { Window.model(1,m.id,m.name) }
-    Window.providers_end()
-    let stops_work = w.threads.any({ item => item.busy && item.provider == .Codex })
-    let reconnect = !w.connected || !stops_work
-    for i in 0..w.threads.len() {
-        let item = w.threads[i]
-        if item.provider == .Codex && item.busy && (item.stopping || item.status.starts_with("Stop unconfirmed.")) { reconnect = true }
-        let replies: u64 = 0
-        let last_sent: u64 = item.history.len()
-        for j in 0..item.history.len() {
-            let m = item.history[j]
-            if m.mine { last_sent = j } else if m.schedule == 0 && m.files.is_empty() && !m.unfinished && m.ended != "stopped" { replies += 1 }
-        }
-        Window.unsent(i,item.unsent)
-        let top = if item.parent > 0 { bots.root(w,i) + 1 } else { 0 }
-        let visible = i == selected || (has_side && i == side)
-        if last_sent < item.history.len() {
-            Window.observe(i,top,replies,item.history.len(),item.history[last_sent].text,visible)
-        } else {
-            Window.observe(i,top,replies,item.history.len(),"",visible)
-        }
+fn pass_idle_stops(mut scene: ui.Scene<Msg>, mut s: State) {
+    let from = s.focus
+    if !scene.focus_visible() || scene.focused() == from || scene.focused() == s.aimed { return }
+    leave_idle_stops(mut scene, mut s, false)
+    if scene.focused() != from { return }
+    press_tab(mut scene, mut s, true)
+    leave_idle_stops(mut scene, mut s, true)
+}
+
+fn accepted(listener: std.os.Fd) -> i32 needs { std.sys.Unix } {
+    let fd = std.sys.Unix.accept(listener) ?? { return -1 }
+    std.os.into_raw(move fd)
+}
+
+fn listening(path: str) -> i32 needs { std.sys.Unix } {
+    let fd = std.sys.Unix.listen_with_mode(path, 4, 0o600) ?? { return -1 }
+    std.os.into_raw(move fd)
+}
+
+fn State.answer_door(mut s: State) needs { std.sys.Net, std.sys.Unix } {
+    let fd = std.os.from_raw(s.door)
+    let caller = accepted(fd)
+    let _ = std.os.into_raw(move fd)
+    hang_up(caller)
+    s.errands.push(.Raise)
+}
+
+fn run() -> u8 needs { ui.WindowHost, Host, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let data = folder("XDG_DATA_HOME", ".local/share")
+    let settings = "${folder("XDG_CONFIG_HOME", ".config")}/window.ini"
+    let door = "${data}/${DOOR}"
+    let other = dial(door)
+    if other >= 0 {
+        hang_up(other)
+        return 0
     }
-    let active = t.busy
-    let has_session = !t.session.is_empty() || t.fresh_required
-    for i in 0..w.threads.len() {
-        let item = w.threads[i]
-        if item.parent == 0 {
-            let working = item.busy
-            for j in 0..w.threads.len() {
-                if w.threads[j].busy && (bots.root(w,j) == i || bots.owner_of(w,j) == i) { working = true }
+    let s = State {}
+    for _ in 0..AREAS { s.tracks.push(Track {}) }
+    s.load_preferences(settings)
+    s.first_width = s.width
+    s.first_height = s.height
+    s.kept_width = s.width
+    s.kept_height = s.height
+    if std.sys.Env.arg(0) is .Some("--open") {
+        s.selected = std.num.parse_u64(std.sys.Env.arg(1) ?? "0") ?? 0u64
+        s.side = std.num.parse_u64(std.sys.Env.arg(2) ?? "0") ?? 0u64
+    }
+    s.socket = reach_service("${data}/service.sock")
+    if s.socket < 0 { s.notice = UNREACHABLE }
+    Host.meet_desktop(s.maximized)
+    std.sys.Fs.remove(door) ?? {}
+    s.door = listening(door)
+    s.desktop = Host.follow_desktop()
+    let fonts = ui.app.FontSet.new()
+    fonts.add(REGULAR, "/proc/self/fd/${Host.font(0)}")
+    fonts.add(SEMIBOLD, "/proc/self/fd/${Host.font(1)}")
+    fonts.add(MONO, "/proc/self/fd/${Host.font(2)}")
+    add_script_fonts(mut fonts)
+    let inbox = std.bytes.Bytes.new()
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_fonts(move fonts)
+    let greeted = false
+    let shown_dark = false
+    let shown_scale: f32 = 0.0
+    let shown_look: Look = .Arrow
+    let pointed = false
+    while r.next(mut s, shell, { _id, st: State, mut v => draw(st, mut v) }, on) {
+        if r.has_open_error(ui.app.MAIN) { return 1 }
+        s.now = r.now_ns()
+        s.wall = (std.time.wall_ns() / 1000000000).to_u64()
+        let changed = s.touched
+        s.touched = false
+        if s.desktop_changed {
+            s.desktop_changed = false
+            s.follow_desktop()
+        }
+        if s.knocked {
+            s.knocked = false
+            s.answer_door()
+        }
+        let news = false
+        if s.readable && s.socket >= 0 {
+            if !receive(s.socket, mut inbox) { s.cut_off(LOST) }
+            s.read_lines(mut inbox)
+            news = true
+        }
+        s.readable = false
+        if !s.joined {
+            s.joined = true
+            s.framed = Host.join_window()
+            changed = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) {
+            if info.scale != s.scale || info.w != s.width || info.h != s.height {
+                s.scale = info.scale
+                s.width = info.w
+                s.height = info.h
+                s.rearranged = true
             }
-            Window.bot(i,item.name,item.face,working,i == selected)
         }
-        if bots.chain(w,i).contains(selected) {
-            if item.busy { active = true }
-            if !item.session.is_empty() || item.fresh_required { has_session = true }
+        if s.framed {
+            let maximized = Host.window_maximized(s.kept_width, s.kept_height)
+            if maximized != s.maximized { changed = true }
+            s.maximized = maximized
+        }
+        if !s.maximized {
+            s.kept_width = s.width
+            s.kept_height = s.height
+        }
+        let seen = Seen {}
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            if r.take_slot(ix) is .Some(lw) {
+                let slot = move lw
+                if s.let_go {
+                    s.let_go = false
+                    release_pointer(mut slot.session.scene, mut s)
+                }
+                if s.repoint && s.pressed.is_none() {
+                    s.repoint = false
+                    find_pointer(mut slot.session.scene, mut s)
+                }
+                pass_idle_stops(mut slot.session.scene, mut s)
+                seen = seen_in(slot.session.scene)
+                r.restore_slot(ix, move slot)
+            }
+        }
+        let errands = std.mem.take(mut s.errands)
+        r.with_window(ui.app.MAIN, { mut window =>
+            if shown_scale != s.scale {
+                s.measure(window)
+                s.learn(window, "…’·•—–“”‘₹€£")
+                s.draw_faces(mut window)
+                news = true
+            }
+            if shown_scale != s.scale || shown_dark != s.dark() {
+                s.colors = palette(s.dark())
+                s.icons.show(mut window, s.scale, s.colors)
+                shown_scale = s.scale
+                shown_dark = s.dark()
+                pointed = false
+                changed = true
+            }
+            if news {
+                s.learn_workspace(window)
+                s.rearranged = true
+            }
+            for errand in errands {
+                match errand {
+                    .Ask(request) => s.tell(request)
+                    .Copy(text) => { let _ = window.clipboard_write(text) }
+                    .Paste(field) => if window.clipboard_read() is .Some(text) {
+                        s.learn(window, text)
+                        s.field(field, .Insert(if field == .Name { one_line(text) } else { text.clone() }))
+                    }
+                    .Raise => {
+                        window.set_visible(false)
+                        window.set_visible(true)
+                    }
+                    .KeepPreferences => s.unkept = true
+                    .Frame(control) => {
+                        match control {
+                            .Minimize => Host.ask_window(0, 0)
+                            .Maximize => Host.ask_window(1, 0)
+                            .Move => Host.ask_window(2, 0)
+                            .Resize(edge) => Host.ask_window(3, edge.code())
+                            .Menu => Host.ask_window(4, 0)
+                        }
+                        s.let_go = !(control == .Minimize || control == .Maximize)
+                        changed = true
+                    }
+                }
+            }
+            if changed || news { s.load_viewer(mut window) }
+            if s.show_imps(mut window) { changed = true }
+        })
+        if s.move_panes() { changed = true }
+        if s.rearranged || s.aged {
+            s.rearranged = false
+            s.arrange()
+            s.tell_ages()
+            s.aged = false
+            s.uncover()
+            changed = true
+        }
+        if s.arrange_fields() { changed = true }
+        if s.glide() { changed = true }
+        let adrift = s.keys && seen.focused.is_none() && !s.focus.is_none() && s.aimed.is_none()
+        if s.absorb(seen) { changed = true }
+        let look = s.look()
+        if look != shown_look || !pointed {
+            shown_look = look
+            pointed = Host.point(look.code(), s.scale)
+            r.with_window(ui.app.MAIN, { mut window => let _ = window.set_cursor(look.toolkit()) })
+        }
+        if s.unkept && s.held != .Divider {
+            s.unkept = false
+            s.keep_preferences(settings)
+        }
+        if s.ready && (!greeted || adrift) {
+            greeted = true
+            r.send(mut s, ui.app.MAIN, .Refocus, on)
+        }
+        if changed {
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
         }
     }
-    Window.settings(slot(t.provider),t.model,mode(t.permission),active,has_session,t.pending_settings)
-    for item in t.memory { Window.memory(item.id,item.text,item.always) }
-    for s in t.schedules {
-        Window.schedule(s.id,s.title,s.task,bots.cadence(s),s.next_at,s.state == .Paused,s.state == .Stopped,bots.running(s))
-        for run in s.runs { Window.occurrence(run.at,bots.outcome_name(run.outcome)) }
-    }
-    let open = if has_side { side } else { w.threads.len() }
-    // A thread can hold threads of its own. The main conversation marks the one that leads there.
-    while has_side && w.threads[open].parent != selected + 1 { open = w.threads[open].parent - 1 }
-    draw(w,t,selected,t.pending_settings,open)
-    if has_side {
-        let held = bots.chain(w,side).any({ bot => w.threads[bot].pending_settings })
-        draw(w,w.threads[side],side,held,w.threads.len())
-    }
-    Window.end(has_side,reconnect,stops_work)
-    1
+    s.save_drafts(true)
+    for errand in s.errands.clone() { if errand is .Ask(request) { s.tell(request) } }
+    s.keep_preferences(settings)
+    hang_up(s.socket)
+    std.sys.Fs.remove(door) ?? {}
+    0
 }
+
+pub fn main() -> u8 { provide { ui.WindowHost, Host, std.sys.Host } { run() } }

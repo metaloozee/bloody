@@ -1,0 +1,613 @@
+namespace desktop.imp
+
+pub const COUNT: u64 = 12
+pub const NAMES: [str; 12] = ["Bite", "Pip", "Bramble", "Drowse", "Crown", "Fizz", "Rook", "Petal", "Dash", "Oracle", "Imp", "Jinx"]
+const ORDER: [u64; 12] = [11, 3, 4, 8, 6, 7, 1, 9, 10, 5, 2, 12]
+
+@derive(Copy, Eq)
+pub enum Look { Bite, Pip, Bramble, Drowse, Crown, Fizz, Rook, Petal, Dash, Oracle, Imp, Jinx }
+
+pub fn automatic(bot: u64) -> u64 {
+    if bot == 0 { ORDER[0] } else { ORDER[1 + (bot - 1) % 11] }
+}
+
+pub fn look_of(face: u64) -> Look {
+    match face {
+        1 => .Bite,
+        2 => .Pip,
+        3 => .Bramble,
+        4 => .Drowse,
+        5 => .Crown,
+        6 => .Fizz,
+        7 => .Rook,
+        8 => .Petal,
+        9 => .Dash,
+        10 => .Oracle,
+        12 => .Jinx,
+        _ => .Imp,
+    }
+}
+
+@derive(Copy)
+struct Model {
+    color: u32
+    width: f32
+    height: f32
+    horn: V3
+    tip: f32
+    frequency: f32
+    damping: f32
+}
+
+fn made(color: u32, width: f32, height: f32, x: f32, y: f32, z: f32, tip: f32, frequency: f32, damping: f32) -> Model {
+    Model { color: color, width: width, height: height, horn: v3(x, y, z), tip: tip, frequency: frequency, damping: damping }
+}
+
+fn model(look: Look) -> Model {
+    match look {
+        .Imp => made(0xed1031, 0.79, 0.68, 0.72, 0.77, 0.05, 0.07, 18.0, 5.0),
+        .Pip => made(0xff454b, 0.69, 0.72, 0.47, 0.63, 0.05, 0.145, 22.0, 4.0),
+        .Bramble => made(0xb01030, 0.81, 0.62, 0.89, 0.40, 0.05, 0.05, 30.0, 6.0),
+        .Drowse => made(0x992349, 0.84, 0.55, 0.69, 0.34, -0.28, 0.19, 11.0, 4.0),
+        .Crown => made(0xd30b27, 0.76, 0.67, 0.64, 0.65, 0.05, 0.065, 17.0, 8.0),
+        .Fizz => made(0xff5634, 0.73, 0.64, 0.605, 0.59, 0.05, 0.195, 26.0, 4.0),
+        .Rook => made(0x89102d, 0.80, 0.71, 0.41, 0.69, 0.05, 0.095, 20.0, 8.0),
+        .Petal => made(0xff4166, 0.73, 0.66, 0.24, 0.78, -0.155, 0.16, 14.0, 5.0),
+        .Dash => made(0xe92918, 0.77, 0.59, 0.88, 0.50, -0.49, 0.052, 28.0, 7.0),
+        .Oracle => made(0xa30d51, 0.735, 0.70, 0.54, 0.67, 0.05, 0.072, 12.0, 5.0),
+        .Bite => made(0xce1321, 0.82, 0.61, 0.63, 0.52, 0.05, 0.12, 23.0, 6.0),
+        .Jinx => made(0xed2454, 0.74, 0.68, 0.70, 0.70, 0.05, 0.085, 16.0, 3.6),
+    }
+}
+
+@derive(Copy)
+struct V3 { x: f32, y: f32, z: f32 }
+
+@inline(always)
+fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x: x, y: y, z: z } }
+@inline(always)
+fn square(x: f32) -> f32 { x * x }
+@inline(always)
+fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+fn between(x: f32, low: f32, high: f32) -> f32 { if x < low { low } else if x > high { high } else { x } }
+@inline(always)
+fn unit(x: f32) -> f32 { between(x, 0.0, 1.0) }
+@inline(always)
+fn length(v: V3) -> f32 { (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() }
+@inline(always)
+fn offset(a: V3, b: V3, f: f32) -> V3 { v3(a.x + b.x * f, a.y + b.y * f, a.z + b.z * f) }
+
+const STRETCH: u64 = 0
+const LEAN: u64 = 1
+const SWAY: u64 = 2
+const LIFT: u64 = 3
+const YAW: u64 = 4
+const PITCH: u64 = 5
+const DROP_X: u64 = 6
+const DROP_Y: u64 = 7
+const DROP_SIZE: u64 = 8
+const AXES: u64 = 9
+const RESTING: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.21, 0.0, 0.0, 0.0, 0.0]
+
+@derive(Copy)
+pub struct Pose {
+    position: [f32; 9]
+    wink: f32
+    expression: f32
+}
+
+@derive(Copy)
+struct Horn {
+    base: V3
+    axis: V3
+    radius: f32
+    slope: f32
+    taper: f32
+    height: f32
+    blend: f32
+}
+
+fn horn(base: V3, tip: V3, r: f32, end: f32, blend: f32) -> Horn {
+    let axis = offset(tip, base, -1.0)
+    let height = length(axis)
+    let slope = (r - end) / height
+    Horn {
+        base: base,
+        axis: v3(axis.x / height, axis.y / height, axis.z / height),
+        radius: r,
+        slope: slope,
+        taper: slope / (1.0 - square(slope)).sqrt(),
+        height: height,
+        blend: blend,
+    }
+}
+
+fn no_horn() -> Horn {
+    Horn { base: v3(0.0, 0.0, 0.0), axis: v3(0.0, 0.0, 0.0), radius: 0.0, slope: 0.0, taper: 0.0, height: 0.0, blend: 0.0 }
+}
+
+@inline(always)
+fn merge(a: f32, b: f32, k: f32) -> f32 {
+    let overlap = k - (a - b).abs()
+    least(a, b) - (if overlap > 0.0 { square(overlap) / (4.0 * k) } else { 0.0 })
+}
+
+@inline(always)
+fn sculpt(d: f32, p: V3, h: Horn) -> f32 {
+    let v = offset(p, h.base, -1.0)
+    let z = v.x * h.axis.x + v.y * h.axis.y + v.z * h.axis.z
+    let t = between(z - length(offset(v, h.axis, -z)) * h.taper, 0.0, h.height)
+    merge(d, length(offset(v, h.axis, -t)) - h.radius + h.slope * t, h.blend)
+}
+
+@derive(Copy)
+struct Scene {
+    look: Look
+    pose: Pose
+    model: Model
+    sy: f32
+    cy: f32
+    sp: f32
+    cp: f32
+    scale: f32
+    left: Horn
+    right: Horn
+    crest: Horn
+    spike: Horn
+}
+
+fn scene(look: Look, pose: Pose) -> Scene {
+    let m = model(look)
+    let p = pose.position
+    let base = v3(if look == .Petal { 0.31 } else { 0.41 }, 0.166, -0.04)
+    let right = horn(base, m.horn, 0.30, m.tip, 0.20)
+    let left = if look == .Jinx { horn(base, v3(0.78, 0.27, -0.15), 0.30, m.tip, 0.20) } else { right }
+    let floor = v3(0.0, 0.26, 0.0)
+    let crest = match look {
+        .Crown => horn(floor, v3(0.0, 0.90, -0.02), 0.285, 0.055, 0.135),
+        .Oracle => horn(floor, v3(0.0, 0.60, -0.02), 0.285, 0.112, 0.135),
+        .Bramble => horn(floor, v3(0.0, 0.76, -0.02), 0.285, 0.055, 0.135),
+        _ => no_horn(),
+    }
+    let spike = match look {
+        .Bramble | .Bite => horn(v3(0.54, 0.02, -0.01), v3(0.907, -0.067, -0.07), 0.195, 0.043, 0.125),
+        .Rook => horn(v3(0.49, 0.23, 0.0), v3(0.84, 0.57, -0.03), 0.225, 0.05, 0.10),
+        .Dash => horn(v3(0.36, 0.18, 0.04), v3(0.72, 0.75, -0.36), 0.229, 0.032, 0.095),
+        _ => no_horn(),
+    }
+    Scene {
+        look: look,
+        pose: pose,
+        model: m,
+        sy: p[YAW].sin(),
+        cy: p[YAW].cos(),
+        sp: 0.0 - p[PITCH].sin(),
+        cp: p[PITCH].cos(),
+        scale: (1.0 + p[STRETCH]).sqrt(),
+        left: left,
+        right: right,
+        crest: crest,
+        spike: spike,
+    }
+}
+
+fn local(s: Scene, at: V3) -> V3 {
+    let y = at.y - s.pose.position[LIFT]
+    let x = (at.x - s.pose.position[LEAN] * (y + 0.35)) * s.scale
+    y = y / (1.0 + s.pose.position[STRETCH])
+    let depth = at.z * s.scale
+    if y > 0.0 { x = x - s.pose.position[SWAY] * square(y) }
+    let z = depth * s.cp - y * s.sp
+    v3(x * s.cy - z * s.sy, y * s.cp + depth * s.sp, x * s.sy + z * s.cy)
+}
+
+fn distance_to_imp(s: Scene, point: V3) -> f32 {
+    let v = local(s, point)
+    let mirrored = v.x < 0.0
+    v = v3(v.x.abs(), v.y, v.z)
+    let d = (length(v3(v.x / s.model.width, (v.y + 0.11) / s.model.height, v.z / 0.716)) - 1.0) * 0.54
+    d = if mirrored { sculpt(d, v, s.left) } else { sculpt(d, v, s.right) }
+    if s.crest.height > 0.0 { d = sculpt(d, v, s.crest) }
+    if s.spike.height > 0.0 { d = sculpt(d, v, s.spike) }
+    if s.look == .Pip { d = merge(d, length(offset(v, v3(0.478, 0.787, 0.05), -1.0)) - 0.158, 0.075) }
+    if s.look == .Oracle { d = merge(d, length(offset(v, v3(0.0, 0.917, 0.0), -1.0)) - 0.077, 0.058) }
+    let size = s.pose.position[DROP_SIZE]
+    if size > 0.001 {
+        let center = v3(s.pose.position[DROP_X], s.pose.position[DROP_Y], 0.32)
+        d = merge(d, length(offset(point, center, -1.0)) - 0.176 * size, 0.19)
+    }
+    d
+}
+
+fn ellipse(x: f32, y: f32, width: f32, height: f32) -> f32 {
+    (square(x / width) + square(y / height)).sqrt() - 1.0
+}
+
+fn face(look: Look, pose: Pose, v: V3, painted: V3) -> V3 {
+    if v.z < 0.30 { return painted }
+    let color = painted
+    let u = v.x.abs()
+    let x = u - 0.285
+    let y = v.y + 0.105
+    let a = 0.936 * x + 0.352 * y
+    let b = 0.936 * y - 0.352 * x
+    let eye = most(ellipse(a, b, 0.148, 0.164), (b - 0.044) * 7.0)
+    let lip = v.y + 0.318
+    let mouth = most((lip - 0.82 * u * u).abs() - 0.019, u - 0.137)
+    let grin = most((lip - v.x * 0.22 - 0.78 * u * u).abs() - 0.022, u - 0.17)
+    let wink = pose.wink
+    match look {
+        .Jinx => {
+            if v.x < 0.0 { eye = ellipse(x, y, 0.13, 0.178) } else { wink = 0.0 }
+            mouth = grin
+        }
+        .Imp => {
+            if v.x > 0.0 { wink = 0.0 }
+        }
+        .Pip => {
+            eye = ellipse(x, y, 0.096, 0.183)
+            mouth = ellipse(u, lip, 0.054, 0.042)
+        }
+        .Bramble => {
+            eye = most((b + 0.02).abs() - 0.056, a.abs() - 0.158) * 8.0
+            mouth = most(lip.abs() - 0.018, u - 0.113)
+        }
+        .Drowse => {
+            eye = most(ellipse(x, y, 0.154, 0.115), (y + 0.036) * 9.0)
+            mouth = ellipse(u, lip, 0.054, 0.042)
+        }
+        .Crown => { eye = (x.abs() + y.abs() * 0.74 - 0.129) * 7.0 }
+        .Fizz | .Bite => {
+            eye = if look == .Fizz { ellipse(x, y - 0.044 + 3.9 * x * x, 0.148, 0.053) } else { ellipse(x, y, 0.112, 0.115) }
+            mouth = most(ellipse(u, lip, 0.177, 0.129) - 0.30 * pose.expression, lip - 0.012)
+        }
+        .Rook => {
+            eye = most(ellipse(x, y, 0.164, 0.17), y * 8.0)
+            mouth = most(lip.abs() - 0.018, u - 0.113)
+        }
+        .Petal => {
+            eye = least(ellipse(x.abs() - 0.06, y - 0.042, 0.077, 0.077), most(x.abs() * 0.95 - y * 0.78 - 0.116, y - 0.045) * 9.0)
+            let blush = (0.0 - 80.0 * (square(x - 0.08) + square(y + 0.15))).exp()
+            color = offset(color, v3(0.11, 0.16, 0.14), pose.expression * blush)
+        }
+        .Dash => {
+            eye = most(b.abs() - 0.044, a.abs() - 0.17) * 9.0
+            mouth = grin
+        }
+        .Oracle => {
+            x = u
+            eye = ellipse(x, y, 0.28, 0.201)
+            mouth = ellipse(x, y, 0.098, 0.098) + 0.38 * pose.expression + wink * 2.0
+        }
+    }
+    let closed = ellipse(x, y + 0.015 + 2.7 * x * x, if look == .Oracle { 0.237 } else { 0.145 }, 0.036)
+    eye = eye + wink * (closed - eye)
+    let milk = v3(1.0, 0.984, 0.94)
+    if eye < 0.0 {
+        color = offset(milk, v3(1.0, 1.0, 1.0), 0.0 - 0.14 * unit(1.0 + 3.0 * eye))
+    } else {
+        color = offset(color, color, 0.0 - 0.30 * unit(1.0 - 4.0 * eye))
+    }
+    if mouth < 0.0 { color = v3(0.175, 0.003, 0.038) }
+    let fanged = look == .Bite || look == .Bramble || (look == .Imp && v.x > 0.0)
+    if fanged && (u - 0.085).abs() - 0.40 * lip < 0.04 && (lip + 0.037).abs() < 0.046 { color = milk }
+    color
+}
+
+fn channel(x: f32) -> u8 { (255.0 * unit(x)).to_u8() }
+
+fn pixel(s: Scene, from: V3) -> [u8; 4] {
+    let clear: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let p = from
+    for _ in 0..72u64 {
+        let d = distance_to_imp(s, p)
+        if d < 0.001 { break }
+        p = v3(p.x, p.y, p.z - 0.87 * d)
+        if p.z < -1.2 { return clear }
+    }
+    let e: f32 = 0.002
+    let d = distance_to_imp(s, p)
+    if d > 0.004 { return clear }
+    let n = v3(
+        distance_to_imp(s, v3(p.x + e, p.y, p.z)) - d,
+        distance_to_imp(s, v3(p.x, p.y + e, p.z)) - d,
+        distance_to_imp(s, v3(p.x, p.y, p.z + e)) - d,
+    )
+    let norm = length(n)
+    if norm > 0.0 { n = v3(n.x / norm, n.y / norm, n.z / norm) }
+    let r = offset(v3(0.0, 0.0, -1.0), n, 2.0 * n.z)
+    let diffuse = unit(0.42 + 0.56 * (0.685 * n.y + 0.535 * n.z - 0.496 * n.x))
+    let light = unit(0.685 * r.y + 0.535 * r.z - 0.496 * r.x)
+    let rgb = s.model.color
+    let pigment = v3((rgb >> 16).to_f32() / 255.0, ((rgb >> 8) & 255).to_f32() / 255.0, (rgb & 255).to_f32() / 255.0)
+    let dark = v3(pigment.x * 0.255, pigment.y * 0.075, pigment.z * 0.345)
+    let color = offset(dark, offset(pigment, dark, -1.0), diffuse)
+    color = offset(color, pigment, 0.34 * unit((-0.35 - p.y) / 0.47))
+    color = offset(color, v3(0.99, 0.21, 0.22), 0.74 * square(unit(1.0 - n.z)))
+    color = offset(color, v3(1.0, 0.76, 0.74), 0.20 * light.pow(6.0) + 0.64 * light.pow(46.0) + 0.24 * light.pow(180.0))
+    color = offset(color, v3(0.98, 0.46, 0.49), 0.87 * unit(0.75 * r.x + 0.45 * r.y - 0.49 * r.z).pow(14.0))
+    color = face(s.look, s.pose, local(s, p), color)
+    [channel(color.x), channel(color.y), channel(color.z), 255u8]
+}
+
+pub fn render(face: u64, pose: Pose, size: u64) -> Vec<u8> {
+    let s = scene(look_of(face), pose)
+    let out = Vec.with_capacity<u8>(size * size * 4)
+    let step = (2.26 + 0.21 * pose.position[DROP_SIZE]) / size.to_f32()
+    let half = (size / 2).to_f32()
+    for y in 0..size {
+        for x in 0..size {
+            let rgba = pixel(s, v3((x.to_f32() + 0.5 - half) * step, (half - y.to_f32() - 0.5) * step, 1.28))
+            for k in 0..4u64 { out.push(rgba[k]) }
+        }
+    }
+    out
+}
+
+pub fn at_rest() -> Pose { Pose { position: RESTING, wink: 0.0, expression: 0.0 } }
+
+const PI: f32 = 3.1415927
+
+pub struct Portrait {
+    face: u64
+    pose: Pose
+    velocity: [f32; 9]
+    target: [f32; 9]
+    last_ns: u64
+    reaction_ns: u64
+    moving: bool
+    grabbed: bool
+    dragging: bool
+    hovering: bool
+}
+
+pub fn Portrait.of(face: u64) -> Portrait {
+    Portrait {
+        face: face,
+        pose: at_rest(),
+        velocity: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        target: RESTING,
+        last_ns: 0,
+        reaction_ns: 0,
+        moving: false,
+        grabbed: false,
+        dragging: false,
+        hovering: false,
+    }
+}
+
+fn pulse(ms: f32, delay: f32, duration: f32) -> f32 {
+    square((PI * unit((ms - delay) / duration)).sin())
+}
+
+fn react(look: Look, mut goal: Pose, ms: f32) {
+    let beat = pulse(ms, 0.0, 520.0)
+    let slow = pulse(ms, 0.0, 980.0)
+    let quick = pulse(ms, 0.0, 300.0)
+    let wave = (ms * 0.025).sin() * beat
+    goal.expression = slow + 0.3 * beat
+    let p = goal.position
+    match look {
+        .Imp => {
+            p[STRETCH] = p[STRETCH] - 0.085 * beat
+            p[LEAN] = p[LEAN] + 0.09 * beat
+            p[YAW] = p[YAW] + 0.12 * beat
+            p[PITCH] = p[PITCH] - 0.17 * beat
+            goal.wink = beat
+        }
+        .Pip => {
+            p[STRETCH] = p[STRETCH] + 0.13 * beat
+            p[LIFT] = p[LIFT] + 0.075 * beat
+            p[PITCH] = p[PITCH] + 0.21 * beat
+            goal.wink = pulse(ms, 370.0, 140.0)
+        }
+        .Bramble => {
+            p[STRETCH] = p[STRETCH] - 0.045 * beat
+            p[LEAN] = p[LEAN] + 0.1 * wave
+            p[YAW] = p[YAW] + 0.32 * wave
+        }
+        .Drowse => {
+            p[STRETCH] = p[STRETCH] - 0.12 * slow
+            p[LIFT] = p[LIFT] - 0.055 * slow
+            p[PITCH] = p[PITCH] - 0.35 * slow
+            goal.wink = unit(1.9 * slow)
+        }
+        .Crown => {
+            p[STRETCH] = p[STRETCH] - 0.07 * beat
+            p[LIFT] = p[LIFT] - 0.045 * beat
+            p[PITCH] = p[PITCH] - 0.59 * beat
+            goal.wink = beat
+        }
+        .Fizz => {
+            goal.wink = quick + pulse(ms, 325.0, 315.0)
+            p[STRETCH] = p[STRETCH] + 0.075 * goal.wink
+            p[LIFT] = p[LIFT] + 0.11 * goal.wink
+            p[YAW] = p[YAW] + 0.11 * wave
+        }
+        .Rook => {
+            p[YAW] = p[YAW] + 0.75 * (ms * 0.009).sin() * slow
+            goal.wink = pulse(ms, 740.0, 140.0)
+        }
+        .Petal => {
+            p[STRETCH] = p[STRETCH] - 0.08 * slow
+            p[LEAN] = p[LEAN] - 0.19 * slow
+            p[YAW] = p[YAW] - 0.44 * slow
+            p[PITCH] = p[PITCH] - 0.12 * slow
+            goal.wink = slow
+        }
+        .Dash => {
+            p[LEAN] = p[LEAN] + 0.24 * wave
+            p[YAW] = p[YAW] - 0.72 * quick
+            goal.wink = pulse(ms, 20.0, 120.0)
+        }
+        .Oracle => {
+            p[STRETCH] = p[STRETCH] + 0.083 * slow
+            p[LIFT] = p[LIFT] + 0.09 * slow
+            goal.wink = pulse(ms, 740.0, 170.0)
+        }
+        .Bite => {
+            let snap = pulse(ms, 265.0, 220.0)
+            goal.wink = pulse(ms, 275.0, 170.0)
+            p[STRETCH] = p[STRETCH] + 0.09 * quick - 0.17 * snap
+            p[PITCH] = p[PITCH] + 0.26 * quick - 0.23 * snap
+        }
+        .Jinx => {
+            p[LEAN] = p[LEAN] + 0.27 * (ms * 0.014).sin() * slow
+            p[YAW] = p[YAW] + 0.17 * slow
+            p[PITCH] = p[PITCH] - 0.09 * slow
+            goal.wink = beat
+        }
+    }
+    goal.position = p
+}
+
+pub fn Portrait.advance(mut p: Portrait, now_ns: u64) {
+    let look = look_of(p.face)
+    let m = model(look)
+    let goal = Pose { position: p.target, wink: 0.0, expression: 0.0 }
+    let since: f32 = if now_ns > p.reaction_ns { (now_ns - p.reaction_ns).to_f32() / 1000000.0 } else { 0.0 }
+    let moving = p.reaction_ns > 0 && since < 1000.0
+    if moving { react(look, mut goal, since) }
+    let x = p.pose.position
+    let v = p.velocity
+    let dt: f32 = if now_ns > p.last_ns { least((now_ns - p.last_ns).to_f32() / 1000000000.0, 0.067) } else { 0.0 }
+    p.last_ns = now_ns
+    while dt > 0.0 {
+        let h = least(dt, 1.0 / 144.0)
+        for i in 0..AXES {
+            let frequency = m.frequency
+            let damping = m.damping
+            if i == SWAY {
+                frequency = frequency * 0.74
+                damping = 4.8
+                goal.position[i] = between(0.018 * v[YAW] - 0.064 * v[LEAN], -0.2, 0.2)
+            } else if i >= YAW {
+                frequency = if i >= DROP_X { 24.0 } else { 21.0 }
+                damping = if i >= DROP_X { 15.0 } else { 16.0 }
+            }
+            v[i] = v[i] + ((goal.position[i] - x[i]) * square(frequency) - 2.0 * damping * v[i]) * h
+            x[i] = x[i] + v[i] * h
+        }
+        dt = dt - h
+    }
+    x[STRETCH] = between(x[STRETCH], -0.18, 0.175)
+    x[LEAN] = between(x[LEAN], -0.275, 0.275)
+    for i in 0..AXES {
+        if (x[i] - goal.position[i]).abs() > 0.001 || v[i].abs() > 0.012 { moving = true }
+    }
+    p.pose = Pose { position: if moving { x } else { p.target }, wink: goal.wink, expression: goal.expression }
+    p.velocity = if moving { v } else { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+    p.moving = moving
+}
+
+fn Portrait.wake(mut p: Portrait, now_ns: u64) {
+    if !p.moving {
+        p.moving = true
+        p.last_ns = now_ns
+    }
+}
+
+pub fn Portrait.hover(mut p: Portrait, x: f32, y: f32, now_ns: u64) {
+    if p.grabbed { return }
+    if !p.hovering { p.reaction_ns = now_ns }
+    p.hovering = true
+    p.target[YAW] = 1.28 * x
+    p.target[PITCH] = 0.0 - 0.77 * y
+    p.wake(now_ns)
+}
+
+pub fn Portrait.grab(mut p: Portrait, now_ns: u64) {
+    p.grabbed = true
+    p.reaction_ns = now_ns
+    p.velocity[STRETCH] = p.velocity[STRETCH] - 1.4
+    p.wake(now_ns)
+}
+
+pub fn Portrait.pull(mut p: Portrait, x: f32, y: f32, now_ns: u64) {
+    if !p.dragging {
+        p.dragging = true
+        p.reaction_ns = 0
+    }
+    let distance = (x * x + y * y).sqrt()
+    let reach: f32 = if distance > 0.02 { least(0.926 / distance, 3.5) } else { 0.0 }
+    let up = 0.0 - y
+    p.target[DROP_X] = x * reach
+    p.target[DROP_Y] = up * reach
+    p.target[DROP_SIZE] = unit(distance * 5.0)
+    p.target[STRETCH] = between(up * 0.72, -0.15, 0.15)
+    p.target[LEAN] = between(x * 1.2, -0.23, 0.23)
+    p.target[LIFT] = between(up * 0.19, -0.038, 0.038)
+    p.target[YAW] = between(x * 3.0, 0.0 - 2.0 * PI, 2.0 * PI)
+    p.target[PITCH] = between(up * 1.8, -0.55, 0.55)
+    p.wake(now_ns)
+}
+
+pub fn Portrait.release(mut p: Portrait, now_ns: u64) {
+    p.hovering = false
+    p.grabbed = false
+    p.dragging = false
+    p.target = RESTING
+    p.wake(now_ns)
+}
+
+namespace desktop.imp.tests
+
+const FRAME: u64 = 16667000
+
+priv fn settles(mut p: desktop.imp.Portrait) {
+    for _ in 0..180u64 {
+        p.advance(p.last_ns + FRAME)
+        if !p.moving {
+            for i in 0..desktop.imp.AXES { assert (p.pose.position[i] - desktop.imp.RESTING[i]).abs() <= 0.0011 }
+            assert p.pose.wink == 0.0
+            assert p.pose.expression == 0.0
+            return
+        }
+    }
+    assert false
+}
+
+test "every imp reacts when approached and settles" {
+    for face in 1..=desktop.imp.COUNT {
+        let p = desktop.imp.Portrait.of(face)
+        p.last_ns = 1000000000
+        p.reaction_ns = 1000000000
+        let changed = false
+        for _ in 0..60u64 {
+            p.advance(p.last_ns + FRAME)
+            for i in 0..desktop.imp.AXES {
+                if (p.pose.position[i] - desktop.imp.RESTING[i]).abs() > 0.03 { changed = true }
+            }
+        }
+        assert changed
+        settles(mut p)
+    }
+}
+
+test "every imp stretches when pulled and recovers" {
+    for face in 1..=desktop.imp.COUNT {
+        let p = desktop.imp.Portrait.of(face)
+        p.last_ns = 1000000000
+        p.pull(0.35, -0.24, 1000000000)
+        for _ in 0..20u64 { p.advance(p.last_ns + FRAME) }
+        assert p.pose.position[desktop.imp.DROP_SIZE] > 0.9
+        assert p.pose.position[desktop.imp.STRETCH] > 0.08
+        assert p.pose.position[desktop.imp.YAW] > 0.8
+        p.pull(-2.0, 1.0, p.last_ns)
+        p.advance(p.last_ns + 500000000)
+        assert p.pose.position[desktop.imp.LEAN] >= -0.275
+        p.release(p.last_ns)
+        settles(mut p)
+    }
+}
+
+test "the first imp winks one eye" {
+    let wink = desktop.imp.at_rest()
+    desktop.imp.react(.Imp, mut wink, 260.0)
+    let red = desktop.imp.v3(1.0, 0.0, 0.0)
+    assert desktop.imp.face(.Imp, wink, desktop.imp.v3(-0.285, -0.19, 0.6), red).y < 0.1
+    assert desktop.imp.face(.Imp, wink, desktop.imp.v3(0.285, -0.19, 0.6), red).y > 0.8
+}
