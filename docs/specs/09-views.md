@@ -10,7 +10,7 @@ The preview shows the file as it is on disk now and follows later changes. It sh
 
 ## Activity
 
-The **Activity** button lists a conversation’s last ten commands with their output, and an exit code when it isn’t zero. What the bot is doing now and each approval decision come after them. The view is read-only. Codex sends output as it arrives, Claude when the command ends. Bloody keeps the last 4 KiB of each command’s output with the workspace, without colors or cursor movement when shown. A command still running when the work ends is marked interrupted.
+The terminal icon in the header lists a conversation’s last ten commands with their output, and an exit code when it isn’t zero. What the bot is doing now and each approval decision come after them. The view is read-only. Codex sends output as it arrives, Claude when the command ends. Bloody keeps the last 4 KiB of each command’s output with the workspace, without colors or cursor movement when shown. A command still running when the work ends is marked interrupted.
 
 ## Browser
 

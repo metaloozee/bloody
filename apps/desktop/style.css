@@ -1,6 +1,6 @@
 /* See docs/specs/08-interface.md before adding a value.
    Colours: ground, surface, ink, muted, accent. gtk.c defines them for light and dark.
-   Spacing: 4 8 12 16 24. Type: 12 14 16. Radius: 8 for controls and messages, 12 for the window and sheets. */
+   Spacing: 4 8 12 16 24. Type: 12 14 16. Radius: 8 for controls, 12 for messages, the window and sheets. */
 * {
   background-image: none;
   box-shadow: none;
@@ -36,7 +36,7 @@ button {
   color: @ink;
   font-weight: 400;
 }
-button:hover, button.thread.selected { background-color: @surface; }
+button:hover { background-color: @surface; }
 button:disabled { color: @muted; }
 button.primary { background-color: @ink; color: @ground; }
 button.primary:disabled { background-color: transparent; color: @muted; }
@@ -45,6 +45,7 @@ button.row { padding: 4px 8px; }
 button.row.selected { font-weight: 600; }
 button.portrait { padding: 8px; }
 button.thread { padding: 8px 12px; border: 1px solid @surface; }
+button.thread.selected { border-color: @ink; }
 
 label { border-radius: 8px; }
 .sidebar { border: none; background-color: transparent; }
@@ -58,8 +59,11 @@ label { border-radius: 8px; }
 .notice { margin: 0 8px 8px; padding: 8px 12px; background-color: @surface; }
 
 .messages { padding: 16px 0 24px; }
-.mine, .theirs { padding: 8px 12px; font-size: 16px; }
-.mine, .approval, .composer { border-radius: 8px; background-color: @surface; }
+.mine, .theirs { padding: 8px 12px; border-radius: 12px; font-size: 16px; }
+.mine { background-color: @accent; color: @on_accent; }
+.mine selection { background-color: @on_accent; color: @accent; }
+.theirs { background-color: @surface; }
+.approval, .composer { border-radius: 8px; background-color: @surface; }
 .approval { padding: 12px; }
 .composer { padding: 4px; }
 .composer textview, .placeholder { font-size: 16px; }

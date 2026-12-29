@@ -6,14 +6,14 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 
 | Region | Contents |
 | --- | --- |
-| Sidebar, 240 px | **Bots**, which hides the sidebar, then one row per bot with its portrait, name, a … while it works and its unread count, Bloody first. The open bot’s name is semibold. **New bot**, **Usage** and **Appearance** stay at the bottom. |
-| Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. **Bots** joins it when the sidebar is hidden. |
+| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, a … while it works and its unread count, Bloody first. The open bot’s name is semibold. **New bot**, **Usage** and **Appearance** stay at the bottom. |
+| Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. It also holds the bot’s activity, once there is some. The sidebar toggle joins it when the sidebar is hidden. |
 | Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the bot’s activity takes its place while open. |
 
 | Window width | Behavior |
 | --- | --- |
 | Over 1180 px | Sidebar, conversation and side thread fit together. |
-| 640–1180 px | Opening a side thread hides the sidebar. **Bots** brings it back. |
+| 640–1180 px | Opening a side thread hides the sidebar. The toggle brings it back. |
 | Under 640 px | One region shows at a time. Closing a side thread returns to its parent. |
 
 ## Window
@@ -30,33 +30,33 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | Spacing | 4, 8, 12, 16, 24 px |
 | Typeface | Geist, with Geist Mono for commands. Both are built into the program, so nothing has to be installed. The license is in `apps/desktop/fonts/LICENSE`. |
 | Type | 12 px for counts, 14 px for the interface, 16 px for messages and headings |
-| Radius | 8 px for controls and messages, 12 px for the window and sheets |
+| Radius | 8 px for controls, 12 px for messages, the window and sheets |
 
 | Color token | Light | Dark | Use |
 | --- | --- | --- | --- |
 | `ground` | `#fdfdfe` | `#19191a` | Window background |
-| `surface` | `#ededf0` | `#2a2a2b` | The user’s messages, the composer, requests for approval, sheets, dividers |
+| `surface` | `#ededf0` | `#2a2a2b` | Bot messages, the composer, requests for approval, sheets, dividers |
 | `ink` | `#161617` | `#f3f3f4` | Text, primary buttons, selection, focus ring |
 | `muted` | `#5c5c5f` | `#a9a9ab` | State and times |
-| `accent` | `#cf1b36` | `#cf1b36` | Unread counts |
+| `accent` | `#cf1b36` | `#cf1b36` | The user’s messages, unread counts |
 
 Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows. The window’s own frame is the one exception.
 
 ## Components
 
-Draw a fill or an outline only around something the user can act on, or to tell the user’s words from a bot’s. Say state in words, once. Buttons use words. Only the window buttons and the back arrow are icons.
+Draw a fill or an outline only around a message or something the user can act on. Say state in words, once. Use an icon only in the places listed under **Icons**.
 
-- **Message.** The user’s sit on `surface`, at the right. A bot’s are plain text.
+- **Message.** A bubble. The user’s are `accent`, at the right. A bot’s are `surface`, at the left.
 - **Button.** The main action is filled. The others are words alone, with a fill on hover and the ring on focus.
-- **Thread card.** An outlined button with the title and one line of state: what the bot is doing, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card is filled.
+- **Thread card.** An outlined button with the title and one line of state: what the bot is doing, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card has an `ink` outline.
 - **File card.** One for each turn that changed files, above the reply. It shows the file’s name, or the number of files and their names. Several files open a sheet to choose from.
 - **Schedule card.** Shows when it runs, or that it is running, paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
 - **Portrait.** Bloody assigns one of twelve to each bot. Its button in **New bot** or in the bot’s settings opens all twelve. The choice applies everywhere the bot appears and doesn’t interrupt its work.
 - **Exchange between bots.** The first message of each run has the speaker’s portrait. Cards line up with the words of the bot that asked.
-- **Activity.** One button above the composer, once a bot has done something. It opens what the bot ran and what was decided.
+- **Activity.** A terminal icon in the header, beside the bot’s settings, once a bot has run something or been given a decision. It opens what the bot ran and what was decided.
 - **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. It opens and closes without animation. Escape or a click outside cancels.
 - **Usage.** Has a section for each installed provider, with one line for each limit it reports, plus any credit balance.
-- **Icons.** Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`.
+- **Icons.** Three places have them. In a header or the composer, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. Rows, sheets and buttons with a name have none, and nothing has an arrow to say it opens. Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`.
 
 ## Keyboard
 
@@ -66,5 +66,5 @@ Everything works without a pointer. Use GTK’s own buttons, entries, radio butt
 - **Order.** Tab goes through the sidebar, the conversation and the right pane, window buttons included. It stops at controls and at the newest message. Up and Down go from there to earlier messages, whose text can then be selected and copied.
 - **Scrolling.** An area with no controls in it is a stop only while it has more than it shows. Up and Down scroll it.
 - **Sheets.** Tab and the arrow keys stay inside. Focus starts on the first field, the choice in use, or **Cancel** in a confirmation. It returns to the button that opened the sheet.
-- **When a control goes away.** Focus moves to what replaced it: the other **Bots** button, **Resume** for **Pause**, the next memory. Otherwise it moves to the composer of the same pane. `keep_focus` in `gtk.c` catches every other case.
+- **When a control goes away.** Focus moves to what replaced it: the other sidebar toggle, **Resume** for **Pause**, the next memory. Otherwise it moves to the composer of the same pane. `keep_focus` in `gtk.c` catches every other case.
 - **Panes.** Opening one moves focus into it. Closing it returns focus to the button that opened it, or to the composer.

@@ -175,12 +175,6 @@ static Widget *icon_button(const char *icon, const char *name, GCallback cb,
 static void accessible_name(Widget *w, const char *s) {
   g_object_set(gtk_widget_get_accessible(w), "accessible-name", s, NULL);
 }
-/* The name says more than the text, and contains it. */
-static Widget *named_button(const char *text, const char *name, GCallback cb, void *data) {
-  Widget *w = button(text, cb, data);
-  accessible_name(w, name);
-  return w;
-}
 /* Portraits in faces.png, left to right. A look is a position there plus one. */
 static const char *const portraits[] = {
     "Blue helmet", "Winter hat", "Leaves", "Cap", "Wings", "Fins",
@@ -1648,16 +1642,17 @@ static void panel(Panel *p, gboolean second) {
     p->leave = icon_button("bloody-back-symbolic", "Close thread", G_CALLBACK(leave_side), NULL);
     add(bar, p->leave, 0);
     p->share = button("Share result", G_CALLBACK(report), NULL);
-      gtk_box_pack_end(GTK_BOX(bar), p->share, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(bar), p->share, FALSE, FALSE, 0);
   } else {
-    show_sidebar = named_button("Bots", "Show bots", G_CALLBACK(toggle), NULL);
-    style(show_sidebar, "row");
+    show_sidebar = icon_button("bloody-sidebar-symbolic", "Show bots", G_CALLBACK(toggle), NULL);
     gtk_widget_set_no_show_all(show_sidebar, TRUE);
     add(bar, show_sidebar, 0);
     gtk_box_pack_end(GTK_BOX(bar),
-                     button("Settings", G_CALLBACK(settings), NULL),
+                     icon_button("bloody-settings-symbolic", "Settings", G_CALLBACK(settings), NULL),
                      FALSE, FALSE, 0);
   }
+  p->activity = icon_button("bloody-terminal-symbolic", "Activity", G_CALLBACK(open_activity), p);
+  gtk_box_pack_end(GTK_BOX(bar), p->activity, FALSE, FALSE, 0);
 
   p->scroll = scroller("Messages");
   p->list = box(GTK_ORIENTATION_VERTICAL, 4);
@@ -1677,9 +1672,6 @@ static void panel(Panel *p, gboolean second) {
   p->status_row = box(GTK_ORIENTATION_HORIZONTAL, 8);
   p->status = selectable(wrapped("", "muted", 60));
   add(p->status_row, p->status, 1);
-  p->activity = button("Activity", G_CALLBACK(open_activity), p);
-  gtk_widget_set_valign(p->activity, GTK_ALIGN_CENTER);
-  gtk_box_pack_end(GTK_BOX(p->status_row), p->activity, FALSE, FALSE, 0);
   add(p->dock, p->status_row, 0);
 
   p->recover = button("Continue with a fresh session", G_CALLBACK(recover), p);
@@ -1732,7 +1724,7 @@ static void panel(Panel *p, gboolean second) {
   gtk_widget_set_margin_start(p->placeholder, 8);
   gtk_overlay_add_overlay(GTK_OVERLAY(overlay), p->placeholder);
   gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay), p->placeholder, TRUE);
-  p->send = named_button("Send", "Send message", G_CALLBACK(composer_action), p);
+  p->send = icon_button("bloody-send-symbolic", "Send message", G_CALLBACK(composer_action), p);
   style(p->send, "primary");
   gtk_widget_set_valign(p->send, GTK_ALIGN_END);
   add(composer, overlay, 1);
@@ -1988,7 +1980,9 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
   update_composer(p);
   const char *action = stopping ? "Stopping" : busy ? "Stop work" : "Send message";
   accessible_name(p->send, action);
-  gtk_button_set_label(GTK_BUTTON(p->send), stopping ? "Stopping" : busy ? "Stop" : "Send");
+  gtk_widget_set_tooltip_text(p->send, action);
+  gtk_image_set_from_icon_name(GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(p->send))),
+                               busy ? "bloody-stop-symbolic" : "bloody-send-symbolic", GTK_ICON_SIZE_BUTTON);
 }
 /* Messages and cards share the column. A slot is rebuilt only when its kind changes. */
 static Widget *slot(Panel *p, Widget *(*build)(void)) {
@@ -2113,8 +2107,9 @@ static void open_files(Widget *w, void *unused) {
     open_view(w, owner, paths[picked - 1]);
 }
 static Widget *new_files_card(void) {
-  Widget *w = new_card();
-  gtk_widget_hide(g_object_get_data(G_OBJECT(w), "face"));
+  Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
+  gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-file-symbolic", GTK_ICON_SIZE_BUTTON);
+  gtk_widget_set_size_request(face, 32, 32);
   gtk_widget_hide(g_object_get_data(G_OBJECT(w), "unread"));
   g_signal_handlers_disconnect_by_func(w, open_card, NULL);
   g_signal_connect(w, "clicked", G_CALLBACK(open_files), NULL);
@@ -2157,8 +2152,9 @@ void window_command(const char *line, size_t n, const char *output, size_t on, c
     g_string_append_printf(out, "%s\n", *work_state == 'd' ? "Declined" : "Interrupted");
 }
 static Widget *new_schedule_card(void) {
-  Widget *w = new_card();
-  gtk_widget_hide(g_object_get_data(G_OBJECT(w), "face"));
+  Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
+  gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-clock-symbolic", GTK_ICON_SIZE_BUTTON);
+  gtk_widget_set_size_request(face, 32, 32);
   gtk_widget_hide(g_object_get_data(G_OBJECT(w), "unread"));
   g_signal_handlers_disconnect_by_func(w, open_card, NULL);
   g_signal_connect(w, "clicked", G_CALLBACK(open_schedule), NULL);
@@ -2236,7 +2232,7 @@ void window_activity(const char *activity, size_t n, const char *status,
   }
   set(p->status, text, strlen(text));
   gtk_widget_set_visible(p->status, *text != '\0');
-  gtk_widget_set_visible(p->status_row, *text || n || p->worked);
+  gtk_widget_set_visible(p->status_row, *text != '\0');
   if (!same(p->token, token, tn))
     p->answered = FALSE;
   gtk_widget_set_sensitive(p->approval, can_answer && !p->answered);
@@ -2371,10 +2367,21 @@ static int connect_service(void) {
   }
   return -1;
 }
-static void sidebar_link(Widget *parent, const char *text, GCallback cb) {
-  Widget *w = button(text, cb, NULL);
-  gtk_label_set_xalign(GTK_LABEL(gtk_bin_get_child(GTK_BIN(w))), 0);
+/* The icon takes the place a portrait has in the rows above, so every name in the sidebar lines up. */
+static void sidebar_row(Widget *w, const char *icon, const char *text) {
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
+  Widget *image = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON);
+  gtk_widget_set_size_request(image, 32, 24);
+  add(line, image, 0);
+  add(line, label(text, "label"), 0);
+  gtk_container_add(GTK_CONTAINER(w), line);
   style(w, "row");
+}
+static void sidebar_link(Widget *parent, const char *icon, const char *text, GCallback cb) {
+  Widget *w = gtk_button_new();
+  sidebar_row(w, icon, text);
+  accessible_name(w, text);
+  g_signal_connect(w, "clicked", cb, NULL);
   add(parent, w, 0);
 }
 static enum { SYSTEM, LIGHT, DARK } appearance;
@@ -2503,9 +2510,8 @@ static void appearance_menu(Widget *parent) {
       {LIGHT, "Light"}, {DARK, "Dark"}, {SYSTEM, "System"}};
   Widget *w = gtk_menu_button_new(), *menu = gtk_menu_new(), *first = NULL;
   gtk_container_remove(GTK_CONTAINER(w), gtk_bin_get_child(GTK_BIN(w)));
-  gtk_container_add(GTK_CONTAINER(w), label("Appearance", "label"));
-  gtk_label_set_xalign(GTK_LABEL(gtk_bin_get_child(GTK_BIN(w))), 0);
-  style(w, "row");
+  sidebar_row(w, "bloody-appearance-symbolic", "Appearance");
+  accessible_name(w, "Appearance");
   gtk_menu_button_set_direction(GTK_MENU_BUTTON(w), GTK_ARROW_UP);
   for (guint i = 0; i < G_N_ELEMENTS(choices); i++) {
     Widget *item = gtk_radio_menu_item_new_with_label_from_widget(
@@ -2665,8 +2671,7 @@ int main(int argc, char **argv) {
   style(sidebar, "sidebar");
   gtk_widget_set_size_request(sidebar, 240, -1);
   gtk_box_pack_start(GTK_BOX(root), sidebar, FALSE, TRUE, 0);
-  hide_sidebar = named_button("Bots", "Hide bots", G_CALLBACK(toggle), NULL);
-  style(hide_sidebar, "row");
+  hide_sidebar = icon_button("bloody-sidebar-symbolic", "Hide bots", G_CALLBACK(toggle), NULL);
   add(header(sidebar, 0), hide_sidebar, 0);
   Widget *list = box(GTK_ORIENTATION_VERTICAL, 8);
   style(list, "bots");
@@ -2676,8 +2681,8 @@ int main(int argc, char **argv) {
   gtk_container_add(GTK_CONTAINER(sc), bots);
   add(list, sc, 1);
   Widget *links = box(GTK_ORIENTATION_VERTICAL, 4);
-  sidebar_link(links, "New bot", G_CALLBACK(new_bot));
-  sidebar_link(links, "Usage", G_CALLBACK(show_usage));
+  sidebar_link(links, "bloody-add-symbolic", "New bot", G_CALLBACK(new_bot));
+  sidebar_link(links, "bloody-usage-symbolic", "Usage", G_CALLBACK(show_usage));
   appearance_menu(links);
   add(list, links, 0);
   views = box(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -2693,7 +2698,7 @@ int main(int argc, char **argv) {
   gtk_widget_show_all(stage);
   for (guint i = 0; i < G_N_ELEMENTS(panels); i++) {
     Panel *p = &panels[i];
-    Widget *hidden[] = {p->status_row, p->approval, p->recover, p->choose};
+    Widget *hidden[] = {p->activity, p->status_row, p->approval, p->recover, p->choose};
     for (guint j = 0; j < G_N_ELEMENTS(hidden); j++)
       gtk_widget_hide(hidden[j]);
     update_composer(p);
