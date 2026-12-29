@@ -1,0 +1,198 @@
+namespace e2e
+
+fn Client.answered(mut c: Client, words: str, choice: str) -> str needs { World } {
+    let waiting = c.thread(0, "approval of ${words}", { t => t.approval != "" && t.action.contains(words) })
+    c.tell("answer", text: choice.clone(), token: waiting.approval.clone())
+    let _ = c.thread(0, "${words} answered", { t => t.approval != waiting.approval })
+    waiting.action.clone()
+}
+
+fn turns_of(log: Vec<std.json.Value>) -> Vec<std.json.Value> { [entry.clone() for entry in log if text(entry, "type") == "user"] }
+
+fn flag_of(entry: std.json.Value, name: str) -> str {
+    for i in 0..size(entry, "flags") {
+        if text(entry, "flags.${i}") == name { return text(entry, "flags.${i + 1}") }
+    }
+    ""
+}
+
+test "a bot moved to Claude keeps one session, asks before acting and stays there after a restart" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.write("claude-account", "claude@example.org")
+        let session = ""
+        s.serve() { mut c =>
+            let _ = c.connected()
+            c.claude_ready("claude@example.org")
+            assert [m.name.clone() for m in c.last.claude.models] == ["Large", "Small"]
+            c.onboard()
+            let _ = c.configure(0, .AskMe, MODEL)
+            assert c.reply(0, "first").provider == .Codex
+            c.use_claude(0, .AskMe, "large")
+            c.acknowledge_fresh(0)
+            let first = c.reply(0, "hello")
+            assert first.session != "" && first.draft == "" && first.status == ""
+            session = first.session.clone()
+            assert c.reply(0, "again").session == session
+
+            c.tell("send", text: "build")
+            assert c.answered("make", "accept") == "Bash\nmake"
+            let _ = c.answered("make all", "decline")
+            assert c.answered("notes.md", "accept").contains("Notes")
+            let _ = c.answered("missing.md", "accept")
+            let built = c.thread(0, "build", { t => !t.busy })
+            let work = built.work[built.work.len() - 1].clone()
+            assert ["${kind_name(x.kind)}|${x.line}|${x.output}|${x.state}|${x.exit}" for x in work.steps if x.kind != .Decision] == [
+                "Note|Building now||completed|", "Command|make|compiling\nno rule|failed|2", "Command|make all||declined|",
+                "Edit|${s.root}/notes.md||completed|", "Edit|${s.root}/missing.md|Not found|failed|"]
+            assert [std.text.join(m.files, " ") for m in built.history if !m.files.is_empty()] == ["${s.root}/notes.md"]
+            assert last_text(built) == "Reply to build"
+
+            c.tell("send", text: "two at once")
+            let _ = c.answered("echo 1", "accept")
+            let _ = c.answered("echo 2", "decline")
+            let _ = c.thread(0, "both calls", { t => !t.busy && last_text(t) == "Reply to two at once" })
+            let _ = c.reply(0, "question")
+
+            c.use_claude(0, .ApproveForMe, "small")
+            c.acknowledge_fresh(0)
+            c.tell("send", text: "build")
+            let _ = c.thread(0, "build without questions", { t => !t.busy && last_text(t) == "Reply to build" })
+        }
+        let log = s.claude_log()
+        let turns = turns_of(log)
+        assert [flag_of(t, "--permission-mode") for t in turns] == ["default", "default", "default", "default", "default", "auto"]
+        assert !raw(turns[0], "flags").contains("--resume") && flag_of(turns[1], "--resume") == session
+        assert log.any({ e => text(e, "request.subtype") == "initialize" && text(e, "request.appendSystemPrompt").contains("Bloody") })
+        s.serve() { mut c =>
+            c.claude_ready("claude@example.org")
+            assert c.reply(0, "after restart").provider == .Claude
+        }
+    } }
+}
+
+test "bots on Codex and Claude ask each other, and the asker’s permission holds" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.write("claude-account", "claude@example.org")
+        s.serve() { mut c =>
+            let _ = c.connected()
+            c.claude_ready("claude@example.org")
+            c.onboard()
+            let _ = c.configure(0, .ApproveForMe, MODEL)
+            c.tell("new", text: "Atlas", role: "Research")
+            c.tell("new", text: "Nova", role: "Writing")
+            let _ = c.wait("three bots", { w => w.threads.len() == 3 })
+            c.use_claude(1, .ApproveForMe, "large")
+            let _ = c.configure(2, .AskMe, MODEL)
+            c.tell("remember", text: "a secret of Atlas", index: 1)
+            c.tell("send", text: ask(2, "Look", "look into it"))
+            let looked = c.wait("report from Claude", { w => w.threads.len() == 4 && w.threads[3].report == .Settled && !w.threads[0].busy }).threads
+            assert looked[3].provider == .Claude && last_text(looked[3]) == "Reply to look into it"
+            assert last_text(looked[0]) == "Reply to event"
+            assert !get("${s.root}/requests.jsonl").contains("a secret of Atlas")
+            c.tell("send", text: ask(3, "Write", "write it"), index: 1)
+            let wrote = c.wait("report from Codex", { w => w.threads.len() == 5 && w.threads[4].report == .Settled && !w.threads[1].busy }).threads
+            assert wrote[4].provider == .Codex && wrote[4].permission == .AskMe
+            assert last_text(wrote[1]) == "Reply to event"
+            c.tell("send", text: ask(2, "Self", "loop"), index: 1)
+            let _ = c.thread(1, "refused circle", { t => !t.busy && last_text(t).contains("Self") })
+            assert s.claude_log().any({ e => yes(e, "failed") && text(e, "tool").contains("circle") })
+            c.tell("send", text: repeat("Daily", "check", "09:00"), index: 1)
+            let _ = c.thread(1, "schedule from Claude", { t => !t.busy && !t.schedules.is_empty() })
+            c.tell("schedule", text: "run", index: 1, id: 1)
+            let _ = c.thread(1, "scheduled Claude turn", { t => !t.busy && !t.schedules[0].runs.is_empty() && newest(t.schedules[0]).outcome == .Completed })
+        }
+    } }
+}
+
+fn Client.ends(mut c: Client, message: str, state: str, words: str) -> bots.Thread needs { World } {
+    c.tell("send", text: message.clone())
+    c.thread(0, message, { t => !t.busy && t.state == state && t.status.contains(words) })
+}
+
+test "Claude’s stops, limits, lost sessions and changed accounts are shown and recovered from" {
+    provide { std.sys.Host, Sqlite } { assert on_stage() { mut s =>
+        s.write("claude-account", "claude@example.org")
+        s.serve() { mut c =>
+            let _ = c.connected()
+            c.claude_ready("claude@example.org")
+            c.onboard()
+            c.use_claude(0, .AskMe, "large")
+            let session = c.reply(0, "hello").session
+
+            c.tell("send", text: "wait")
+            let _ = c.thread(0, "draft", { t => t.draft == "Working on it" })
+            c.tell("stop")
+            let _ = c.thread(0, "stopped", { t => !t.busy && t.state == "interrupted" })
+            c.tell("send", text: "build")
+            let _ = c.thread(0, "approval to stop at", { t => t.approval != "" })
+            c.tell("stop")
+            let _ = c.thread(0, "stopped at approval", { t => !t.busy && t.approval == "" && t.state == "interrupted" })
+            c.tell("send", text: "ignore stop")
+            let _ = c.thread(0, "busy", { t => t.draft == "Busy" })
+            c.tell("stop")
+            let _ = c.wait_within(9, "stopped by force", { w => !w.threads[0].busy && w.threads[0].state == "interrupted" })
+            let _ = c.ends("vanish", "interrupted", "Interrupted")
+            let refused = c.ends("limit", "waiting", "resets at 5pm")
+            assert [m.mine for m in refused.history if m.text.contains("resets at 5pm")].len() == 1
+            assert c.reply(0, "still here").session == session
+
+            s.write("claude-mode", "acceptEdits")
+            let _ = c.ends("wrong mode", "waiting", "permission")
+            s.unmark("claude-mode")
+
+            s.mark("expired-session")
+            c.tell("send", text: "recover this")
+            let _ = c.thread(0, "lost session", { t => !t.busy && t.fresh_required })
+            s.unmark("expired-session")
+            c.tell("fresh")
+            let fresh = c.thread(0, "recovered", { t => !t.busy && last_text(t) == "Reply to recover this" })
+            assert fresh.session != session && count(fresh, "recover this") == 1
+
+            s.write("claude-account", "other@example.org")
+            let _ = c.ends("must wait", "waiting", "other@example.org")
+            assert c.last.connected && !c.last.claude.connected
+            let before = turns_of(s.claude_log()).len()
+            c.tell("send", text: "blocked")
+            c.tell("reconnect", text: "Claude")
+            c.claude_ready("other@example.org")
+            assert turns_of(s.claude_log()).len() == before
+            let _ = c.reply(0, "with the new account")
+
+            let _ = c.ends("expired login", "waiting", "claude auth login")
+            assert !c.last.claude.connected
+            s.write("claude-account", "ANTHROPIC_API_KEY")
+            c.tell("reconnect", text: "Claude")
+            let _ = c.wait("an API key is another account", { w => w.claude.offered == "API key" })
+            c.tell("reconnect", text: "Claude")
+            c.claude_ready("API key")
+            let _ = c.reply(0, "on a key")
+            assert rows("${s.root}/bloody/workspace.sqlite", "SELECT c.account_ref FROM sessions s JOIN connections c ON c.id=s.connection_id WHERE s.thread_id=1 AND s.current=1 AND c.provider='claude'") == ["API key"]
+            c.tell("usage")
+            let _ = c.wait("no plan limits", { w => w.claude.usage.state == "ready" && w.claude.usage.reason.contains("bills") })
+        }
+    } }
+}
+
+test "Claude works without Codex, and says when it is missing" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.unmark("bin/codex")
+        s.path = "${s.root}/bin"
+        s.write("claude-account", "claude@example.org")
+        s.serve() { mut c =>
+            c.claude_ready("claude@example.org")
+            assert c.last.missing && !c.last.connected
+            c.onboard()
+            c.use_claude(0, .ApproveForMe, "large")
+            let _ = c.reply(0, "hello")
+            c.tell("usage")
+            let shown = c.wait("Claude usage", { w => w.claude.usage.state == "ready" }).claude.usage
+            assert limits_of(shown) == ["|74|300|2000000000", "|40|10080|0", "Large|0|10080|0"]
+            s.mark("no-usage")
+            c.tell("usage")
+            let _ = c.wait("failed usage", { w => w.claude.usage.state == "failed" && w.claude.connected })
+            s.unmark("bin/claude")
+            c.tell("reconnect", text: "Claude")
+            let _ = c.wait("missing Claude", { w => w.claude.missing && w.claude.connection.contains("Install") })
+        }
+    } }
+}

@@ -1,0 +1,140 @@
+namespace e2e
+
+test "bots ask each other, share only what they say and answer to the strictest permission" {
+    provide { std.sys.Host, Sqlite } { assert on_stage() { mut s =>
+        let kept: Vec<bots.Message> = []
+        s.serve() { mut c =>
+            c.team([.AskMe, .FullAccess, .ApproveForMe])
+            let _ = c.reply(0, "list {}")
+            assert last(tool_texts(s)) == "2. Atlas: Atlas role\n3. Forge: Forge role"
+
+            let inner = ask(3, "Release", "check the redirect", "It changed on Friday.")
+            c.tell("send", text: ask(2, "Traffic", inner, "Traffic fell."))
+            let main = c.reported(0, 1)
+            assert c.last.threads.len() == 5
+            let atlas = c.last.threads[3].clone()
+            let forge = c.last.threads[4].clone()
+            assert atlas.parent == 1 && atlas.owner == 2 && forge.parent == 4 && forge.owner == 3
+            assert ["${m.from}: ${m.text}" for m in forge.history] == ["2: check the redirect", "2: It changed on Friday.", "0: Reply to check the redirect"]
+            assert atlas.history[0].from == 1 && last_text(atlas) == "Reply to event"
+            assert count(main, "Reply to event") == 1
+            assert reports(s) == ["Forge, Release · completed\nReply to check the redirect", "Atlas, Traffic · completed\nReply to event"]
+
+            let packages = [parse(input) for input in turn_inputs(s) if input.contains("\"requestFrom\"")]
+            assert [text(p, "requestFrom") for p in packages] == ["Bloody", "Atlas"]
+            assert text(packages[1], "sharedContext") == "It changed on Friday."
+            assert !turn_inputs(s).any({ input => input.contains("private code") })
+            assert atlas.permission == .AskMe && forge.permission == .AskMe
+            assert atlas.model == OTHER_MODEL && forge.model == MODEL
+            assert sent(s, "turn/start").all({ p => text(p, "approvalsReviewer") == "user" && text(p, "sandboxPolicy.type") == "workspaceWrite" })
+
+            c.tell("send", text: ask(2, "Loop", ask(1, "Back", "again")))
+            let _ = c.reported(0, 2)
+            assert last(tool_texts(s)).contains("circle")
+            c.tell("new", text: "Idle", role: "No model")
+            let idle = c.last.threads.len() + 1
+            for (number, reason) in [(1u64, "circle"), (99u64, "no bot with that number"), (idle, "no available model")] {
+                let _ = c.reply(0, ask(number, "Refused", "nothing"))
+                assert last(tool_texts(s)).contains(reason)
+            }
+
+            let before = c.last.threads.len()
+            c.tell("send", text: ask(3, "Long job", "wait side"))
+            let _ = c.wait("delegated work", { w => w.threads.len() == before + 1 && drafted(w.threads[before]) && !w.threads[0].busy })
+            c.tell("settings", index: 0, model: MODEL.clone(), mode: "ApproveForMe")
+            let held = c.thread(0, "a held change", { t => t.pending_settings })
+            assert held.permission == .AskMe && c.last.threads[before].permission == .AskMe
+            s.mark("release wait side")
+            let settled = c.wait("an applied change", { w => !w.threads[0].pending_settings })
+            assert settled.threads[before].permission == .ApproveForMe && settled.threads[before].state == "interrupted"
+            assert !settled.threads[0].wake
+            kept = forge.history.clone()
+        }
+        let database = "${s.root}/bloody/workspace.sqlite"
+        let before = rows(database, "SELECT count(*) FROM messages")
+        for bot in [3u64, 99] {
+            assert execute(database, "INSERT INTO messages VALUES (1, 999, 'bot', ${bot}, 'forged', '{}')") == CONSTRAINT
+        }
+        assert rows(database, "SELECT count(*) FROM messages") == before
+        s.serve() { mut c =>
+            let restored = c.connected().threads
+            assert std.json.encode(restored[4].history) == std.json.encode(kept) && restored[4].owner == 3
+        }
+    } }
+}
+
+test "stopping delegated work leaves the bots above it owing an answer" {
+    provide { std.sys.Host } { assert on_stage() { mut s => s.serve() { mut c =>
+        c.team([.ApproveForMe, .ApproveForMe, .ApproveForMe])
+        c.tell("send", text: ask(2, "Outer", ask(3, "Inner", "wait side")))
+        let _ = c.wait("nested work", { w => w.threads.len() == 5 && drafted(w.threads[4]) && !w.threads.view_of()[0..4].to_vec().any({ t => t.busy }) })
+        c.tell("stop", index: 4)
+        s.mark("release wait side")
+        let _ = c.reported(0, 1)
+        assert reports(s)[0].contains("The user stopped this work")
+        assert reports(s)[1].starts_with("Atlas, Outer · completed")
+
+        c.tell("send", text: ask(2, "Pair", ask(3, "Half", "quick task")))
+        let _ = c.reported(0, 2)
+        assert [t.started for t in c.last.threads] == [2, 0, 0, 0, 0, 0, 0]
+    } } }
+}
+
+test "memory stays with its bot, reaches only its own turns and is gone once forgotten" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        let saved: Vec<bots.Memory> = []
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            c.tell("new", text: "Atlas", role: "SpecialistRole")
+            let _ = c.configure(1, .AskMe, OTHER_MODEL)
+            c.tell("side", text: "Chief Side")
+            c.tell("side", text: "Atlas Side", index: 1)
+            let _ = c.wait("both side threads", { w => w.threads.len() == 4 })
+            c.tell("remember", text: "nebula specialist-only code", index: 3)
+            c.tell("remember", text: "telescope reference", index: 1)
+            c.tell("remember", text: "catalog reference", index: 3)
+            saved = c.thread(1, "specialist memory", { t => t.memory.len() == 3 }).memory
+            c.tell("remember", text: "nebula chief-only code")
+            let _ = c.thread(0, "chief memory", { t => t.memory.len() >= 3 })
+            let chief = c.reply(0, "nebula chief")
+            let atlas = c.reply(3, "nebula atlas")
+            let unrelated = c.reply(1, "unrelated lookup")
+            assert c.last.threads[2].history.is_empty()
+            assert !texts(unrelated).contains("nebula atlas")
+            assert !texts(atlas).contains("nebula chief")
+            assert chief.session != atlas.session && atlas.session != unrelated.session && chief.session != unrelated.session
+
+            let binds = sent(s, "thread/start")
+            let turns = sent(s, "turn/start")
+            assert binds.len() == 3 && turns.len() == 3
+            assert [text(b, "approvalsReviewer") for b in binds] == ["auto_review", "user", "user"]
+            assert binds.all({ b => text(b, "approvalPolicy") == "on-request" })
+            assert turns.all({ t => text(t, "sandboxPolicy.type") == "workspaceWrite" })
+            let told = parse(text(turns[0], "input.0.text"))
+            let chief_memory = [text(told, "privateMemory.${i}") for i in 0..size(told, "privateMemory")]
+            assert chief_memory.contains("nebula chief-only code")
+            assert chief_memory.contains("Preferred name: ChiefPreference")
+            assert raw(parse(text(turns[1], "input.0.text")), "privateMemory") == r#"["nebula specialist-only code"]"#
+            assert !binds.any({ b => text(b, "developerInstructions").contains("ChiefPreference") })
+            assert text(binds[1], "developerInstructions").contains("SpecialistRole")
+            assert text(turns[2], "input.0.text") == "unrelated lookup"
+            assert !texts(chief).contains("Checking elsewhere")
+
+            c.tell("forget", index: 3, id: saved[0].id)
+            let remaining = c.thread(1, "deleted memory", { t => t.memory.len() == 2 }).memory
+            saved = saved.slice(1, saved.len())
+            assert std.json.encode(remaining) == std.json.encode(saved)
+            c.acknowledge_fresh(1)
+            assert c.reply(1, "nebula again").session != unrelated.session
+            assert last(turn_inputs(s)) == "nebula again"
+        }
+        s.serve() { mut c =>
+            let restored = c.connected().threads
+            assert std.json.encode(restored[1].memory) == std.json.encode(saved)
+            assert restored[3].memory.is_empty()
+            c.tell("remember", text: "astronomy reference", index: 1)
+            let added = c.thread(1, "new memory after restart", { t => t.memory.len() == 3 }).memory
+            assert added[2].id > saved[1].id
+        }
+    } }
+}

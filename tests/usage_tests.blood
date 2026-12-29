@@ -1,0 +1,20 @@
+namespace e2e
+
+fn limits_of(usage: bots.Usage) -> Vec<str> { ["${l.name}|${l.left}|${l.minutes}|${l.resets_at}" for l in usage.limits] }
+
+test "usage shows each Codex allowance, says when it can’t load and isn’t kept" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.serve() { mut c =>
+            assert c.connected().usage.state == ""
+            c.tell("usage")
+            let ready = c.wait("usage", { w => w.usage.state != "" }).usage
+            assert ready.state == "ready" && ready.reason == "" && ready.credits == "12.50"
+            assert limits_of(ready) == ["|82|300|2000000000", "|0|10080|0", "Spark|100|0|0"]
+            s.mark("no-usage")
+            c.tell("usage")
+            let failed = c.wait("a usage error", { w => w.usage.state == "failed" }).usage
+            assert failed.reason == "Couldn’t load usage from Codex." && failed.limits.is_empty()
+        }
+        s.serve() { mut c => assert c.connected().usage.state == "" }
+    } }
+}

@@ -1,0 +1,77 @@
+namespace e2e
+
+test "a portrait can change during work and is kept, and an unknown one is ignored" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            c.tell("new", text: "Atlas", role: "Research", face: 7)
+            c.tell("new", text: "Forge", role: "Code")
+            c.tell("new", text: "Scout", role: "Search", face: 13)
+            let _ = c.wait("three bots", { w => faces(w) == [0, 7, 0, 0] })
+            c.tell("send", text: "wait restart")
+            let session = c.thread(0, "work", { t => drafted(t) }).session
+            c.tell("portrait", face: 12)
+            let state = c.thread(0, "a new portrait", { t => t.face == 12 })
+            assert state.busy && state.session == session && !state.fresh_required
+            c.tell("stop")
+            let _ = c.thread(0, "the end of the work", { t => !t.busy })
+        }
+        s.serve() { mut c => assert faces(c.connected()) == [12, 7, 0, 0] }
+    } }
+}
+
+fn faces(w: bots.Workspace) -> Vec<u64> { [t.face for t in w.threads] }
+
+test "a new bot starts with the model and permission chosen for it" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.write("claude-account", "claude@example.org")
+        s.serve() { mut c =>
+            let _ = c.connected()
+            c.claude_ready("claude@example.org")
+            c.onboard()
+            c.tell("new", text: "Chosen", role: "Research", model: OTHER_MODEL.clone(), provider: "Codex", mode: "AskMe")
+            c.tell("new", text: "Trusted", role: "Research", model: "small", provider: "Claude", mode: "FullAccess")
+            c.tell("new", text: "Unspecified", role: "Research")
+            c.tell("new", text: "Outdated", role: "Research", model: "retired", provider: "Codex", mode: "AskMe")
+            let made = c.wait("four new bots", { w => w.threads.len() == 5 }).threads
+            assert ["${bots.provider_name(t.provider)}/${t.model}/${mode_name(t.permission)}" for t in made].slice(1, 5) ==
+                ["Codex/test-alt/AskMe", "Claude/small/FullAccess", "Codex//ApproveForMe", "Codex//AskMe"]
+            let _ = c.reply(1, "ready at once")
+        }
+    } }
+}
+
+test "the timeline shows what a turn ran and changed, live and after a restart" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        let kept: Vec<bots.Work> = []
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            let done = c.reply(0, "build it")
+            let n = done.history.len()
+            assert done.history[n - 2].files == ["/work/b.txt", "/work/notes.md"] && done.history[n - 1].files.is_empty()
+            assert done.history[n - 1].text == "Reply to build it"
+            let work = done.work[done.work.len() - 1].clone()
+            assert steps(work) == ["Note|Checking elsewhere|completed", "Command|/bin/bash -lc 'make'|failed", "Read|/work/notes.md|completed",
+                "Edit|/work/old.txt\n/work/b.txt\n/work/notes.md|completed"]
+            assert work.title == "build it" && work.outcome == "completed" && work.ended >= work.at && work.at > 0
+            let ran = work.steps[1].clone()
+            assert ran.output == "compiling\nno rule\n" && ran.exit == "2" && ran.at >= work.at
+            assert cards(c.reply(0, "build declined")) == 1
+            c.tell("send", text: "build broken")
+            assert cards(c.thread(0, "a failed turn", { t => t.state == "failed" })) == 2
+            c.tell("send", text: "build slowly")
+            let _ = c.thread(0, "live output", { t => t.busy && newest_step(t) is .Some(step) && step.output == "compiling\n" })
+            c.tell("stop")
+            kept = c.thread(0, "a stopped command", { t => !t.busy }).work
+            assert last(steps(kept[kept.len() - 1])) == "Command|/bin/bash -lc 'make'|interrupted"
+            assert [x.outcome.clone() for x in kept].slice(kept.len() - 4, kept.len()) == ["completed", "completed", "failed", "stopped"]
+        }
+        s.serve() { mut c => assert std.json.encode(c.connected().threads[0].work) == std.json.encode(kept) }
+    } }
+}
+
+fn steps(work: bots.Work) -> Vec<str> { ["${kind_name(x.kind)}|${x.line}|${x.state}" for x in work.steps] }
+
+fn kind_name(kind: bots.StepKind) -> str { std.json.encode(kind).replace("\"", "") }
+
+fn cards(t: bots.Thread) -> u64 { [m.mine for m in t.history if !m.files.is_empty()].len() }

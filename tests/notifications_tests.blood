@@ -1,0 +1,55 @@
+namespace e2e
+
+test "a notification tells real news once, opens its conversation and goes when it is seen" {
+    provide { std.sys.Host } { assert on_stage() { mut s => with_desktop(mut s) { mut s, mut d =>
+        let installed = "${s.root}/installed"
+        std.sys.Fs.make_dir_all(installed) ?? {}
+        copy_program(s.daemon, "${installed}/bloodyd")
+        install("${installed}/bloody", "echo \"$$* $$XDG_ACTIVATION_TOKEN\" > \"${s.root}/opened\"")
+        s.daemon = "${installed}/bloodyd"
+        s.running() {
+            let third = ""
+            s.visit() { mut c =>
+                c.team([.AskMe, .AskMe, .AskMe])
+                c.tell("focus", text: "active")
+                let _ = c.reply(0, "seen")
+                let _ = c.settle(s)
+                assert d.shown().is_empty()
+                c.tell("focus")
+                c.tell("send", text: ask(2, "Checks", "gate side"))
+                let _ = c.wait("delegated work", { w => drafted(w.threads[w.threads.len() - 1]) && !w.threads[0].busy })
+                assert d.shown().is_empty()
+                s.mark("release gate side")
+                let _ = c.reported(0, 1)
+                let first = d.expect(1, "Bloody", "Reply to event")
+                c.tell("focus", text: "active")
+                d.closed(first)
+                c.tell("focus")
+                c.tell("send", text: "fail task", index: 1)
+                let failure = c.thread(1, "a failure", { t => t.state == "failed" }).status
+                let second = d.expect(2, "Atlas", failure)
+                d.click(second, "t&1")
+                d.closed(second)
+                let _ = c.reply(0, "use <b> & go")
+                let _ = d.expect(3, "Bloody", "Reply to use &lt;b&gt; &amp; go")
+                assert c.opened.open == 1 && c.opened.side == 0 && c.opened.token == "t%261"
+                c.tell("send", text: "wait restart", index: 1)
+                let _ = c.thread(1, "work to stop", { t => drafted(t) })
+                c.tell("stop", index: 1)
+                let _ = c.thread(1, "a stop", { t => !t.busy })
+                c.tell("send", text: ask(3, "Risky", "hold approval"))
+                let _ = c.wait("a request for approval", { w => w.threads[w.threads.len() - 1].approval != "" })
+            }
+            third = d.expect(4, "Forge needs your approval", "Command execution\necho simulated\nDirectory: ${s.root}/bloody/work")
+            assert text(d.calls[d.calls.len() - 1], "action") == "default"
+            d.click(third, "token-3")
+            assert s.wait_for("opened") == "--open 0 4 token-3\n"
+            s.visit() { mut c =>
+                let waiting = c.wait("the pending decision", { w => w.threads[w.threads.len() - 1].approval != "" })
+                c.tell("answer", text: "decline", index: 4, token: waiting.threads[4].approval.clone())
+                d.closed(third)
+            }
+            assert d.shown().len() == 4
+        }
+    } } }
+}

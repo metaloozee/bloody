@@ -1,0 +1,146 @@
+namespace e2e
+
+fn runs(plan: bots.Schedule) -> Vec<str> { ["${r.at}: ${bots.outcome_name(r.outcome)}" for r in plan.runs] }
+
+fn newest(plan: bots.Schedule) -> bots.Occurrence { plan.runs[plan.runs.len() - 1].clone() }
+
+fn advance(s: Stage, mut c: Client, moment: str) needs { World } {
+    s.set_berlin_clock(moment)
+    c.tell("focus")
+    c.tell("schedule", text: "look", id: 1)
+}
+
+test "scheduled work runs once when it is due, and only the user can add, resume or stop it" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        let monday = "2027-03-01T08:00:00+01:00"
+        s.set_berlin_clock(monday)
+        with_desktop(mut s) { mut s, mut d => s.running() { s.visit() { mut c =>
+            c.settle_in(.ApproveForMe)
+            let main = c.reply(0, repeat("Morning review", "review the inbox", "09:00", r#"["Mon","Tue","Wed","Thu","Fri"]"#))
+            let plan = main.schedules[0].clone()
+            assert plan.minute == 540 && plan.days == 31 && plan.next_at == "Mon 1 Mar, 09:00"
+            assert [m.text.clone() for m in main.history if m.schedule > 0] == ["Morning review"]
+            assert last(tool_texts(s)).contains("Weekdays at 09:00")
+            for wrong in [repeat("Bad", "x", "25:00"), repeat("Bad", "x", "9"), repeat("Bad", "x", "09:00", r#"["Someday"]"#), repeat("", "x", "09:00")] {
+                let _ = c.reply(0, wrong)
+                let answered = tool_answers(s)
+                assert !answered[answered.len() - 1]
+            }
+            d.expect_call("news of the last reply", { calls => notices(calls).any({ n => n.contains("&quot;title&quot;:&quot;&quot;") }) })
+            d.calls.clear()
+
+            advance(s, mut c, "2027-03-01T09:00:01+01:00")
+            let first = c.thread(0, "the first run", { t => runs(t.schedules[0]) == ["Mon 1 Mar, 09:00: Completed"] }).schedules[0].clone()
+            assert first.next_at == "Tue 2 Mar, 09:00" && first.runs[0].result == "Reply to review the inbox"
+            let _ = d.expect(1, "Bloody", "Reply to review the inbox")
+            let package = last_input(s)
+            assert text(package, "scheduledTask") == "review the inbox" && !has(package, "lastRun")
+            assert has(package, "userMessage") && text(package, "userMessage") == ""
+            let turns = turn_inputs(s).len()
+            advance(s, mut c, "2027-03-01T09:30:00+01:00")
+            assert c.settle(s) == turns
+            advance(s, mut c, "2027-03-02T09:00:02+01:00")
+            let _ = c.thread(0, "the second run", { t => t.schedules[0].runs.len() == 2 && !t.busy })
+            let previous = last_input(s)
+            assert text(previous, "lastRun.outcome") == "Completed" && text(previous, "lastRun.result") == "Reply to review the inbox"
+
+            turns = turn_inputs(s).len()
+            advance(s, mut c, "2027-03-02T08:00:00+01:00")
+            advance(s, mut c, "2027-03-02T09:01:00+01:00")
+            assert c.settle(s) == turns
+
+            let _ = c.reply(0, repeat("Spawner", repeat("Child", "x", "10:00"), "10:00"))
+            c.tell("schedule", text: "run", id: 2)
+            let _ = c.thread(0, "a refused schedule", { t => t.schedules[1].runs.len() == 1 && !t.busy })
+            assert last(tool_texts(s)).contains("Only the user") && c.last.threads[0].schedules.len() == 2
+            let _ = c.reply(0, r#"change {"id": 2, "state": "Stopped"}"#)
+            c.tell("schedule", text: "resume", id: 2)
+            c.tell("schedule", text: "pause", id: 1)
+            let paused = c.thread(0, "a paused schedule", { t => t.schedules[0].state is .Paused })
+            assert paused.schedules[1].state is .Stopped
+            let _ = c.reply(0, "schedules {}")
+            assert last(tool_texts(s)).starts_with("1. Morning review. Weekdays at 09:00, paused.") && !last(tool_texts(s)).contains("Spawner")
+
+            turns = turn_inputs(s).len()
+            advance(s, mut c, "2027-03-04T09:00:30+01:00")
+            assert c.settle(s) == turns
+            c.tell("schedule", text: "resume", id: 1)
+            let resumed = c.thread(0, "a resumed schedule", { t => t.schedules[0].state is .Active && t.schedules[0].next > 0 }).schedules[0].clone()
+            assert resumed.next_at == "Fri 5 Mar, 09:00" && resumed.runs.len() == 2
+
+            let _ = c.reply(0, repeat("Handover", "gate nightly", "17:00"))
+            s.set_berlin_clock("2027-03-04T16:59:58+01:00")
+            c.tell("schedule", text: "look", id: 1)
+            let _ = c.wait_within(8, "work started by the alarm", { w => w.threads[0].busy && !w.threads[0].schedules[2].runs.is_empty() })
+            s.mark("release gate nightly")
+            let _ = c.thread(0, "the alarm's work", { t => runs(t.schedules[2]) == ["Thu 4 Mar, 17:00: Completed"] })
+        } } }
+    } }
+}
+
+test "runs missed while the service was off are listed, not repeated, through both clock changes" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        let friday_before_summer_time = "2027-03-26T08:00:00+01:00"
+        s.set_berlin_clock(friday_before_summer_time)
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            let _ = c.reply(0, repeat("Backup", "wait restart", "02:30"))
+            c.tell("schedule", text: "run", id: 1)
+            let _ = c.thread(0, "an unfinished run", { t => drafted(t) })
+        }
+        let monday_in_summer_time = "2027-03-29T09:00:00+02:00"
+        s.set_berlin_clock(monday_in_summer_time)
+        with_desktop(mut s) { mut s, mut d => s.running() { s.visit() { mut c =>
+            let _ = c.connected()
+            c.tell("schedule", text: "look", id: 1)
+            let plan = c.thread(0, "missed runs", { t => t.schedules[0].runs.len() == 4 }).schedules[0].clone()
+            let moved_past_the_skipped_hour = "Sun 28 Mar, 03:30: Missed"
+            assert runs(plan) == ["Fri 26 Mar, 08:00: Interrupted", "Sat 27 Mar, 02:30: Missed", moved_past_the_skipped_hour, "Mon 29 Mar, 02:30: Missed"]
+            d.expect_call("news of missed work", { calls => notices(calls).contains("Bloody, Backup: Missed Mon 29 Mar, 02:30") })
+            assert [n.clone() for n in d.shown() if n.contains("Missed")].len() == 1
+            let turns = turn_inputs(s).len()
+            assert c.settle(s) == turns
+            c.tell("schedule", text: "run", id: 1)
+            let _ = c.thread(0, "a run by hand", { t => drafted(t) })
+            assert text(last_input(s), "lastRun.outcome") == "Missed"
+            c.tell("stop")
+            let stopped = c.thread(0, "a stopped run", { t => !t.busy && newest(t.schedules[0]).outcome != .Running })
+            assert newest(stopped.schedules[0]).outcome == .Interrupted
+        } } }
+        s.set_berlin_clock("2027-03-30T02:50:00+02:00")
+        s.write("account", "")
+        s.serve() { mut c =>
+            let _ = c.wait("a refused connection", { w => !w.connected && !w.connection.contains("…") })
+            s.write("account", ACCOUNT)
+            s.set_berlin_clock("2027-03-30T02:52:00+02:00")
+            c.tell("schedule", text: "look", id: 1)
+            let late = c.thread(0, "a late run", { t => drafted(t) })
+            assert newest(late.schedules[0]).at == "Tue 30 Mar, 02:30"
+            c.tell("stop")
+            let day_after_winter_time = "2027-11-01T12:00:00+01:00"
+            s.set_berlin_clock(day_after_winter_time)
+            c.tell("schedule", text: "look", id: 1)
+            let autumn = c.thread(0, "autumn", { t => t.schedules[0].next_at == "Tue 2 Nov, 02:30" }).schedules[0].runs.clone()
+            let once_although_the_hour_repeats = "Sun 31 Oct, 02:30"
+            assert [r.at.clone() for r in autumn].slice(autumn.len() - 3, autumn.len()) == ["Sat 30 Oct, 02:30", once_although_the_hour_repeats, "Mon 1 Nov, 02:30"]
+        }
+    } }
+}
+
+test "streamed text isn’t saved, so it can’t be what starts scheduled work" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.set_berlin_clock("2027-03-01T08:00:00+01:00")
+        s.serve() { mut c =>
+            c.team([.ApproveForMe, .ApproveForMe])
+            let _ = c.reply(0, repeat("Morning review", "review the inbox", "09:00"))
+            c.tell("send", text: "drip", index: 1)
+            let _ = c.thread(1, "another bot's draft", { t => drafted(t) })
+            s.set_berlin_clock("2027-03-01T09:00:01+01:00")
+            s.mark("drip")
+            let _ = c.thread(1, "a longer draft", { t => t.draft == "Draft and more" })
+            assert c.last.threads[0].schedules[0].runs.is_empty()
+            c.tell("schedule", text: "look", id: 1)
+            let _ = c.thread(0, "the due run", { t => runs(t.schedules[0]) == ["Mon 1 Mar, 09:00: Completed"] })
+        }
+    } }
+}

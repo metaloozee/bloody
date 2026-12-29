@@ -1,0 +1,98 @@
+namespace e2e
+
+const SCHEMA_VERSION: str = "2"
+
+fn Stage.database(s: Stage) -> str { "${s.root}/bloody/workspace.sqlite" }
+
+fn seed(s: Stage, sql: str) needs { World, Sqlite } {
+    std.sys.Fs.make_dir_all("${s.root}/bloody") ?? {}
+    assert execute(s.database(), sql) == 0
+}
+
+fn original_workspace(snapshot: str) -> str {
+    let quoted = snapshot.replace("'", "''")
+    "CREATE TABLE workspace(id INTEGER PRIMARY KEY, data TEXT NOT NULL); INSERT INTO workspace VALUES (1, '${quoted}')"
+}
+
+test "a workspace from the first release keeps everything, gains delegation and is left alone when damaged" {
+    provide { std.sys.Host, Sqlite } { assert on_stage() { mut s =>
+        seed(s, get(full_path("tests/workspace_v1.sql")))
+        let copy = "${s.database()}.v1"
+        let copy_cut_short = "${copy}.part"
+        std.sys.Fs.write(copy_cut_short, std.bytes.of_str("SQLite format 3\0")) ?? { give_up("Can’t write the partial copy") }
+        for _ in 0..2u64 {
+            s.serve() { mut c =>
+                let threads = c.connected().threads
+                let atlas = threads[1].clone()
+                let side = threads[2].clone()
+                assert [t.name.clone() for t in threads].slice(0, 3) == ["Bloody", "Atlas", "Vendors"]
+                assert threads[0].memory[0].text == "Preferred name: Morgan"
+                assert texts(side) == ["Compare vendors", "Atlas is cheaper"]
+                assert std.json.encode(atlas.history[1]) == std.json.encode(bots.Message { mine: false, text: "Vendors", thread: 3 })
+                assert side.owner == 0 && side.parent == 2 && side.session == "v1-side"
+                assert ["${d.tool}: ${d.outcome}" for d in atlas.decisions] == ["Command execution: approved"]
+            }
+            assert rows(s.database(), "PRAGMA user_version") == [SCHEMA_VERSION.clone()]
+            assert rows(s.database(), "PRAGMA foreign_key_check").is_empty()
+            assert rows(s.database(), "PRAGMA integrity_check") == ["ok"]
+            assert !marked(s.root, "bloody/workspace.sqlite.v1.part")
+            assert rows(copy, "PRAGMA user_version") == ["1"]
+            assert rows(copy, "SELECT count(*) FROM messages") == ["5"]
+        }
+        s.serve() { mut c =>
+            let _ = c.connected()
+            c.tell("send", text: ask(2, "First hand-off", "say hello"))
+            let _ = c.reported(0, 1)
+            assert sent(s, "thread/start").len() == 2 && sent(s, "thread/resume").is_empty()
+            let first = parse(turn_inputs(s)[0])
+            assert ["${text(first, "conversation.${i}.from")}: ${text(first, "conversation.${i}.text")}" for i in 0..size(first, "conversation")].contains("user: Plan the launch")
+        }
+        assert execute(s.database(), "PRAGMA foreign_keys=OFF; PRAGMA user_version=1; UPDATE threads SET bot_id=77 WHERE id=3") == 0
+        s.quiet = true
+        assert s.refuses()
+        assert rows(s.database(), "PRAGMA user_version") == ["1"]
+    } }
+}
+
+test "a workspace from before the first release is read once and cleaned up" {
+    provide { std.sys.Host, Sqlite } { assert on_stage() { mut s =>
+        seed(s, original_workspace(fill(r#"{"user":"LegacyName","purpose":"LegacyPurpose","account":$,"threads":[
+            {"name":"Bloody","instructions":"Chief of staff","permission":"AskMe","model":"test","session":"legacy-main","history":[{"mine":false,"text":"Existing chief reply"}]},
+            {"name":"Atlas","instructions":"Specialist","permission":"FullAccess","model":"test-alt","session":"legacy-atlas","history":[{"mine":true,"text":"Existing specialist request"}],"busy":true,"status":"Waiting for your approval","turn":"legacy-turn","approval":"7","draft":"Provisional reply","action":"echo simulated"},
+            {"name":"Atlas Side","instructions":"Specialist","parent":2,"permission":"FullAccess","model":"test-alt","session":"legacy-side","history":[{"mine":false,"text":"Existing side reply"}]}]}"#, [ACCOUNT])))
+        for _ in 0..2u64 {
+            s.serve() { mut c =>
+                let state = c.connected()
+                assert state.threads.len() == 3 && state.onboarding == 2
+                let chief = state.threads[0].clone()
+                let atlas = state.threads[1].clone()
+                let side = state.threads[2].clone()
+                assert [t.session.clone() for t in state.threads] == ["legacy-main", "legacy-atlas", "legacy-side"]
+                assert chief.memory[0].text == "Preferred name: LegacyName"
+                assert chief.memory[1].text == "Workspace purpose: LegacyPurpose"
+                assert atlas.memory.is_empty()
+                assert atlas.state == "interrupted" && !atlas.busy
+                assert atlas.draft == "" && atlas.approval == ""
+                assert side.parent == 2
+                assert texts(chief) == ["Existing chief reply"]
+                assert texts(atlas) == ["Existing specialist request", "Provisional reply", "Interrupted. Check the last action before trying again."]
+                assert texts(side) == ["Existing side reply"]
+            }
+            assert rows(s.database(), "PRAGMA user_version") == [SCHEMA_VERSION.clone()]
+            assert rows(s.database(), "PRAGMA foreign_key_check").is_empty()
+            assert rows(s.database(), "SELECT (SELECT count(*) FROM bots), (SELECT count(*) FROM threads), (SELECT count(*) FROM messages), (SELECT count(*) FROM memories)") == ["2|3|5|2"]
+            assert rows(s.database(), "SELECT id, bot_id, parent_id FROM threads ORDER BY id") == ["1|1|NULL", "2|2|NULL", "3|2|2"]
+        }
+    } }
+}
+
+test "a workspace with a thread whose bot is gone is refused and left unchanged" {
+    provide { std.sys.Host, Sqlite } { assert on_stage() { mut s =>
+        let snapshot = r#"{"threads":[{"name":"Bloody","instructions":"Chief of staff"},{"name":"Orphan","instructions":"Specialist","parent":3}]}"#
+        seed(s, original_workspace(snapshot))
+        s.quiet = true
+        assert s.refuses()
+        assert rows(s.database(), "PRAGMA user_version") == ["0"]
+        assert rows(s.database(), "SELECT data FROM workspace") == [snapshot.clone()]
+    } }
+}
