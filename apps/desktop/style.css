@@ -47,10 +47,10 @@ button.icon { min-width: 24px; padding: 4px; }
 button.icon image { transition: -gtk-icon-transform 160ms cubic-bezier(0.23, 1, 0.32, 1); }
 button.icon:active image { -gtk-icon-transform: scale(0.9); }
 button.row { padding: 4px 8px; }
-button.row.selected { font-weight: 600; }
+button.row.selected { font-weight: 600; background-color: mix(@surface, @ink, 0.12); }
 button.portrait { padding: 8px; }
 button.thread { padding: 8px 12px; border: 1px solid @surface; }
-button.thread.selected { border-color: @ink; }
+button.thread.selected { border-color: transparent; background-color: mix(@surface, @ink, 0.12); }
 
 label { border-radius: 8px; }
 .sidebar { border: none; background-color: transparent; }

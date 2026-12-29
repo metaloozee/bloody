@@ -6,7 +6,7 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 
 | Region | Contents |
 | --- | --- |
-| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, a … while it works and its unread count, Bloody first. The open bot’s name is semibold. **New bot**, **Usage** and **Appearance** stay at the bottom. |
+| Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, a … while it works and its unread count, Bloody first. The open bot’s row is filled, more strongly than on hover, and its name is semibold. **New bot**, **Usage** and **Appearance** stay at the bottom. |
 | Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. It also holds the bot’s activity, once there is some. The sidebar toggle joins it when the sidebar is hidden. |
 | Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the bot’s activity takes its place while open. |
 
@@ -51,7 +51,7 @@ Draw a fill or an outline only around a message or something the user can act on
 
 - **Message.** A bubble. The user’s are `accent`, at the right. A bot’s are `surface`, at the left.
 - **Button.** The main action is filled. The others are words alone, with a fill on hover, a stronger one while pressed and the ring on focus.
-- **Thread card.** An outlined button with the title and one line of state: what the bot is doing, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card has an `ink` outline.
+- **Thread card.** An outlined button with the title and one line of state: what the bot is doing, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card is filled like the open bot’s row.
 - **File card.** One for each turn that changed files, above the reply. It shows the file’s name, or the number of files and their names. Several files open a sheet to choose from.
 - **Schedule card.** Shows when it runs, or that it is running, paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
 - **Portrait.** Bloody defaults to Imp. Each bot gets one of twelve sculpted Imps, shown at 32 px in conversations and the sidebar and 48 px in sheets. Hovering or pressing a portrait triggers its reaction. Dragging turns and stretches it without activating its button. It springs back on release. These effects follow GTK’s animation setting. The portrait button in **New bot** or in the bot’s settings opens all twelve. The choice applies everywhere the bot appears and doesn’t interrupt its work.
