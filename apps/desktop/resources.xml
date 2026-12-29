@@ -2,8 +2,6 @@
 <gresources>
   <gresource prefix="/bloody">
     <file>style.css</file>
-    <!-- Twelve 48px Hoodie portraits from metaloozee/ditto (MIT). -->
-    <file>faces.png</file>
     <!-- Geist 1.10 by Vercel (SIL Open Font License, see fonts/LICENSE). -->
     <file>fonts/Geist-Regular.ttf</file>
     <file>fonts/Geist-SemiBold.ttf</file>
