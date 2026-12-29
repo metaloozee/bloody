@@ -20,9 +20,10 @@ priv fn test_server(mut w: bots.Workspace, mut runtime: Runtime, i: u64, at: u64
     let server = w.servers[at]
     let id = request_id(mut runtime)
     let label = "${server.name} · ${bots.provider_name(bot.provider)}"
-    runtime.probe = ServerTest { key: server.key.clone(), provider: bot.provider, label: label.clone(), deadline: runtime.now + 15, request: id }
-    w.server_notice = "$label · Connecting…"
-    let config = bots.mcp_config(w,[server.key.clone()],bot.provider)
+    let timeout: u64 = if server.auth_root.is_empty() { 15 } else { 135 }
+    runtime.probe = ServerTest { key: server.key.clone(), provider: bot.provider, label: label.clone(), deadline: runtime.now + timeout, request: id }
+    w.server_notice = if server.auth_root.is_empty() { "$label · Connecting…" } else { "$label · Complete sign-in in your browser if prompted." }
+    let config = bots.mcp_config(w,[server.key.clone()],bot.provider,runtime.browser_env)
     if bot.provider == .Claude {
         order(mut runtime,test_channel,"start","${claude.check()}\n--await-initialize")
         send(mut runtime,test_channel,claude.initialize("",config))

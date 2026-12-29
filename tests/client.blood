@@ -18,6 +18,7 @@ struct Fields {
     command: str = ""
     @std.Json(omit_empty)
     arguments: str = ""
+    oauth: bool = false
     face: u64 = 0
     id: u64 = 0
     always: bool = false

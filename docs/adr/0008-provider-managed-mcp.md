@@ -18,14 +18,15 @@ At revision aeb0d6d, T3 resolves settings and thread overrides before handing a 
 
 1. **Bloody owns configuration and assignment.** Store shared definitions in the daemon’s workspace. Require explicit opt-in per bot. Intersect grants across delegated work. Treat a changed effective set as a session change.
 2. **Delegate MCP client operations to the installed CLI.** Supply overrides on Codex thread binding and Claude stream initialization. Preserve Codex dynamicTools and Claude’s SDK-hosted bloody server for internal actions. Keep provider configuration files under user control.
-3. **Start with stdio.** Both reference CLIs discovered an isolated fixture without a model request. Add unauthenticated Streamable HTTP after separate validation. Keep secrets outside the plaintext registry. Defer OAuth and managed credentials.
-4. **Preserve provider permission behavior.** External tools receive no automatic Bloody allow rule. Explain local execution at enablement. A provider may start a server during discovery before a model asks to use it.
+3. **Use native stdio and Streamable HTTP.** Normalize a pasted command, URL or single JSON definition into the same reviewed record. Supply an HTTP URL directly to Codex and an HTTP entry with an explicit type to Claude.
+4. **Delegate optional browser sign-in to mcp-remote.** Launch the installed bridge as a stdio server with HTTP-only transport. Pass the browser environment and a cache directory unique to the definition. This avoids global CLI registration and lets both providers and assigned bots use the same account. The bridge owns callback handling, token storage and refresh. A new definition key starts with an empty cache. Disabling or deleting a definition leaves the old cache and upstream grant in place.
+5. **Preserve provider permission behavior.** External tools receive no automatic Bloody allow rule. Explain local execution and remote contact at enablement. A provider may start a server during discovery before a model asks to use it.
 
 ## Consequences
 
-Bloody remains a native application with no extra runtime or listener. Provider updates can change control messages, status semantics or tool visibility. Each adapter needs independent compatibility tests. A per-turn Claude process can repeat startup costs and a shared Codex process needs verified thread cleanup. An assignment controls the configuration Bloody supplies. It cannot constrain every tool independently available to the user’s CLI.
+Only browser sign-in needs Node.js and mcp-remote, which opens a temporary callback listener. Provider updates can change control messages, status semantics or tool visibility. Each adapter needs independent compatibility tests. A per-turn Claude process can repeat startup costs and a shared Codex process needs verified thread cleanup. An assignment controls the configuration Bloody supplies. It cannot constrain every tool independently available to the user’s CLI.
 
-The proposed first release gives users MCP tools inside bot conversations. Direct resource browsing, uniform per-call enforcement, centrally managed sign-in or sharing a connection across providers would justify revisiting a daemon-owned MCP client or gateway.
+Direct resource browsing, uniform per-call enforcement, centrally managed sign-in or sharing a connection across providers would justify revisiting a daemon-owned MCP client or gateway.
 
 ## Alternatives considered
 

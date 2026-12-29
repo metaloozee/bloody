@@ -1,6 +1,7 @@
 namespace daemon
 
 priv struct Runtime {
+    browser_env: str = ""
     probe: ServerTest = ServerTest {}
     now: u64 = 0
     runs: Vec<Run> = []
@@ -180,7 +181,7 @@ priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, cause: bots.C
     }
     let id = request_id(mut runtime)
     runtime.runs[i].bind_id = id
-    codex.bind(w.threads[i],bots.brief(w,i),id,bots.mcp_config(w,w.threads[i].bound_servers,.Codex))
+    codex.bind(w.threads[i],bots.brief(w,i),id,bots.mcp_config(w,w.threads[i].bound_servers,.Codex,runtime.browser_env))
 }
 
 /// The message a turn sends, now that its session is open.

@@ -1,7 +1,8 @@
 namespace daemon
 
 extern service Host {
-    fn server_command(line: [u8], mut output: [u8]) -> i32 = "host_server_command"
+    fn browser_env(mut output: [u8]) -> i32 = "host_browser_env"
+    fn server_command(line: [u8], oauth: i32, mut output: [u8]) -> i32 = "host_server_command"
     fn executable(path: [u8]) -> i32 = "host_executable"
     fn server_key(mut data: [u8]) = "host_server_key"
     fn save(data: [u8]) -> i32 = "host_save"
@@ -112,6 +113,10 @@ pub fn serve() -> i32 needs { Host } {
     w.server_notice = ""
     w.protocol = 1
     let runtime = Runtime {}
+    let env_size = Host.browser_env(mut buffer.items.slice_mut(0,32768))
+    if env_size > 2 {
+        runtime.browser_env = std.text.from_utf8_slice(buffer.view_of()[1..env_size.to_u64() - 1]) ?? ""
+    }
     for i in 0..w.threads.len() { bots.adopt_history(mut w.threads[i]) }
     for t in w.threads { runtime.runs.push(Run { cause: bots.cause_of(t), acted: true }) }
     let running = before(w,runtime)

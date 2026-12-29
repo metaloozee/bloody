@@ -404,10 +404,10 @@ fn file_list(mut v: ui.View<Msg>, s: State, paths: Vec<str>, width: f32) {
 
 fn question(mut v: ui.View<Msg>, s: State, ask: Ask, width: f32) {
     let (title, detail, verb) = match ask {
-        .EnableServer => ("Enable this MCP server?", "The provider can run this program as you before tool approval, including on scheduled runs. Active work stops and existing sessions need a fresh start.", "Enable"),
+        .EnableServer => ("Enable this MCP server?", "The provider can launch local programs as you or contact remote servers before tool approval, including on scheduled runs. Active work stops and existing sessions need a fresh start.", "Enable"),
         .DisableServer => ("Disable for this bot?", "Active work stops and existing sessions need a fresh start. Other bots keep their settings.", "Disable"),
-        .RemoveServer => ("Remove this server?", "The saved command and arguments will be removed from Bloody.", "Remove"),
-        .TestServer => ("Test this server?", "The provider will run this program as you to discover its tools.", "Test"),
+        .RemoveServer => ("Remove this server?", "Bloody will forget this server. Revoke any OAuth access with the service separately.", "Remove"),
+        .TestServer => ("Test this server?", "Discovery can run local programs as you, contact a remote service or open a browser for sign-in.", "Test"),
         .Forget(_) => ("Forget this memory?", "Conversations that used it will need a fresh session.", "Forget"),
         .StopSchedule(_) => ("Stop this schedule?", "It won’t run again.", "Stop"),
         .Reconnect => ("Stop all active work and reconnect?", "Check what each bot last did before you retry.", "Stop and reconnect"),

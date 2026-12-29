@@ -130,3 +130,44 @@ test "MCP late test sessions are released and scheduled timeouts settle" {
         }
     } }
 }
+
+test "MCP single server imports and HTTP connections preserve the reviewed transport" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        install("${s.root}/bin/mcp-remote", "exit 1")
+        s.serve() { mut c =>
+            c.settle_in(.AskMe)
+            let local = r#"{"mcpServers":{"Demo":{"command":"echo","args":["","a b","x\ny"]}}}"#
+            c.tell("mcp", text: "preview", command: local.clone())
+            let review = c.wait("import", { w => w.server_notice.contains("Imported name: Demo") })
+            c.tell("mcp", text: "save", command: local.clone(), model: review.server_notice.clone())
+            let first = c.wait("local import", { w => w.server_revision == 1 })
+            assert first.servers[0].name == "Demo" && first.servers[0].args == ["", "a b", "x\ny"]
+            c.tell("mcp", text: "preview", id: 1, command: r#"{"url":"https://example.org/mcp","headers":{"Foo":"reject"}}"#)
+            let _ = c.wait("unsupported field", { w => w.server_notice.contains("unsupported") })
+            c.tell("mcp", text: "preview", id: 1, command: "http://example.org/mcp")
+            let _ = c.wait("insecure", { w => w.server_notice.contains("Use HTTPS") })
+            let remote = r#"{"servers":{"Remote":{"type":"http","url":"https://example.org/mcp"}}}"#
+            c.tell("mcp", text: "preview", id: 1, command: remote.clone())
+            let direct = c.wait("direct", { w => w.server_notice.contains("Direct connection") })
+            c.tell("mcp", text: "save", id: 1, command: remote.clone(), model: direct.server_notice.clone())
+            let second = c.wait("remote import", { w => w.server_revision == 2 })
+            let key = second.servers[1].key.clone()
+            assert bots.mcp_config(second, [key.clone()], .Claude).contains(r#""type":"http","url":"https://example.org/mcp""#)
+            assert bots.mcp_config(second, [key.clone()], .Codex).contains(r#"{"url":"https://example.org/mcp"}"#)
+            c.tell("mcp", text: "enable", token: key.clone(), id: 2)
+            let _ = c.wait("remote enabled", { w => w.server_revision == 3 })
+            let _ = c.reply(0, "direct HTTP")
+            let url = "https://example.org/sign-in"
+            c.tell("mcp", text: "preview", id: 3, command: url.clone(), oauth: true)
+            let bridge = c.wait("bridge", { w => w.server_notice.contains("Browser sign-in") })
+            c.tell("mcp", text: "save", id: 3, command: url.clone(), model: bridge.server_notice.clone(), oauth: true)
+            let third = c.wait("saved OAuth", { w => w.server_revision == 4 })
+            let oauth = third.servers[2]
+            assert oauth.enabled.is_empty() && oauth.args[0] == url
+            for provider in [bots.Provider.Codex, bots.Provider.Claude] {
+                let config = bots.mcp_config(third, [oauth.key.clone()], provider)
+                assert config.contains("MCP_REMOTE_CONFIG_DIR") && config.contains("mcp-auth/${oauth.key}") && config.contains("http-only")
+            }
+        }
+    } }
+}

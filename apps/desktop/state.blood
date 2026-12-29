@@ -76,6 +76,7 @@ enum Msg {
     PickModel { provider: bots.Provider, id: str }
     PickFace(u64)
     Always
+    ServerAuth
     Reconnect(bots.Provider)
     ScheduleDo { id: u64, action: str }
     Portrait { id: ui.Id, face: u64, size: u64, touch: Touch }
@@ -106,6 +107,7 @@ struct Request {
     command: str = ""
     @std.Json(omit_empty)
     arguments: str = ""
+    oauth: bool = false
     op: str
     index: u64
     text: str = ""
@@ -229,6 +231,7 @@ struct Form {
     server_key: str = ""
     server_revision: u64 = 0
     server_preview: str = ""
+    server_oauth: bool = false
     server_waiting: bool = false
     server_saving: bool = false
     name: Edit = Edit { limit: 48 }

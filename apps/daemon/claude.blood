@@ -138,7 +138,7 @@ priv fn hub_ended(mut w: bots.Workspace, mut runtime: Runtime, code: str) {
 /// Starts a turn's process. The message follows once the process has shown its account.
 priv fn begin_claude(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
     runtime.runs[i].bind_id = request_id(mut runtime)
-    let config = bots.mcp_config(w,w.threads[i].bound_servers,.Claude)
+    let config = bots.mcp_config(w,w.threads[i].bound_servers,.Claude,runtime.browser_env)
     let args = claude.turn(w.threads[i])
     if !config.is_empty() { args.push("\n--await-initialize") }
     order(mut runtime,i,"start",args)

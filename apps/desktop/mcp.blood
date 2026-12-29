@@ -2,9 +2,15 @@ namespace desktop
 
 fn shell_word(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
 
+fn remote_input(value: str) -> bool {
+    let line = value.trim()
+    line.starts_with("https://") || line.starts_with("http://") || (line.starts_with("{") && line.contains(r#""url""#))
+}
+
 fn State.server_request(mut s: State, action: str, mut cmds: ui.Cmds<Msg>) {
     let request = Request { op: "mcp", index: s.selected, text: action.clone(), id: s.form.server_revision, token: s.form.server_key.clone() }
     if action == "save" || action == "preview" {
+        request.oauth = s.form.server_oauth
         request.role = s.form.name.text.clone()
         request.command = s.form.about.text.clone()
         request.model = s.form.server_preview.clone()
@@ -18,9 +24,9 @@ fn State.server_request(mut s: State, action: str, mut cmds: ui.Cmds<Msg>) {
 fn servers(mut v: ui.View<Msg>, s: State, width: f32) {
     let bot = s.w.threads[s.selected]
     heading(mut v, s, "MCP servers", width)
-    words(mut v, s, "scope", "Choose which local servers ${bot.name} can use. Servers in your CLI settings are managed separately.", width, s.colors.muted)
+    words(mut v, s, "scope", "Choose which servers ${bot.name} can use. Servers in your CLI settings are managed separately.", width, s.colors.muted)
     if !s.w.server_notice.is_empty() { words(mut v, s, "error", s.w.server_notice, width, s.colors.ink) }
-    if s.w.servers.is_empty() { words(mut v, s, "empty", "No local servers yet. Add one to give this bot more tools.", width, s.colors.muted) }
+    if s.w.servers.is_empty() { words(mut v, s, "empty", "No servers yet. Add one to give this bot more tools.", width, s.colors.muted) }
     if !s.w.servers.is_empty() {
         let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(300.0))
         for i in 0..s.w.servers.len() {
@@ -44,8 +50,13 @@ fn server_detail(mut v: ui.View<Msg>, s: State, at: u64, width: f32) {
     heading(mut v, s, server.name, width)
     if !s.w.server_notice.is_empty() { words(mut v, s, "result", s.w.server_notice, width, s.colors.ink) }
     let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(200.0))
-    words(mut v, s, "command", "Executable: ${server.command}", width, s.colors.ink)
-    if !server.args.is_empty() {
+    if !server.url.is_empty() {
+        words(mut v, s, "endpoint", server.url, width, s.colors.ink)
+        words(mut v, s, "transport", if server.auth_root.is_empty() { "Streamable HTTP" } else { "Browser sign-in via mcp-remote" }, width, s.colors.muted)
+    }
+    if !server.command.is_empty() { words(mut v, s, "command", "Executable: ${server.command}", width, s.colors.ink)
+    }
+    if server.url.is_empty() && !server.args.is_empty() {
         words(mut v, s, "arguments", std.json.encode(server.args), width, s.colors.muted)
     }
     close_area(mut v, s, .Upper, move g)
@@ -66,19 +77,26 @@ fn server_detail(mut v: ui.View<Msg>, s: State, at: u64, width: f32) {
 
 fn server_form(mut v: ui.View<Msg>, s: State, width: f32) {
     heading(mut v, s, if s.form.server_key.is_empty() { "Add MCP server" } else { "Edit MCP server" }, width)
-    words(mut v, s, "intro", "Paste the command you would run to start a local stdio server.", width, s.colors.muted)
+    words(mut v, s, "intro", "Paste a launch command, an HTTPS address or one MCP server as JSON.", width, s.colors.muted)
     field(mut v, s, "command", .About, "npx -y @modelcontextprotocol/server-filesystem /home/me/projects", s.box_look(72.0))
     if s.form.about.text.is_empty() {
         option(mut v, s, "example", 0, "Filesystem example", "Use command", width, false, true, .Pasted { field: .About, text: "npx -y @modelcontextprotocol/server-filesystem /home/me/projects" })
-        option(mut v, s, "example", 1, "Python server example", "Use command", width, false, true, .Pasted { field: .About, text: "python3 -m my_mcp_server" })
+        option(mut v, s, "example", 1, "Remote server example", "Use URL", width, false, true, .Pasted { field: .About, text: "https://example.com/mcp" })
     }
-    field(mut v, s, "name", .Name, "Name (optional; defaults to executable)", s.box_look(32.0))
+    let remote = remote_input(s.form.about.text)
+    if remote {
+        option(mut v, s, "oauth", 0, "Browser sign-in (OAuth)", if s.form.server_oauth { "On" } else { "Off" }, width, s.form.server_oauth, !s.form.server_waiting && !s.form.server_saving, .ServerAuth)
+    }
+    field(mut v, s, "name", .Name, "Name (optional)", s.box_look(32.0))
     if !s.form.server_preview.is_empty() {
         let preview = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(140.0))
         words(mut v, s, "preview", s.form.server_preview, width, s.colors.ink)
         close_area(mut v, s, .Upper, move preview)
     }
     if !s.w.server_notice.is_empty() && !s.form.server_waiting { words(mut v, s, "error", s.w.server_notice, width, s.colors.ink) }
-    words(mut v, s, "note", "Saved disabled. No shell runs this command; quotes group arguments, but variables and substitutions stay literal. Do not include secrets.", width, s.colors.muted)
-    actions(mut v, s, true, if s.form.server_preview.is_empty() { "Review command" } else { "Confirm & save" }, { mut _v => () })
+    let note = if s.form.server_oauth { "Test to sign in. The installed mcp-remote program stores credentials for bots using this server." }
+        else if remote { "Saved disabled. Leave out passwords, tokens and private query parameters." }
+        else { "Saved disabled. Quotes group arguments. Shell variables stay literal. Leave out secrets." }
+    words(mut v, s, "note", note, width, s.colors.muted)
+    actions(mut v, s, true, if s.form.server_preview.is_empty() { if remote { "Review server" } else { "Review command" } } else { "Confirm & save" }, { mut _v => () })
 }

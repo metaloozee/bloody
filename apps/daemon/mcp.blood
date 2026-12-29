@@ -18,8 +18,9 @@ priv fn configure_server(mut w: bots.Workspace, mut runtime: Runtime, c: std.jso
         return ""
     }
     if action == "test" && !key.is_empty() { return test_server(mut w,mut runtime,i,at) }
+    let oauth = c.bool_or("oauth",false) ?? false
     if action == "preview" {
-        let parsed = server_line(val(c,"command"))
+        let parsed = server_line(val(c,"command"),oauth)
         let .Ok(data) = parsed else {
             let .Err(reason) = parsed else { return "" }
             w.server_notice = reason
@@ -35,7 +36,7 @@ priv fn configure_server(mut w: bots.Workspace, mut runtime: Runtime, c: std.jso
         if w.servers[at].enabled.contains(i) == enable { return "" }
         if enable {
             w.server_notice = "Check the executable path before enabling this server."
-            if Host.executable(w.servers[at].command) == 0 { return "" }
+            if !w.servers[at].command.is_empty() && Host.executable(w.servers[at].command) == 0 { return "" }
             w.servers[at].enabled.push(i)
         } else {
             let enabled = std.mem.take(mut w.servers[at].enabled)
@@ -60,33 +61,37 @@ priv fn configure_server(mut w: bots.Workspace, mut runtime: Runtime, c: std.jso
             let lines = val(c,"arguments")
             let preview = val(c,"model")
             let parsed: Option<ServerLine> = if preview.is_empty() { .None } else {
-                let result = server_line(command)
+                let result = server_line(command,oauth)
                 let .Ok(data) = result else {
                     let .Err(reason) = result else { return "" }
                     w.server_notice = reason
                     return ""
                 }
                 if server_preview(data) != preview {
-                    w.server_notice = "The command changed. Review its resolved path again."
+                    w.server_notice = "The server changed. Review the settings again."
                     return ""
                 }
                 .Some(data.clone())
             }
             let path = if parsed is .Some(data) { data.command.clone() } else { command.clone() }
-            w.server_notice = "Use a unique name and an executable command under 16 KiB."
-            if name.len() > 128 || name.contains("\n") || Host.executable(path) == 0 { return "" }
+            let url = if parsed is .Some(data) { data.url.clone() } else { "" }
+            let auth_root = if parsed is .Some(data) { data.auth_root.clone() } else { "" }
+            w.server_notice = "Use a name up to 128 characters and a valid server under 16 KiB."
+            if url.is_empty() && Host.executable(path) == 0 { return "" }
             let args: Vec<str> = []
             if parsed is .Some(data) {
+                if name.is_empty() { name = data.name.trim() }
+                if !auth_root.is_empty() { args = [url.clone(), "--transport", "http-only", "--auth-timeout", "120"] }
                 for item in data.args { args.push(item.clone()) }
             } else if !lines.is_empty() {
                 for arg in lines.split("\n") { args.push("$arg") }
             }
+            if name.is_empty() && !url.is_empty() { name = url.clone() }
             if name.is_empty() {
                 let slash = path.rfind("/") ?? 0
                 name = path[slash + 1..path.len()].clone()
-                if name.len() > 128 { name = name[0..128].clone() }
             }
-            if name.is_empty() { return "" }
+            if name.is_empty() || name.len() > 128 || name.contains("\n") || name.contains("\r") { return "" }
             if w.servers.any({ s => s.key != key && s.name == name }) {
                 w.server_notice = "A server with this name already exists. Choose another name."
                 return ""
@@ -94,7 +99,7 @@ priv fn configure_server(mut w: bots.Workspace, mut runtime: Runtime, c: std.jso
             let data = Vec.filled<u8>(16,0)
             Host.server_key(mut data.items.slice_mut(0,16))
             let suffix = std.text.from_utf8_slice(data.view_of()) ?? { return "" }
-            let server = bots.McpServer { key: "ext_$suffix", name: name.clone(), command: path.clone(), args: move args }
+            let server = bots.McpServer { key: "ext_$suffix", name: name.clone(), command: path.clone(), url: move url, auth_root: move auth_root, args: move args }
             if std.json.encode(server).len() > 16384 || w.servers.any({ s => s.key == server.key }) { return "" }
             if key.is_empty() {
                 if w.servers.len() >= 32 {
@@ -186,17 +191,26 @@ priv fn server_status(mut w: bots.Workspace, mut runtime: Runtime, i: u64, resul
 }
 
 @derive(std.Json)
-priv struct ServerLine { command: str, args: Vec<str> }
+priv struct ServerLine {
+    command: str = ""
+    args: Vec<str> = []
+    name: str = ""
+    url: str = ""
+    auth_root: str = ""
+}
 
-priv fn server_line(line: str) -> Result<ServerLine, str> needs { Host } {
+priv fn server_line(line: str, oauth: bool) -> Result<ServerLine, str> needs { Host } {
     let data = Vec.filled<u8>(32768,0)
-    let size = Host.server_command(line,mut data.items.slice_mut(0,data.len()))
+    let size = Host.server_command(line,if oauth { 1 } else { 0 },mut data.items.slice_mut(0,data.len()))
     if size <= 0 {
         return .Err(match size {
             -1 => "Enter a local launch command, such as npx -y @modelcontextprotocol/server-filesystem /home/me/projects."
             -2 => "Check the command's quotes and spaces. Shell substitutions and variables are not evaluated."
             -3 => "Executable not found or not runnable. Install it or check the service's PATH."
-            _ => "Command is too long."
+            -5 => "Paste one JSON server with command and args or url. Remove unsupported options such as env or headers."
+            -6 => "Use HTTPS or loopback HTTP. Remove credentials, query strings and fragments."
+            -7 => "Install mcp-remote on the service PATH for browser sign-in."
+            _ => "Server settings are too long."
         })
     }
     let text = std.text.from_utf8_slice(data.view_of()[0..size.to_u64()]) ?? { return .Err("Invalid command encoding.") }
@@ -204,5 +218,10 @@ priv fn server_line(line: str) -> Result<ServerLine, str> needs { Host } {
 }
 
 priv fn server_preview(data: ServerLine) -> str {
-    "Resolved executable: ${data.command}\nArguments: ${std.json.encode(data.args)}\nConfirm to save disabled."
+    let imported = if data.name.is_empty() { "" } else { "Imported name: ${data.name}\n" }
+    if !data.url.is_empty() {
+        let auth = if data.auth_root.is_empty() { "Direct connection" } else { "Browser sign-in with ${data.command}" }
+        return "Streamable HTTP: ${data.url}\n$imported$auth\nConfirm to save disabled."
+    }
+    "Resolved executable: ${data.command}\n${imported}Arguments: ${std.json.encode(data.args)}\nConfirm to save disabled."
 }
