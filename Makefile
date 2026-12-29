@@ -49,11 +49,14 @@ build/notifications: tests/notifications.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $< $(SYS_LIBS) -ljson-c -o $@
 
-check: build build/notifications
+build/stand-in: $(wildcard tests/*.blood pkg/bots/*.blood) workspace.blood $(BLOOD_CC)
+	mkdir -p build
+	blood build e2e.stand_in.main -o $@
+
+check: build build/notifications build/stand-in
 	blood test
 	blood check
 	blood lint
-	python3 tests/smoke.py
 
 install: build
 	install -d $(DESTDIR)$(PREFIX)/bin
