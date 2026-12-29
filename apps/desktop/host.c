@@ -51,6 +51,9 @@ static const unsigned char icon_decision[] = {
 static const unsigned char icon_done[] = {
 #embed "icons/bloody-done-symbolic.svg"
 };
+static const unsigned char icon_down[] = {
+#embed "icons/bloody-down-symbolic.svg"
+};
 static const unsigned char icon_edit[] = {
 #embed "icons/bloody-edit-symbolic.svg"
 };
@@ -120,6 +123,7 @@ static const Asset icons[] = {
     ASSET(icon_codex),
     ASSET(icon_decision),
     ASSET(icon_done),
+    ASSET(icon_down),
     ASSET(icon_edit),
     ASSET(icon_file),
     ASSET(icon_maximize),

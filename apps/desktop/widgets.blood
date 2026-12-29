@@ -32,7 +32,7 @@ fn glyph(mut v: ui.View<Msg>, s: State, icon: Icon, tone: Tone) {
 }
 
 @derive(Copy, Eq)
-enum Skin { Plain, Primary, Chosen, Card, Raised, RaisedPrimary }
+enum Skin { Plain, Primary, Chosen, Card, Floating, Raised, RaisedPrimary }
 
 fn State.skin(s: State, id: ui.Id, skin: Skin, live: bool) -> ui.Style {
     let c = s.colors
@@ -43,6 +43,7 @@ fn State.skin(s: State, id: ui.Id, skin: Skin, live: bool) -> ui.Style {
         .Plain => if live { ui.Style { hover_bg: .Some(c.surface), pressed_bg: .Some(chosen), ..base } } else { base }
         .Chosen => ui.Style { bg: .Some(chosen), hover_bg: .Some(chosen), pressed_bg: .Some(chosen), ..base }
         .Card => if live { ui.Style { border_w: 1.0, border: .Some(c.surface), hover_bg: .Some(c.surface), pressed_bg: .Some(chosen), ..base } } else { ui.Style { border_w: 1.0, border: .Some(c.surface), ..base } }
+        .Floating => ui.Style { bg: .Some(c.ground), border_w: 1.0, border: .Some(chosen), hover_bg: .Some(mix(c.ground, c.ink, 0.12)), pressed_bg: .Some(mix(c.ground, c.ink, 0.2)), ..base }
         .Raised => if live { ui.Style { hover_bg: .Some(c.ground), pressed_bg: .Some(mix(c.ground, c.ink, 0.12)), ..base } } else { base }
         .Primary | .RaisedPrimary => if live { ui.Style { bg: .Some(c.ink), hover_bg: .Some(c.ink), pressed_bg: .Some(mix(c.ink, c.ground, 0.2)), ..base } } else { base }
     }
@@ -278,17 +279,38 @@ fn open_area(mut v: ui.View<Msg>, s: State, key: str, area: Area, h: ui.Sizing, 
     (move outer, move list, move all)
 }
 
+const EDGE_FADE: f32 = 32.0
+
+fn faded_edge(mut v: ui.View<Msg>, s: State, key: str, at: f32, inset: f32, hidden: f32, top: bool) {
+    if hidden <= 0.0 { return }
+    let solid = s.colors.ground.with_alpha(least(1.0, hidden / EDGE_FADE))
+    let clear = s.colors.ground.with_alpha(0.0)
+    let look = v.style(ui.Style { blocks_input: false, gradient: .Some(ui.Gradient { from: if top { solid } else { clear }, to: if top { clear } else { solid }, vertical: true }) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: insets(inset, at, inset, 0.0) }) { mut v => v.rect("veil", ui.Box { w: .Fill, h: pt(EDGE_FADE), style: look }) }
+}
+
 fn close_area(mut v: ui.View<Msg>, s: State, area: Area, move groups: (ui.Group, ui.Group, ui.Group)) {
     let (outer, list, all) = move groups
     v.end(move all)
     v.end(move list)
     let t = s.tracks[area.slot()]
+    if area is .Talk(_) && t.overflows() {
+        let ring = if area.id() == s.ring { 2.0 } else { 0.0 }
+        faded_edge(mut v, s, "above", ring, ring, t.offset, true)
+        faded_edge(mut v, s, "below", t.view - EDGE_FADE - ring, ring, t.content - t.view - t.offset, false)
+    }
     let hovered = v.hover_within(area.id()) || t.since > 0
     if hovered && t.overflows() {
         let tall = most(24.0, (t.view - 8.0) * t.view / t.content)
         let down = 4.0 + (t.view - 8.0 - tall) * least(1.0, t.offset / (t.content - t.view))
         let look = v.style(ui.Style { bg: .Some(s.colors.muted), radius: 2.0, opacity: 0.6 })
         v.row("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: insets(0.0, down, 2.0, 0.0) }) { mut v => v.rect("thumb", ui.Box { w: pt(4.0), h: pt(tall), style: look }) }
+    }
+    if area is .Talk(_) && t.is_far_up() {
+        let look = v.style(ui.Style { fade_enter: s.desktop_moves, fade_exit: s.may_close() })
+        v.col("jump", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: insets(0.0, t.view - CONTROL - 8.0, 0.0, 0.0) }) { mut v =>
+            v.col("ground", ui.Box { w: .Hug, h: .Hug, style: look }) { mut v => icon_button(mut v, s, "button", "Jump to latest", .Down, .Floating, true, .Jump(area)) }
+        }
     }
     v.end(move outer)
     v.on_input({ move e =>

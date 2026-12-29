@@ -54,6 +54,7 @@ enum Msg {
     Follow(str)
     Point { at: Pointed, tip: str, over: ui.Rect }
     Unpoint
+    Jump(Area)
     Cut(Field)
     Paste(Field)
     Pasted { field: Field, text: str }
@@ -175,6 +176,8 @@ struct Track {
 fn Track.end(t: Track) -> f32 { most(0.0, t.content - t.view) }
 
 fn Track.bound_for(t: Track) -> f32 { if t.since > 0 { t.goal } else { t.offset } }
+
+fn Track.is_far_up(t: Track) -> bool { t.view > 0.0 && t.end() - t.bound_for() > t.view / 2.0 }
 
 fn Track.head_for(mut t: Track, goal: f32, now: u64) {
     if t.since == 0 {

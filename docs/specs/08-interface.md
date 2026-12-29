@@ -42,7 +42,7 @@ Beside a conversation, the sidebar is halfway between `ground` and `surface`, wi
 | `muted` | `#5c5c5f` | `#a9a9ab` | State and times |
 | `accent` | `#cf1b36` | `#cf1b36` | The user’s messages, unread counts, the icon of a step that failed, a limit with 10% or less left |
 
-Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows.
+Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens or shadows. The only gradient is the fade at the edges of a conversation.
 
 Charts have five more colors, always in this order, so the first series is blue in every chart. They mark data and nothing else. None is red, which belongs to the user’s messages and to failures.
 
@@ -58,6 +58,8 @@ Words and numbers in a chart are `ink` or `muted`, never the color of a series.
 Draw a fill or an outline only around a message, output or something the user can act on. Say state in words, once. Use an icon only in the places listed under **Icons**.
 
 - **Message.** A bubble. The user’s are `accent`, at the right. A bot’s are `surface`, at the left.
+- **Conversation edges.** Messages fade into `ground` over the last 32 px before the header and the composer. An edge fades only while something is hidden past it, more strongly the more is hidden up to 32 px, so the first and last messages are never dimmed.
+- **Jump to latest.** A down arrow over the conversation, centered 8 px above the composer. It shows once more than half a view is hidden below, and goes as soon as it is used or the end is near.
 - **Reply.** A bot’s message shows Markdown and blocks drawn from OpenUI Lang: tables, figures, bar and line charts, shares, progress and diagrams. They sit in the bubble without frames of their own, and a bubble that has one is as wide as a message can be. Only code has a fill, `ground`, with **Copy** in its corner, which reads **Copied** for 1.5 seconds. A chart gives its values as words too, and one that can’t be drawn truthfully, such as one with more than five series, becomes a table. A line that can’t be read costs only its own block, which says so. All of the text can be selected and copied.
 - **Suggestions.** Outlined buttons under the bubble with what the user may want to say next. They belong to the latest reply and appear once it is finished. A click sends the button’s message. Its button stays filled and the others turn `muted` until the message appears, and then all of them go. A tooltip shows the message when it says more than the button.
 - **Button.** The main action is filled. The others are words alone, with a fill on hover, a stronger one while pressed and the ring on focus.
@@ -72,7 +74,7 @@ Draw a fill or an outline only around a message, output or something the user ca
 - **Request for approval.** Requests that wait together appear one after another in the same place. One accepts an answer half a second after it appears, so a double click on the last can’t approve it unread.
 - **Usage.** Has a section for each installed provider, headed by its logo and name. Each limit it reports has its name, how much is left in words and as a bar, and when it resets. Any credit balance comes last.
 - **Composer.** Grows with its text up to 144 px, then scrolls.
-- **Icons.** Five places have them. In a header or the composer, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. In Activity, it tells the kinds of step apart, and a caret on each heading shows whether its group is folded. In Usage, a provider’s logo stands beside its name. Other rows, sheets and buttons with a name have none, and nothing else has an arrow to say it opens. Use Phosphor bold in one color, which the window replaces with a token. The license is in `apps/desktop/icons/LICENSE`. The provider logos are from Simple Icons, under CC0.
+- **Icons.** Five places have them. In a header, the composer or **Jump to latest**, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. In Activity, it tells the kinds of step apart, and a caret on each heading shows whether its group is folded. In Usage, a provider’s logo stands beside its name. Other rows, sheets and buttons with a name have none, and nothing else has an arrow to say it opens. Use Phosphor bold in one color, which the window replaces with a token. The license is in `apps/desktop/icons/LICENSE`. The provider logos are from Simple Icons, under CC0.
 - **Ended work.** A turn that ends without a reply leaves one line in `muted` text at the left of the column, without a bubble, after the request it belongs to. Its text can be selected. It gives the outcome, then the reason. A partial reply keeps its bubble above the line. The same reason isn’t repeated below the conversation. A failed or interrupted turn counts as unread once, partial reply included. A stopped one doesn’t. [ADR 0005](../adr/0005-ended-work-leaves-a-line.md)
 - **Unsent drafts.** Text left in a composer is there again when the conversation or the window is next opened, with the caret at its end. Each conversation has its own, side threads included. Sending or deleting the text clears it. Nothing else marks a conversation that has a draft.
 
@@ -109,8 +111,9 @@ Motion shows where something came from or went. It never delays input: a control
 | A reply is finished | Its suggestions fade in together, 200 ms. The bubble and its blocks don’t repeat their entrance. |
 | Work state, a request for approval or a recovery button appears | It fades in, 200 ms. A request also rises 8 px. |
 | The Appearance menu opens | It fades in, 150 ms. |
-| The wheel or a touchpad scrolls | The view is pulled to its new place and settles in about 200 ms. More scrolling on the way moves the goal and keeps the speed, so it never stops or starts over. |
+| The wheel, a touchpad or **Jump to latest** scrolls | The view is pulled to its new place and settles in about 200 ms. More scrolling on the way moves the goal and keeps the speed, so it never stops or starts over. |
 | A reply being written gets longer | The view follows its end in the same way. Scrolling up at all lets go, and coming within 24 px of the end takes hold again. |
+| **Jump to latest** appears | It fades in, 200 ms. |
 | Hover and press | The fill changes in 160 ms, or 100 ms for a press. An icon shrinks to 90% while pressed. |
 
 - **Curve.** Movement uses `cubic-bezier(0.23, 1, 0.32, 1)`, and the edge of a pane `cubic-bezier(0.32, 0.72, 0, 1)`. Hover uses `ease`.

@@ -16,9 +16,9 @@ extern service Host {
 }
 
 @derive(Copy, Eq)
-enum Icon { Add, Appearance, Back, Caret, Check, Claude, Clock, Close, Codex, Decision, Done, Edit, File, Maximize, Minimize, Note, Problem, Restore, Search, Send, Settings, Sidebar, Stop, Terminal, Tool, Usage, Web }
+enum Icon { Add, Appearance, Back, Caret, Check, Claude, Clock, Close, Codex, Decision, Done, Down, Edit, File, Maximize, Minimize, Note, Problem, Restore, Search, Send, Settings, Sidebar, Stop, Terminal, Tool, Usage, Web }
 
-const ICONS: [Icon; 27] = [.Add, .Appearance, .Back, .Caret, .Check, .Claude, .Clock, .Close, .Codex, .Decision, .Done, .Edit, .File, .Maximize, .Minimize, .Note, .Problem, .Restore, .Search, .Send, .Settings, .Sidebar, .Stop, .Terminal, .Tool, .Usage, .Web]
+const ICONS: [Icon; 28] = [.Add, .Appearance, .Back, .Caret, .Check, .Claude, .Clock, .Close, .Codex, .Decision, .Done, .Down, .Edit, .File, .Maximize, .Minimize, .Note, .Problem, .Restore, .Search, .Send, .Settings, .Sidebar, .Stop, .Terminal, .Tool, .Usage, .Web]
 const ICON_SIZE: f32 = 16.0
 const LARGEST_ICON: u64 = 16384
 

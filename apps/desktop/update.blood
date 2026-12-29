@@ -459,6 +459,7 @@ fn State.answer(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.tip_due = 0
         }
         .Unpoint => s.unpoint()
+        .Jump(area) => s.scroll(area, s.tracks[area.slot()].content, true)
         .Cut(field) => {
             let e = s.edit(field)
             if e.caret != e.from {

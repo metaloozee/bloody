@@ -218,6 +218,7 @@ fn State.address_of(s: State, id: ui.Id) -> str {
 }
 
 fn State.tip_for(s: State, id: ui.Id) -> str {
+    for side in [false, true] { if id == Area.Talk(side).id().child("jump").child("ground").child("button") { return "Jump to latest" } }
     let named: [(str, str); 10] = [
         ("app/panes/main/header/tools/activity", "Activity"),
         ("app/panes/aux/side/header/tools/activity", "Activity"),
@@ -452,4 +453,18 @@ test "the smallest move up leaves the end, and coming near it again stays there"
     assert s.tracks[area.slot()].offset == 998.5 && !s.tracks[area.slot()].follows
     s.scroll(area, 0.5, false)
     assert s.tracks[area.slot()].follows
+}
+
+test "the way back to the latest message shows only from far up, and goes once taken" {
+    let s = scrolled_state()
+    s.desktop_moves = true
+    s.now = 1
+    let area = Area.Talk(false)
+    s.tracks[area.slot()] = long_track()
+    s.scroll(area, -200.0, false)
+    assert !s.tracks[area.slot()].is_far_up()
+    s.scroll(area, -200.0, false)
+    assert s.tracks[area.slot()].is_far_up()
+    s.scroll(area, 1500.0, true)
+    assert !s.tracks[area.slot()].is_far_up() && s.tracks[area.slot()].follows
 }
