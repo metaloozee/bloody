@@ -155,6 +155,10 @@ priv fn fail_discovery(mut w: bots.Workspace, mut runtime: Runtime, i: u64, reas
 }
 
 priv fn server_status(mut w: bots.Workspace, mut runtime: Runtime, i: u64, result: std.json.Cursor) -> str {
+    if discovery_expired(runtime,i) {
+        timeout_discovery(mut w,mut runtime,i)
+        return ""
+    }
     let codex = w.threads[i].provider == .Codex
     let data = result.field(if codex { "data" } else { "mcpServers" }) ?? std.json.Cursor.new("[]")
     let pending = runtime.runs[i].discovery.pending
@@ -188,6 +192,15 @@ priv fn server_status(mut w: bots.Workspace, mut runtime: Runtime, i: u64, resul
     }
     fail_discovery(mut w,mut runtime,i,"MCP unavailable · ${bots.joined(missing,", ")}. Check Settings or update the provider CLI before retrying.")
     ""
+}
+
+priv fn discovery_expired(runtime: Runtime, i: u64) -> bool {
+    let deadline = runtime.runs[i].discovery.deadline
+    deadline > 0 && runtime.now >= deadline
+}
+
+priv fn timeout_discovery(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
+    fail_discovery(mut w,mut runtime,i,"MCP server startup timed out. Check the server in Settings.")
 }
 
 @derive(std.Json)

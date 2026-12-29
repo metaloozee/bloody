@@ -309,6 +309,8 @@ fn Codex.handle(mut c: Codex, line: str) needs { Desk } {
         "mcpServerStatus/list" => {
             let .Some(bound) = c.sessions.get_view(text(req, "params.threadId")) else { return }
             let key = fixture_key(raw(bound, "config"))
+            if marked(c.root, "hold-mcp-status") { put("${c.root}/mcp-status-requested", key) }
+            while marked(c.root, "hold-mcp-status") { std.sys.Clock.sleep(std.time.millis(5)) }
             let status = if marked(c.root, "mcp-down") { "failed" } else { "connected" }
             say(fill(r#"{"id":%,"result":{"data":[{"name":$,"runtimeStatus":$,"tools":{"echo":{"name":"echo"}}}],"nextCursor":null}}"#, [id, key, status]))
         }

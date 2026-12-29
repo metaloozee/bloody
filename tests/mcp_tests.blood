@@ -131,6 +131,26 @@ test "MCP late test sessions are released and scheduled timeouts settle" {
     } }
 }
 
+test "MCP discovery replies after the deadline cannot dispatch a prompt" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.set_berlin_clock("2027-03-26T08:00:00+01:00")
+        s.serve() { mut c =>
+            c.settle_in(.AskMe)
+            let key = c.add_echo()
+            c.tell("mcp", text: "enable", token: key, id: 1)
+            let _ = c.wait("enabled", { w => w.server_revision == 2 })
+            s.mark("hold-mcp-status")
+            c.tell("send", text: "Wait for discovery")
+            let _ = s.wait_for("mcp-status-requested")
+            s.set_berlin_clock("2027-03-26T08:01:00+01:00")
+            s.unmark("hold-mcp-status")
+            let stopped = c.thread(0, "timed out", { t => !t.busy })
+            assert stopped.fresh_required && stopped.status.contains("timed out")
+            assert turn_inputs(s).is_empty()
+        }
+    } }
+}
+
 test "MCP single server imports and HTTP connections preserve the reviewed transport" {
     provide { std.sys.Host } { assert on_stage() { mut s =>
         install("${s.root}/bin/mcp-remote", "exit 1")

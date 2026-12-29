@@ -170,10 +170,7 @@ pub fn serve() -> i32 needs { Host } {
         if !streamed {
             // Settle timed-out runs before delivery, notifications and schedule history.
             for i in 0..runtime.runs.len() {
-                let deadline = runtime.runs[i].discovery.deadline
-                if deadline > 0 && runtime.now >= deadline {
-                    fail_discovery(mut w,mut runtime,i,"MCP server startup timed out. Check the server in Settings.")
-                }
+                if discovery_expired(runtime,i) { timeout_discovery(mut w,mut runtime,i) }
             }
             for i in 0..w.threads.len() { bots.deliver(mut w,i) }
             apply_settings(mut w)
