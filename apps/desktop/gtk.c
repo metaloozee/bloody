@@ -759,6 +759,9 @@ static Widget *header(Widget *parent, guint region) {
   add(parent, handle, 0);
   return bar;
 }
+static int width_without_shadow(void) {
+  return gtk_widget_get_allocated_width(stage);
+}
 static void place_controls(gboolean narrow, gboolean open) {
   guint last = viewer.kind ? 3 : has_side ? 2 : 1;
   guint left = open ? 0 : narrow ? last : 1;
@@ -769,7 +772,7 @@ static void place_controls(gboolean narrow, gboolean open) {
   }
 }
 static void arrange(gboolean animate) {
-  int width = gtk_widget_get_allocated_width(window);
+  int width = width_without_shadow();
   gboolean narrow = width < NARROW, two = has_side || viewer.kind;
   gboolean open = sidebar_choice == SIDEBAR_OPEN ||
                   (sidebar_choice == SIDEBAR_AUTO && !narrow &&
@@ -836,7 +839,7 @@ static void leave_sidebar(void) {
 static void switch_bot(Widget *w, void *id) {
   guint next = GPOINTER_TO_UINT(id);
   leave_sidebar();
-  if (selected != next || gtk_widget_get_allocated_width(window) < NARROW) {
+  if (selected != next || width_without_shadow() < NARROW) {
     selected = next;
     side = 0;
     viewer.kind = NOTHING;
