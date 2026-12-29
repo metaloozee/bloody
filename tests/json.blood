@@ -65,3 +65,9 @@ fn next_line(mut from: std.bytes.Bytes) -> Option<str> {
     from.truncate(rest)
     .Some(line)
 }
+
+fn fixture_key(config: str) -> str {
+    let (_, suffix) = cut(config, "ext_")
+    let (id, _) = cut(suffix, r#"""#)
+    "ext_${id}"
+}

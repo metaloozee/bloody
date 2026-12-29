@@ -16,7 +16,7 @@ priv fn start_occurrence(mut w: bots.Workspace, mut runtime: Runtime, i: u64, at
 /// Starts due work, records what was missed, and sets the alarm for whatever comes next.
 /// Each due time is handled once: the next one is always later than the last recorded one.
 priv fn tick(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Host } {
-    let now = Host.now()
+    let now = runtime.now
     let alarm: u64 = 0
     let rpc = ""
     for i in 0..w.threads.len() {
@@ -65,6 +65,24 @@ priv fn tick(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Host } 
                 let title = "${w.threads[i].name}, ${w.threads[i].schedules[at].title}"
                 Host.notify(i,i,runtime.focused,title,"Missed ${stamp(missed)}")
             }
+        }
+    }
+    for i in 0..runtime.runs.len() {
+        if !runtime.runs[i].discovery.active { continue }
+        if runtime.runs[i].discovery.deadline == 0 { runtime.runs[i].discovery.deadline = now + 15 }
+        let deadline = runtime.runs[i].discovery.deadline
+        let retry = runtime.runs[i].discovery.retry
+        if retry > 0 && now >= retry { append(mut rpc,verify_servers(mut w,mut runtime,i)) }
+        let next = if runtime.runs[i].discovery.retry > 0 { now + 1 } else { deadline }
+        if alarm == 0 || next < alarm { alarm = next }
+    }
+    if !runtime.probe.key.is_empty() {
+        if now >= runtime.probe.deadline {
+            append(mut rpc,end_test(mut w,mut runtime,"Discovery timed out."))
+        } else {
+            if runtime.probe.retry > 0 && now >= runtime.probe.retry { append(mut rpc,inspect_test(mut runtime,"")) }
+            let next = if runtime.probe.retry > 0 { runtime.probe.retry } else { runtime.probe.deadline }
+            if alarm == 0 || next < alarm { alarm = next }
         }
     }
     Host.alarm(alarm)

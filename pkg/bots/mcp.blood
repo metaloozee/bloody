@@ -1,0 +1,35 @@
+namespace bots
+
+/// Shared local definitions. Only the generated key ever reaches a provider.
+@derive(std.Json)
+pub struct McpServer {
+    pub key: str
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub enabled: Vec<u64> = []
+}
+
+pub fn mcp_servers(w: Workspace, index: u64) -> Vec<str> {
+    let chain = chain(w,index)
+    let keys: Vec<str> = []
+    for server in w.servers {
+        if chain.all({ bot => server.enabled.contains(bot) }) { keys.push(server.key.clone()) }
+    }
+    keys
+}
+
+/// Both CLIs accept stdio command and args. Leave the rest of their settings alone.
+pub fn mcp_config(w: Workspace, keys: Vec<str>, provider: Provider) -> str {
+    let entries = ""
+    for server in w.servers {
+        if !keys.contains(server.key) { continue }
+        if !entries.is_empty() { entries.push(",") }
+        let prefix = if provider == .Codex { "mcp_servers." } else { "" }
+        let transport = if provider == .Claude { "\"type\":\"stdio\"," } else { "" }
+        entries.push("\"$prefix${server.key}\":{$transport\"command\":${std.json.encode(server.command)},\"args\":${std.json.encode(server.args)}}")
+    }
+    if entries.is_empty() { return "" }
+    let field = if provider == .Codex { "config" } else { "mcpServers" }
+    ",\"$field\":{$entries}"
+}

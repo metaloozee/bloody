@@ -12,7 +12,7 @@ test "switching to manual review keeps the sandbox and quotes input" {
 
 test "full access applies to the selected turn while session loading stays restricted" {
     let t = bots.Thread { name: "Scout", instructions: "Research", permission: .FullAccess, model: "test", session: "thread" }
-    let load = bind(t,"Role",1)
+    let load = bind(t,"Role",1,"")
     let rpc = send(t,1,"Hello")
     assert std.json.Cursor.new(load).field("params")?.field("sandbox")?.as_str()? == "read-only"
     assert std.json.Cursor.new(rpc).field("params")?.field("sandboxPolicy")?.field("type")?.as_str()? == "dangerFullAccess"

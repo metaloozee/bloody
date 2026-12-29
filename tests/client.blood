@@ -14,6 +14,10 @@ struct Fields {
     role: str = ""
     @std.Json(omit_empty)
     token: str = ""
+    @std.Json(omit_empty)
+    command: str = ""
+    @std.Json(omit_empty)
+    arguments: str = ""
     face: u64 = 0
     id: u64 = 0
     always: bool = false
@@ -33,7 +37,9 @@ struct Client {
 fn Client.tell(mut c: Client, op: str, fields: Fields = Fields {}) needs { World } {
     let rest = std.json.encode(fields)
     let line = fill(r#"{"op":$,%"#, [op, rest[1..rest.len()]])
-    for unset in [r#","text":"""#, r#","index":0"#, r#","face":0"#, r#","id":0"#, r#","always":false"#] { line = line.replace(unset, "") }
+    if op != "mcp" {
+        for unset in [r#","text":"""#, r#","index":0"#, r#","face":0"#, r#","id":0"#, r#","always":false"#] { line = line.replace(unset, "") }
+    }
     let fd = std.os.from_raw(c.raw)
     std.sys.Net.send(fd, "${line}\n") ?? { give_up("Can’t send ${op}") }
     let _ = std.os.into_raw(move fd)

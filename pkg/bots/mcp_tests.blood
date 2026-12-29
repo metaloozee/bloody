@@ -1,0 +1,16 @@
+namespace bots
+
+test "managed MCP access follows the whole chain of bots" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Scout", instructions: "" })
+    w.servers.push(McpServer { key: "ext_a", name: "A", command: "/bin/a", enabled: [0] })
+    w.servers.push(McpServer { key: "ext_b", name: "B", command: "/bin/b", enabled: [1] })
+    w.servers.push(McpServer { key: "ext_both", name: "Both", command: "/bin/c", enabled: [0,1] })
+    let side = open_side(mut w,0,"Research")
+    let task = open_side(mut w,side,"Ask Scout")
+    w.threads[task].owner = 2
+    assert mcp_servers(w,side) == mcp_servers(w,0)
+    assert mcp_servers(w,1).len() == 2
+    assert mcp_servers(w,task) == ["ext_both"]
+    assert mcp_config(w,[],.Claude).is_empty()
+}

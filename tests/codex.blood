@@ -100,6 +100,7 @@ fn Codex.open_session(mut c: Codex, id: str, req: std.json.Value) needs { Desk }
     let resuming = text(req, "method") == "thread/resume"
     let session = text(req, "params.threadId")
     if session.is_empty() { session = c.fresh_id("session") }
+    if marked(c.root, "hold-binding") { put("${c.root}/binding-started", session) }
     while marked(c.root, "hold-binding") { std.sys.Clock.sleep(std.time.millis(5)) }
     if resuming && marked(c.root, "expired-session") && get("${c.root}/expired-session") == session {
         let lost = "no rollout found for thread id ${session}"
@@ -301,6 +302,16 @@ fn Codex.handle(mut c: Codex, line: str) needs { Desk } {
             say(fill(r#"{"id":%,"result":{"data":[%,%],"nextCursor":null}}"#, [id, fill(model, [MODEL, MODEL, MODEL, "true"]), fill(model, [OTHER_MODEL, OTHER_MODEL, OTHER_MODEL, "false"])]))
         }
         "thread/start" | "thread/resume" => c.open_session(id, req)
+        "thread/unsubscribe" => {
+            put("${c.root}/unsubscribed", text(req, "params.threadId"))
+            say(fill(r#"{"id":%,"result":{"status":"unsubscribed"}}"#, [id]))
+        }
+        "mcpServerStatus/list" => {
+            let .Some(bound) = c.sessions.get_view(text(req, "params.threadId")) else { return }
+            let key = fixture_key(raw(bound, "config"))
+            let status = if marked(c.root, "mcp-down") { "failed" } else { "connected" }
+            say(fill(r#"{"id":%,"result":{"data":[{"name":$,"runtimeStatus":$,"tools":{"echo":{"name":"echo"}}}],"nextCursor":null}}"#, [id, key, status]))
+        }
         "turn/start" => c.start_turn(id, req)
         "turn/interrupt" => c.interrupt(id, req)
         method => {
