@@ -24,12 +24,12 @@ build/desktop.a: $(wildcard apps/desktop/*.blood pkg/bots/*.blood) workspace.blo
 build/bloodyd: apps/daemon/host.c apps/daemon/agent.c apps/daemon/agent.h apps/daemon/child.c apps/daemon/child.h apps/daemon/notify.c apps/daemon/notify.h apps/daemon/workspace_store.c apps/daemon/workspace_store.h build/service.a
 	$(CC) $(CFLAGS) $(filter-out %.h,$^) $(SYS_LIBS) $(LDLIBS) -o $@
 
-build/resources.c: apps/desktop/resources.xml apps/desktop/style.css apps/desktop/faces.png $(wildcard apps/desktop/icons/*.svg apps/desktop/fonts/*.ttf)
+build/resources.c: apps/desktop/resources.xml apps/desktop/style.css $(wildcard apps/desktop/icons/*.svg apps/desktop/fonts/*.ttf)
 	mkdir -p build
 	glib-compile-resources --sourcedir=apps/desktop --generate-source --target=$@ $<
 
-build/bloody: apps/desktop/gtk.c build/resources.c build/desktop.a
-	$(CC) $(CFLAGS) $^ $(GTK_LIBS) $(SYS_LIBS) $(LDLIBS) -o $@
+build/bloody: apps/desktop/gtk.c apps/desktop/imp.c apps/desktop/imp.h build/resources.c build/desktop.a
+	$(CC) $(CFLAGS) $(filter-out %.h,$^) $(GTK_LIBS) $(SYS_LIBS) $(LDLIBS) -o $@
 
 build/notifications: tests/notifications.c
 	mkdir -p build

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "desktop.h"
+#include "imp.h"
 #include <errno.h>
 #include <dlfcn.h>
 #include <glib/gstdio.h>
@@ -176,36 +177,13 @@ static Widget *icon_button(const char *icon, const char *name, GCallback cb,
 static void accessible_name(Widget *w, const char *s) {
   g_object_set(gtk_widget_get_accessible(w), "accessible-name", s, NULL);
 }
-/* Portraits in faces.png, left to right. A look is a position there plus one. */
-static const char *const portraits[] = {
-    "Blue helmet", "Winter hat", "Leaves", "Cap", "Wings", "Fins",
-    "Cat ears", "Wizard hat", "Bear ears", "Antlers", "Horns", "Halo"};
 static guint automatic_look(guint bot) {
-  static const guint looks[] = {11, 3, 4, 8, 6, 7, 1, 9, 10, 5, 2, 12};
+  static const guint looks[] = {IMP, BRAMBLE, DROWSE, PETAL, FIZZ, ROOK, BITE, DASH, ORACLE, CROWN, PIP, JINX};
   return looks[bot ? 1 + (bot - 1) % (G_N_ELEMENTS(looks) - 1) : 0];
 }
 static guint look_of(guint bot) {
   Row *row = bot < bot_ids->len ? g_ptr_array_index(bot_ids, bot) : NULL;
   return row && row->look ? row->look : automatic_look(bot);
-}
-static void set_look(Widget *w, guint look, int size) {
-  static GdkPixbuf *sheet;
-  /* The widget remembers its look, so redrawing it costs nothing. */
-  if (g_object_get_data(G_OBJECT(w), "look") == GUINT_TO_POINTER(look))
-    return;
-  if (!sheet)
-    sheet = gdk_pixbuf_new_from_resource("/bloody/faces.png", NULL);
-  if (!sheet)
-    return;
-  g_object_set_data(G_OBJECT(w), "look", GUINT_TO_POINTER(look));
-  int scale = gtk_widget_get_scale_factor(window);
-  g_autoptr(GdkPixbuf) art = gdk_pixbuf_new_subpixbuf(sheet, (look - 1) * 48, 0, 48, 48);
-  g_autoptr(GdkPixbuf) sized =
-      gdk_pixbuf_scale_simple(art, size * scale, size * scale,
-                              size * scale % 48 ? GDK_INTERP_HYPER : GDK_INTERP_NEAREST);
-  cairo_surface_t *surface = gdk_cairo_surface_create_from_pixbuf(sized, scale, NULL);
-  gtk_image_set_from_surface(GTK_IMAGE(w), surface);
-  cairo_surface_destroy(surface);
 }
 static void clear(Widget *w) {
   GList *l = gtk_container_get_children(GTK_CONTAINER(w));
@@ -908,11 +886,10 @@ static void name_changed(GtkEntry *entry, Sheet *sheet) {
 typedef struct {
   Widget *button, *face;
   guint look;
-  int size;
 } Portrait;
 static void show_portrait(Portrait *p, guint look) {
   p->look = look;
-  set_look(p->face, look, p->size);
+  set_look(p->face, look);
   g_autofree char *spoken = g_strdup_printf("Portrait, %s", portraits[look - 1]);
   accessible_name(p->button, spoken);
 }
@@ -922,10 +899,11 @@ static void pick_portrait(Portrait *p) {
   gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
   add(sheet->body, wrapped("Portrait", "heading", 40), 0);
   for (guint i = 0; i < G_N_ELEMENTS(portraits); i++) {
-    Widget *face = gtk_image_new(), *holder = box(GTK_ORIENTATION_HORIZONTAL, 0);
+    Widget *face = imp_new(48), *holder = box(GTK_ORIENTATION_HORIZONTAL, 0);
     Widget *w = sheet_button(sheet, holder, "", "portrait", i + 1);
     gtk_container_remove(GTK_CONTAINER(w), gtk_bin_get_child(GTK_BIN(w)));
-    set_look(face, i + 1, 48);
+    set_look(face, i + 1);
+    gtk_widget_set_tooltip_text(w, portraits[i]);
     gtk_container_add(GTK_CONTAINER(w), face);
     accessible_name(w, portraits[i]);
     set_class(w, "selected", p->look == i + 1);
@@ -941,9 +919,8 @@ static void pick_portrait(Portrait *p) {
   free_sheet(sheet);
 }
 static void portrait_button(Portrait *p, Sheet *sheet, Widget *parent, int size, int response) {
-  p->size = size;
   p->button = sheet_button(sheet, parent, "", "portrait", response);
-  p->face = gtk_image_new();
+  p->face = imp_new(size);
   gtk_container_remove(GTK_CONTAINER(p->button), gtk_bin_get_child(GTK_BIN(p->button)));
   gtk_container_add(GTK_CONTAINER(p->button), p->face);
 }
@@ -1853,7 +1830,7 @@ static Row *new_row(Widget *parent, GCallback cb, guint i) {
   Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
   row->button = gtk_button_new();
   style(row->button, "row");
-  row->face = gtk_image_new();
+  row->face = imp_new(32);
   add(line, row->face, 0);
   row->name = label("", "label");
   gtk_label_set_xalign(GTK_LABEL(row->name), 0);
@@ -1901,7 +1878,7 @@ void window_bot(uint64_t i, const char *name, size_t n, uint64_t look, bool busy
     g_ptr_array_set_size(bot_ids, i + 1);
   Row *row = g_ptr_array_index(bot_ids, i) = g_ptr_array_index(bot_rows, slot);
   row->look = look <= G_N_ELEMENTS(portraits) ? look : 0;
-  set_look(row->face, look_of(i), 32);
+  set_look(row->face, look_of(i));
   Conversation *chat = conversation(i);
   set_row(row, name, n, busy,
           chat->unread + (active ? 0 : chat->unread_in_sides), active);
@@ -2035,7 +2012,7 @@ static Widget *new_bubble(void) {
 }
 /* Bots talking to each other: the portrait says who wrote it. */
 static Widget *new_attributed(void) {
-  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8), *face = gtk_image_new(), *text = new_bubble();
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8), *face = imp_new(32), *text = new_bubble();
   gtk_widget_set_valign(face, GTK_ALIGN_START);
   add(line, face, 0);
   add(line, text, 0);
@@ -2048,7 +2025,7 @@ static void put_face(Widget *w, guint64 bot) {
   Widget *face = g_object_get_data(G_OBJECT(w), "face");
   gtk_widget_set_visible(face, bot > 0);
   if (bot)
-    set_look(face, look_of(bot - 1), 32);
+    set_look(face, look_of(bot - 1));
 }
 static const char *bot_name(guint64 bot) {
   Row *row = bot && bot - 1 < bot_ids->len ? g_ptr_array_index(bot_ids, bot - 1) : NULL;
@@ -2060,11 +2037,11 @@ static void open_card(Widget *w, void *unused) {
 static void open_schedule(Widget *w, void *unused) {
   show_schedule(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(w), "schedule")));
 }
-static Widget *new_card(void) {
+static Widget *card_with_face(Widget *face) {
   Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
   Widget *text = box(GTK_ORIENTATION_VERTICAL, 4);
   Widget *title = label("", "title"), *detail = label("", "muted");
-  Widget *unread = label("", "count"), *face = gtk_image_new();
+  Widget *unread = label("", "count");
   Widget *labels[] = {title, detail};
   for (guint i = 0; i < G_N_ELEMENTS(labels); i++) {
     gtk_label_set_xalign(GTK_LABEL(labels[i]), 0);
@@ -2089,6 +2066,9 @@ static Widget *new_card(void) {
   g_signal_connect(w, "clicked", G_CALLBACK(open_card), NULL);
   gtk_widget_show_all(w);
   return w;
+}
+static Widget *new_card(void) {
+  return card_with_face(imp_new(32));
 }
 static void fill_card(Widget *w, const char *title, size_t tn, const char *detail, size_t dn,
                       bool urgent) {
@@ -2121,7 +2101,7 @@ static void open_files(Widget *w, void *unused) {
     open_view(w, owner, paths[picked - 1]);
 }
 static Widget *new_files_card(void) {
-  Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
+  Widget *face = gtk_image_new(), *w = card_with_face(face);
   gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-file-symbolic", GTK_ICON_SIZE_BUTTON);
   gtk_widget_set_size_request(face, 32, 32);
   gtk_widget_hide(g_object_get_data(G_OBJECT(w), "unread"));
@@ -2166,7 +2146,7 @@ void window_command(const char *line, size_t n, const char *output, size_t on, c
     g_string_append_printf(out, "%s\n", *work_state == 'd' ? "Declined" : "Interrupted");
 }
 static Widget *new_schedule_card(void) {
-  Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
+  Widget *face = gtk_image_new(), *w = card_with_face(face);
   gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-clock-symbolic", GTK_ICON_SIZE_BUTTON);
   gtk_widget_set_size_request(face, 32, 32);
   gtk_widget_hide(g_object_get_data(G_OBJECT(w), "unread"));
