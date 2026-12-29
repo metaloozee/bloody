@@ -106,8 +106,13 @@ pub fn last_run(s: Schedule) -> Option<Occurrence> {
     if s.runs.is_empty() { .None } else { .Some(s.runs[s.runs.len() - 1].clone()) }
 }
 
+/// The run whose work is under way. Later due times can already have been missed.
+pub fn running_at(s: Schedule) -> Option<u64> {
+    s.runs.find_index { run => run.outcome == .Running }
+}
+
 pub fn running(s: Schedule) -> bool {
-    !s.runs.is_empty() && s.runs[s.runs.len() - 1].outcome == .Running
+    running_at(s) is .Some(_)
 }
 
 /// The schedule whose work this conversation is doing.
@@ -141,7 +146,9 @@ pub fn change_schedule(mut t: Thread, id: u64, state: Cadence) -> bool {
 
 pub fn record(mut s: Schedule, run: Occurrence) {
     s.runs.push(run.clone())
-    while s.runs.len() > runs_kept { let _ = s.runs.try_remove(0) }
+    while s.runs.len() > runs_kept {
+        let _ = s.runs.try_remove(if s.runs[0].outcome == .Running { 1 } else { 0 })
+    }
 }
 
 /// Closes a finished occurrence once the work it started has come back too.
@@ -151,7 +158,7 @@ pub fn settle_schedule(mut w: Workspace, index: u64) {
     if t.busy || t.wake || waiting(w,index) { return }
     let outcome = if t.state == "completed" { Outcome.Completed } else if t.state == "interrupted" { Outcome.Interrupted } else { Outcome.Failed }
     let text = if outcome == .Completed { t.history[t.history.len() - 1].text.clone() } else { t.status.clone() }
-    let last = t.schedules[at].runs.len() - 1
-    w.threads[index].schedules[at].runs[last].outcome = outcome
-    w.threads[index].schedules[at].runs[last].result = text[0..text.floor_char_boundary(std.num.min(text.len(),2000))].clone()
+    let run = running_at(t.schedules[at]) ?? { return }
+    w.threads[index].schedules[at].runs[run].outcome = outcome
+    w.threads[index].schedules[at].runs[run].result = text[0..text.floor_char_boundary(std.num.min(text.len(),2000))].clone()
 }

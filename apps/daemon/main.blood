@@ -152,12 +152,15 @@ pub fn serve() -> i32 needs { Host } {
             if tag == 88 { disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.") }
             ""
         }
-        for i in 0..w.threads.len() { bots.deliver(mut w,i) }
-        apply_settings(mut w)
-        tell_news(w,runtime,seen)
-        append(mut rpc,report_back(mut w,mut runtime))
-        for i in 0..w.threads.len() { bots.settle_schedule(mut w,i) }
-        append(mut rpc,tick(mut w,mut runtime))
+        // Streamed text isn't saved, so it must not start or settle anything. The alarm is an event of its own.
+        if !streamed {
+            for i in 0..w.threads.len() { bots.deliver(mut w,i) }
+            apply_settings(mut w)
+            tell_news(w,runtime,seen)
+            append(mut rpc,report_back(mut w,mut runtime))
+            for i in 0..w.threads.len() { bots.settle_schedule(mut w,i) }
+            append(mut rpc,tick(mut w,mut runtime))
+        }
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }
         if !streamed && Host.save(state) == 0 { return 4 }

@@ -39,7 +39,7 @@ A thread owes its bot an outcome until it completes a reply. When it completes, 
 
 ## Work between bots
 
-Every session also has `list_bots`, which returns the number, name and role of each bot that could take part of the work, and `ask_bot`, which takes a bot’s number, a title, a request and the context to share. The service opens a thread for the other bot under the asking conversation. That bot’s first turn receives `requestFrom`, `request` and `sharedContext`. It doesn’t receive saved memory. The service refuses a bot that is already in the chain or has no available model. [ADR 0003](../adr/0003-bots-ask-each-other.md)
+Every session also has `list_bots`, which returns the number, name and role of each bot that could take part of the work, and `ask_bot`, which takes a bot’s number, a title, a request and the context to share. The service opens a thread for the other bot under the asking conversation. That bot’s first turn receives `requestFrom`, `request` and `sharedContext`. It doesn’t receive saved memory. The service refuses a bot that is already in the chain, has no available model or is waiting for a change to its settings. [ADR 0003](../adr/0003-bots-ask-each-other.md)
 
 A thread that is waiting for others holds its own outcome until they have ended and it has answered. A bot that asked and then waits keeps showing **Waiting for** and the other bot’s name.
 
@@ -49,7 +49,7 @@ A thread keeps its local history across provider sessions. Changing the provider
 
 Use **Stop work** to interrupt an active request. If the stop remains unconfirmed, **Reconnect** in Settings can restart Codex and interrupt its remaining work. A Claude process that hasn’t stopped after five seconds is ended. A partial reply remains provisional until the provider confirms the turn completed. The latest state distinguishes running, waiting, completed, interrupted and failed work. Review any uncertain side effects before retrying interrupted work.
 
-Reopening the desktop reconnects to the running service with current progress and decisions. If the service or provider stops, unfinished work becomes interrupted. The next request can resume the stored session. If a session fails to resume, confirming **Continue with a fresh session** retries the pending message in new provider context. Earlier messages stay available in Bloody.
+Reopening the desktop reconnects to the running service with current progress and decisions. If the service or provider stops, unfinished work becomes interrupted. A report that was cut off this way is given again once the provider is connected. The next request can resume the stored session. If a session fails to resume, confirming **Continue with a fresh session** retries the pending message in new provider context. Earlier messages stay available in Bloody.
 
 If the provider reports expired authorization, an unavailable model or exhausted usage, Bloody keeps the request in the conversation and shows the blocker. Restoring access, selecting an available model or waiting for usage to reset lets you try again.
 

@@ -224,8 +224,9 @@ pub fn turn_input(w: Workspace, index: u64, cause: Cause, fresh: bool) -> str {
     if due is .Some(at) {
         let s = t.schedules[at]
         field(mut out,"scheduledTask",std.json.encode(s.task))
-        field(mut out,"schedule",std.json.encode("${s.title}, ${cadence(s)}, due ${s.runs[s.runs.len() - 1].at}"))
-        if s.runs.len() > 1 { field(mut out,"lastRun",std.json.encode(s.runs[s.runs.len() - 2])) }
+        let run = running_at(s) ?? s.runs.len() - 1
+        field(mut out,"schedule",std.json.encode("${s.title}, ${cadence(s)}, due ${s.runs[run].at}"))
+        if run > 0 { field(mut out,"lastRun",std.json.encode(s.runs[run - 1])) }
         field(mut out,"event",std.json.encode("Work the user scheduled is due. The user has not written anything new. Do scheduledTask now, after checking lastRun."))
     } else if wake {
         field(mut out,"event",std.json.encode("Work you started has ended. The user has not written anything new. Say what sideThreadResults means for the request you are working on."))

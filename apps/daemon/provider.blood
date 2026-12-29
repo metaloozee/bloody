@@ -208,9 +208,7 @@ priv fn start_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: s
         return rpc
     }
     w.threads[i].turn = id.clone()
-    let sent = runtime.runs[i].shared_bytes
-    let later = w.threads[i].shared[sent..w.threads[i].shared.len()].clone()
-    w.threads[i].shared = move later
+    hand_over(mut w.threads[i],runtime.runs[i])
     let rpc = ""
     if w.threads[i].stopping { append(mut rpc,stop(mut w,mut runtime,i)) }
     let early = std.mem.take(mut runtime.runs[i].early)

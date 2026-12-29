@@ -18,6 +18,7 @@ A side thread’s first reply waited for the user’s next message, and a failed
 - Each report spends one model turn from the user’s allowance.
 - The composer can’t send while a bot reports. A draft stays in place.
 - A report that hits the allowance limit shows the blocker in the conversation. The user’s next message continues from there.
+- A report that the service or provider cut off is given again, which spends another turn. One the user stopped is not.
 - After a restart, a report waits until the bot’s provider is connected. If the bot needs a fresh session, it waits for the user to confirm one.
 
 ## Alternatives considered

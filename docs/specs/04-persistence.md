@@ -11,13 +11,13 @@ The background service is the sole writer. SQLite is the source of truth, and th
 | `messages`, `memories`, `decisions` | Messages and approval decisions are ordered within a thread. A bot’s message names its author, which must be the thread’s bot or the bot that asked for the work. Decisions retain the tool kind and outcome. Memory is keyed by bot and a stable memory ID. |
 | `sessions` | At most one current provider session per thread, filed under the account of the provider that holds it. Retired references remain associated with their thread. |
 
-A thread also records whether its outcome still has to reach its bot, and a main thread records the outcomes waiting for it and whether it owes the user a report. These survive a restart. Workspaces from before they existed start with nothing owed.
+A thread also records whether its outcome still has to reach its bot, and a main thread records the outcomes waiting for it and whether it owes the user a report. The outcomes in a report under way are kept until its reply is saved. These survive a restart. Workspaces from before they existed start with nothing owed.
 
-The service commits each durable update before dispatching its provider request. SQLite uses write-ahead logging and foreign keys. Streamed reply fragments are provisional. The serialized workspace view has a 16 MiB service buffer.
+The service commits each durable update before dispatching its provider request. SQLite uses write-ahead logging and foreign keys. Streamed reply fragments are provisional and never start work. The serialized workspace view has a 16 MiB service buffer.
 
 ## Upgrades
 
-The service upgrades the database when it starts, in one transaction, and leaves it untouched if anything fails. Version 2 rebuilds `threads` and `messages` so that two bots can write in one thread. Before upgrading a version 1 database the service copies it to `workspace.sqlite.v1` beside the original. The copy holds the same plain-text data. Delete it once you no longer need it. To go back, stop `bloodyd`, put the copy in place of `workspace.sqlite`, remove any `-wal` and `-shm` files and start the older binaries.
+The service upgrades the database when it starts, in one transaction, and leaves it untouched if anything fails. Version 2 rebuilds `threads` and `messages` so that two bots can write in one thread. Before upgrading a version 1 database the service copies it to `workspace.sqlite.v1` beside the original. The copy gets that name only once it is complete. The copy holds the same plain-text data. Delete it once you no longer need it. To go back, stop `bloodyd`, put the copy in place of `workspace.sqlite`, remove any `-wal` and `-shm` files and start the older binaries.
 
 ## Upgrade from the preview
 

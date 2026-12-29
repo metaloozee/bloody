@@ -25,10 +25,11 @@ typedef struct {
       *choose, *share, *leave, *latest;
   GPtrArray *bubbles;
   Conversation *chat;
-  guint index, rendered, align_id, back, author;
+  guint index, rendered, align_id, back, author, bot;
+  enum { CLEAR, CHOOSE_MODEL, RECONNECT_PROVIDER } way;
   int width;
   gboolean mine, spoke, busy, enabled, stopping, retry, adjusting, answered, worked;
-  char *token;
+  char *token, *provider;
 } Panel;
 typedef struct {
   Widget *button, *name, *busy, *unread;
@@ -83,10 +84,10 @@ static gboolean usage_asked;
 static Widget *memory_list, *memory_add;
 static GPtrArray *schedules;
 static void (*schedules_changed)(void);
-static char *model, *connection, *state;
+static char *model, *state;
 static guint provider, mode;
 static gboolean ready, owner_active, stops_work, has_session,
-    pending_settings, memory_changed, has_side, reconnect_available, connected;
+    pending_settings, memory_changed, has_side, reconnect_available;
 static enum { SIDEBAR_AUTO, SIDEBAR_OPEN, SIDEBAR_CLOSED } sidebar_choice;
 static const char *permission_names[] = {"Ask me", "Approve for me", "Full access"};
 static int fd;
@@ -1483,7 +1484,7 @@ static void settings(Widget *w, void *data) {
       add(sheet->body, wrapped(p->connection, "note", 40), 0);
   }
 
-  Widget *at = w == panels[0].choose ? models_row : s.portrait.button;
+  Widget *at = w == panels[0].choose || w == panels[1].choose ? models_row : s.portrait.button;
   int response;
   do {
     g_autofree char *count = g_strdup_printf("%u", memories->len);
@@ -1540,11 +1541,17 @@ static void settings(Widget *w, void *data) {
   free_sheet(sheet);
   g_free(s.model);
 }
-static void unblock(Widget *w, void *unused) {
-  if (connected)
+static void unblock(Widget *w, Panel *p) {
+  if (!ready)
+    return;
+  if (p->way == RECONNECT_PROVIDER) {
+    reconnect(p->provider);
+  } else if (p->way == CHOOSE_MODEL) {
+    /* A thread another bot works in uses that bot's model. */
+    if (p->bot != selected)
+      switch_bot(NULL, GUINT_TO_POINTER(p->bot));
     settings(w, NULL);
-  else if (ready)
-    reconnect(*model ? providers[provider].name : "");
+  }
 }
 static void recover(Widget *w, Panel *p) {
   const char *title = p->retry ? "Retry your last message in a fresh session?"
@@ -1680,7 +1687,7 @@ static void panel(Panel *p, gboolean second) {
   add(p->dock, p->status_row, 0);
 
   p->recover = button("Continue with a fresh session", G_CALLBACK(recover), p);
-  p->choose = button("Choose model", G_CALLBACK(unblock), NULL);
+  p->choose = button("Choose model", G_CALLBACK(unblock), p);
   style(p->recover, "primary");
   style(p->choose, "primary");
   gtk_widget_set_halign(p->recover, GTK_ALIGN_START);
@@ -1750,12 +1757,9 @@ static Conversation *conversation(guint i) {
   }
   return chat;
 }
-void window_begin(const char *user, size_t n, const char *status, size_t sn,
-                  uint64_t reserved, bool is_connected) {
+void window_begin(const char *user, size_t n, uint64_t reserved) {
   ready = TRUE;
   set_notice("");
-  replace(&connection, status, sn);
-  connected = is_connected;
   if (memory_reserved != reserved)
     memory_changed = TRUE;
   memory_reserved = reserved;
@@ -1988,6 +1992,11 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
   gtk_widget_set_tooltip_text(p->send, action);
   gtk_image_set_from_icon_name(GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(p->send))),
                                busy ? "bloody-stop-symbolic" : "bloody-send-symbolic", GTK_ICON_SIZE_BUTTON);
+}
+void window_unblock(uint64_t way, uint64_t bot, const char *provider_name, size_t n) {
+  current->way = way;
+  current->bot = bot;
+  replace(&current->provider, provider_name, n);
 }
 /* Messages and cards share the column. A slot is rebuilt only when its kind changes. */
 static Widget *slot(Panel *p, Widget *(*build)(void)) {
@@ -2249,11 +2258,8 @@ void window_activity(const char *activity, size_t n, const char *status,
   gtk_widget_set_sensitive(p->recover, can_recover);
   gtk_widget_set_visible(p->recover, fresh);
   gtk_widget_set_sensitive(p->choose, TRUE);
-  gboolean blocked = !p->enabled && !p->busy && !fresh && !pending_settings;
-  gboolean no_model = !find_model(provider, model);
-  gtk_button_set_label(GTK_BUTTON(p->choose), connected ? "Choose model" : "Reconnect");
-  gtk_widget_set_visible(p->choose, blocked && (connected ? no_model
-                                                : !g_str_has_suffix(connection, "…")));
+  gtk_button_set_label(GTK_BUTTON(p->choose), p->way == RECONNECT_PROVIDER ? "Reconnect" : "Choose model");
+  gtk_widget_set_visible(p->choose, p->way != CLEAR);
 }
 void window_end(bool second_visible, bool can_reconnect, bool would_stop) {
   while (memories->len > memory_count) {
@@ -2629,7 +2635,6 @@ int main(int argc, char **argv) {
   bot_ids = g_ptr_array_new();
   memories = g_ptr_array_new_with_free_func(free_memory);
   schedules = g_ptr_array_new_with_free_func(free_schedule);
-  connection = g_strdup("Connecting…");
   model = g_strdup("");
   incoming = g_string_new(NULL);
   window = gtk_window_new(GTK_WINDOW_TOPLEVEL);

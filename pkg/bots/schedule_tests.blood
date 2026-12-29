@@ -21,3 +21,19 @@ test "a stopped schedule stays stopped and history stays bounded" {
     for i in 0..30 { record(mut t.schedules[0],Occurrence { due: i, at: "$i", outcome: .Missed }) }
     assert t.schedules[0].runs.len() == 20 && t.schedules[0].runs[19].due == 29
 }
+
+test "a long run ends in its own entry after later due times were missed" {
+    let t = Thread { name: "Bloody", instructions: "Chief", busy: true }
+    assert add_schedule(mut t,Schedule { id: 0, title: "Review", task: "x", minute: 1, days: 1 }) == ""
+    record(mut t.schedules[0],Occurrence { due: 1, at: "1" })
+    for i in 2..40 { record(mut t.schedules[0],Occurrence { due: i, at: "$i", outcome: .Missed }) }
+    assert t.schedules[0].runs.len() == 20 && running(t.schedules[0]) && current(t) == .Some(0)
+    t.busy = false
+    t.state = "completed"
+    t.history.push(Message { mine: false, text: "All clear" })
+    let w = Workspace { threads: [t] }
+    settle_schedule(mut w,0)
+    let runs = w.threads[0].schedules[0].runs
+    assert runs[0].due == 1 && runs[0].outcome == .Completed && runs[0].result == "All clear"
+    assert runs[19].outcome == .Missed && !running(w.threads[0].schedules[0])
+}

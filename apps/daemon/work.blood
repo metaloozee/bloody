@@ -98,6 +98,8 @@ priv fn cut_off(mut w: bots.Workspace, mut runtime: Runtime, provider: bots.Prov
                 let tool = w.threads[i].action.lines().get_cloned(0) ?? "Provider approval"
                 runtime.runs[i].approval_kind = move tool
             }
+            // The user still has no answer about work that ended. A stop gives up the report.
+            if w.threads[i].reporting { bots.owe_again(mut w.threads[i]) }
             finish(mut w.threads[i],mut runtime.runs[i],"interrupted","Interrupted. Check the last action before trying again.")
         }
     }
@@ -145,9 +147,19 @@ priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, cause: bots.C
 priv fn start_message(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
     runtime.runs[i].bind_id = 0
     w.threads[i].status = "Working…"
+    w.threads[i].reporting = w.threads[i].wake
     w.threads[i].wake = false
     runtime.runs[i].shared_bytes = w.threads[i].shared.len()
     bots.turn_input(w,i,runtime.runs[i].cause,runtime.runs[i].fresh)
+}
+
+/// The provider has the message, so the outcomes in it are no longer waiting.
+/// A report keeps them until its reply is saved.
+priv fn hand_over(mut t: bots.Thread, run: Run) {
+    let sent = t.shared[0..run.shared_bytes].clone()
+    let later = t.shared[run.shared_bytes..t.shared.len()].clone()
+    t.shared = move later
+    if t.reporting { t.reported = move sent }
 }
 
 priv fn start_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
@@ -241,6 +253,8 @@ priv fn tool_call(mut w: bots.Workspace, mut runtime: Runtime, i: u64, name: str
                 "There is no bot with that number. These can help:\n${list_bots(w,i)}"
             } else if depends(w,i,number - 1) {
                 "${w.threads[number - 1].name} is already part of this request, so asking again would go in a circle. Do the work or report what is missing."
+            } else if w.threads[number - 1].pending_settings {
+                "The user is changing the settings of ${w.threads[number - 1].name}. Ask again once its current work has stopped, or do the work yourself."
             } else if !bots.available(w,w.threads[number - 1]) {
                 "${w.threads[number - 1].name} has no available model. The user can choose one in its settings."
             } else { "" }
@@ -251,6 +265,10 @@ priv fn tool_call(mut w: bots.Workspace, mut runtime: Runtime, i: u64, name: str
         return start_work(mut w,mut runtime,i,side,token,asked)
     }
     if w.threads[i].parent == 0 {
+        // A request can still arrive while the turn stops. It must not leave recurring work behind.
+        if (name == "schedule" || name == "change_schedule") && (w.threads[i].stopping || held(w,i)) {
+            return tool_result(mut runtime,w.threads[i],i,token,false,"The user stopped this work or changed its settings.")
+        }
         if name == "schedule" { return new_schedule(mut w,mut runtime,i,args,token) }
         if name == "list_schedules" { return tool_result(mut runtime,w.threads[i],i,token,true,list_schedules(w.threads[i])) }
         if name == "change_schedule" {
@@ -331,6 +349,7 @@ priv fn stop_tree(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
 priv fn stop(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
     if !w.threads[i].busy || runtime.runs[i].stop_id != 0 { return "" }
     w.threads[i].stopping = true
+    w.threads[i].reporting = false
     w.threads[i].status = "Stopping…"
     if runtime.runs[i].bind_id != 0 {
         if w.threads[i].provider == .Claude { order(mut runtime,i,"kill","") }

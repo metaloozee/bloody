@@ -201,9 +201,7 @@ priv fn claude_started(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: s
     w.threads[i].turn = val(c,"uuid")
     if w.threads[i].turn.is_empty() { w.threads[i].turn = session.clone() }
     if runtime.runs[i].fresh { w.threads[i].tools = bots.tool_version }
-    let sent = runtime.runs[i].shared_bytes
-    let later = w.threads[i].shared[sent..w.threads[i].shared.len()].clone()
-    w.threads[i].shared = move later
+    hand_over(mut w.threads[i],runtime.runs[i])
 }
 
 /// What a permission request would do, in the user's terms.

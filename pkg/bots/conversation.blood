@@ -54,6 +54,9 @@ pub struct Thread {
     pub report: Report = .Settled
     /// The bot owes the user a reply about the outcomes in `shared`.
     pub wake: bool = false
+    /// The running turn is that reply. Until it is saved, `reported` keeps the outcomes the provider has.
+    pub reporting: bool = false
+    pub reported: str = ""
     /// Work started below this main thread since the user last wrote in it.
     pub started: u64 = 0
     /// The tool set its current session was opened with.
@@ -257,7 +260,15 @@ pub fn deliver(mut w: Workspace, index: u64) {
     if !quiet || w.threads[parent].report == .Due { w.threads[parent].wake = true }
 }
 
+/// A report was cut off, so its outcomes wait for another try.
+pub fn owe_again(mut t: Thread) {
+    t.shared = "${t.reported}${t.shared}"
+    t.wake = true
+}
+
 pub fn interrupt(mut t: Thread, reason: str) {
+    t.reporting = false
+    t.reported = ""
     t.status = reason.clone()
     t.busy = false
     t.turn = ""

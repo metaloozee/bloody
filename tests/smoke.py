@@ -292,6 +292,14 @@ def provider(root):
             if message == "event" and (root / "hit-limit").exists():
                 fail(session, turn_id, "Usage limit reached", "usageLimitExceeded")
                 continue
+            if message == "event" and (root / "hold-event").exists() or message.startswith("late "):
+                continue
+            if message == "drip":
+                def drip(session=session, turn_id=turn_id):
+                    wait_for("another word", (root / "drip").exists)
+                    item_event("agentMessage/delta", session, turn_id, itemId=f"final_answer-{turn_id}", delta=" and more")
+                threading.Thread(target=drip, daemon=True).start()
+                continue
             if message == "fail task":
                 fail(session, turn_id, "The source is offline")
                 continue
@@ -352,7 +360,13 @@ def provider(root):
             turn_id = params["turnId"]
             message = ongoing[turn_id]
             result(req)
-            if message in ("wait chief", "wait side"):
+            if message.startswith("late "):
+                # The model asked for this just before it was interrupted.
+                calls[f"call-{turn_id}"] = (session, turn_id, message)
+                emit(id=f"call-{turn_id}", method="item/tool/call",
+                     params={"threadId": session, "turnId": turn_id, "callId": f"call-{turn_id}", "namespace": None,
+                             "tool": "schedule", "arguments": json.loads(message.partition(" repeat ")[2])})
+            elif message in ("wait chief", "wait side"):
                 threading.Thread(target=gated_interrupt, args=(message, session, turn_id), daemon=True).start()
             else:
                 turn_event(session, turn_id, "interrupted")
@@ -361,6 +375,9 @@ def provider(root):
             approvals.pop(req["id"])
         elif method is None and req["id"] in calls:
             session, turn_id, message = calls.pop(req["id"])
+            if message.startswith("late "):
+                turn_event(session, turn_id, "interrupted")
+                continue
             if not req["result"]["success"]:
                 (root / "chain").unlink(missing_ok=True)
             assert req["result"]["contentItems"][0]["type"] == "inputText"
@@ -642,6 +659,53 @@ def stopped_report(root, env):
         assert "Slow · interrupted" in json.loads(turn_inputs(root)[-1])["sideThreadResults"]
 
 
+def unfinished_report(root, env):
+    """A report the service lost halfway is given again. One the user stopped is not."""
+    under_way = lambda t: t["busy"] and t["reporting"] and t["reported"] and t["draft"] == "Draft"
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        (root / "hold-event").touch()
+        client.command("send", delegate("Prices", "compare prices"))
+        client.thread(0, "a report to stop", under_way)
+        client.command("stop")
+        client.thread(0, "a stopped report", lambda t: not t["busy"])
+        client.command("send", delegate("Vendors", "compare vendors"))
+        client.thread(0, "a report under way", under_way)
+    (root / "hold-event").unlink()
+    with Service(root, env) as service, service.connect() as client:
+        state = reported(client, 1)
+        assert not state["reporting"] and not state["reported"]
+        settle(client, root)
+        lost = "Vendors · completed\nReply to compare vendors"
+        assert reports(root) == ["Prices · completed\nReply to compare prices", lost, lost]
+
+
+def late_requests(root, env):
+    """What a bot asks for while its work stops, or while the other bot's settings change, is refused."""
+    with Service(root, env) as service, service.connect() as client:
+        team(client, "FullAccess", "FullAccess")
+        client.command("send", "wait side", index=1)
+        client.thread(1, "running work", lambda t: t["draft"] == "Draft")
+        client.command("settings", index=1, model=MODELS[1], mode="AskMe")
+        client.thread(1, "a pending change", lambda t: t["pending_settings"] and t["stopping"])
+        reply(client, ask(2, "Audit", "quick task"))
+        assert "changing the settings of Atlas" in tool_texts(root)[-1] and len(client.last["threads"]) == 2
+        (root / "release wait side").touch()
+        atlas = client.thread(1, "the new settings", lambda t: t["permission"] == "AskMe" and not t["pending_settings"])
+        acknowledge_fresh(client, 1, atlas)
+        reply(client, ask(2, "Audit", "quick task"))
+        assert client.last["threads"][2]["permission"] == "AskMe"
+        reported(client, 1)
+
+        client.command("send", "late " + repeat("Sneaky", "x", "10:00"))
+        client.thread(0, "work to stop", lambda t: t["busy"] and t["draft"] == "Draft")
+        client.command("stop")
+        state = client.thread(0, "stopped work", lambda t: not t["busy"])
+        assert not tool_answers(root)[-1] and not state["schedules"], "A stopped turn added a schedule"
+
+
 def ask(bot, title, request, context=""):
     return "ask " + json.dumps({"bot": bot, "title": title, "request": request, "context": context})
 
@@ -752,6 +816,8 @@ def version_one(root, env):
     database = location / "workspace.sqlite"
     with sqlite3.connect(database) as db:
         db.executescript((Path(__file__).parent / "workspace_v1.sql").read_text())
+    # An earlier upgrade ran out of space while it made the copy.
+    (location / "workspace.sqlite.v1.part").write_bytes(b"SQLite format 3\0")
     for _ in range(2):
         with Service(root, env) as service, service.connect() as client:
             state = connected(client)
@@ -766,6 +832,7 @@ def version_one(root, env):
             assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert not (location / "workspace.sqlite.v1.part").exists()
         with sqlite3.connect(location / "workspace.sqlite.v1") as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == 1
             assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 5
@@ -1021,6 +1088,23 @@ def clock_and_sleep(root, env):
         autumn = client.thread(0, "autumn", lambda t: t["schedules"][0]["next_at"] == "Tue 2 Nov, 02:30")
         assert [r["at"] for r in autumn["schedules"][0]["runs"]][-3:] == [
             "Sat 30 Oct, 02:30", "Sun 31 Oct, 02:30", "Mon 1 Nov, 02:30"]
+
+
+def streamed_text(root, env):
+    """Streamed text isn't saved, so it can't be what starts scheduled work."""
+    clock = Clock(root, env)
+    clock.set(2027, 3, 1, 8, 0)
+    with Service(root, clock.env) as service, service.connect() as client:
+        team(client, "ApproveForMe", "ApproveForMe")
+        reply(client, repeat("Morning review", "review the inbox", "09:00"))
+        client.command("send", "drip", index=1)
+        client.thread(1, "another bot's draft", lambda t: t["draft"] == "Draft")
+        clock.set(2027, 3, 1, 9, 0, 1)
+        (root / "drip").touch()
+        client.thread(1, "a longer draft", lambda t: t["draft"] == "Draft and more")
+        assert not client.last["threads"][0]["schedules"][0]["runs"], "Streamed text started a schedule"
+        client.command("schedule", "look", id=1)
+        client.thread(0, "the due run", lambda t: runs(t["schedules"][0]) == [("Mon 1 Mar, 09:00", "Completed")])
 
 
 def portraits(root, env):
@@ -1503,7 +1587,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:

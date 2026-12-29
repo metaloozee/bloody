@@ -1,4 +1,6 @@
 #include "workspace_store.h"
+#include <fcntl.h>
+#include <libgen.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -381,15 +383,34 @@ static int migrate(sqlite3 *db) {
   return commit(db, saved && check_migrated_snapshot(db) && execute(db, set_version));
 }
 
-/* Keep one copy from before an upgrade, so older binaries can still open it. */
+static int sync_path(const char *path) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  int synced = fd >= 0 && fsync(fd) == 0;
+  if (fd >= 0)
+    close(fd);
+  return synced;
+}
+
+/* Keep one copy from before an upgrade, so older binaries can still open it.
+   It gets its name only once it is complete and on disk. */
 static int back_up(sqlite3 *db, const char *path) {
   int version = read_integer(db, "PRAGMA user_version");
   if (version < 1 || version >= SCHEMA_VERSION)
     return 1;
   char *copy = sqlite3_mprintf("%s.v%d", path, version);
-  char *sql = sqlite3_mprintf("VACUUM INTO %Q", copy);
-  int saved = copy && sql && (access(copy, F_OK) == 0 || execute(db, sql));
+  char *part = sqlite3_mprintf("%s.v%d.part", path, version);
+  char *folder = sqlite3_mprintf("%s", path);
+  char *sql = sqlite3_mprintf("VACUUM INTO %Q", part);
+  int saved = copy && part && folder && sql;
+  if (saved && access(copy, F_OK) != 0) {
+    unlink(part);
+    saved = execute(db, sql) && sync_path(part) && rename(part, copy) == 0 && sync_path(dirname(folder));
+    if (!saved)
+      fprintf(stderr, "Unable to copy the workspace before its upgrade\n");
+  }
   sqlite3_free(sql);
+  sqlite3_free(folder);
+  sqlite3_free(part);
   sqlite3_free(copy);
   return saved;
 }

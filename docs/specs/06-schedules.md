@@ -6,7 +6,7 @@ A schedule has a title, a self-contained task, a local time and one or more week
 
 ## Runs
 
-When a time comes, the bot starts a turn in the same conversation with the bot’s own model, permissions and memory. The input carries `scheduledTask`, `schedule`, `lastRun` and an `event` that says the user wrote nothing new. The run ends once the bot has answered and any work it started has come back.
+When a time comes, the bot starts a turn in the same conversation with the bot’s own model, permissions and memory. The input carries `scheduledTask`, `schedule`, `lastRun` and an `event` that says the user wrote nothing new. The run ends once the bot has answered and any work it started has come back, even if later times were missed meanwhile.
 
 | Outcome | Meaning |
 | --- | --- |
@@ -19,7 +19,7 @@ When a time comes, the bot starts a turn in the same conversation with the bot�
 - **An hour of grace.** Work waits up to 60 minutes for a busy bot or a missing connection, and the service tries to reconnect once a minute meanwhile. After that it is missed.
 - **Missed work doesn’t run by itself.** The card shows it and a notification says so. **Run now** starts it.
 - **The last outcome comes first.** `lastRun` holds the previous run’s time, outcome and result. The bot is told to check whether an action already happened before repeating it. This is an instruction to the model. Use **Ask me** for a bot whose repeated actions need a guarantee.
-- **Only the user starts recurring work.** A bot can create or resume a schedule only in a turn that answers the user. It can pause or stop one at any time. Each run can start eight threads, as a user message can.
+- **Only the user starts recurring work.** A bot can create or resume a schedule only in a turn that answers the user. It can pause or stop one until the user stops its work. Each run can start eight threads, as a user message can.
 
 ## Time
 
