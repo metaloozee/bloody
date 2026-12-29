@@ -1,6 +1,6 @@
 # ADR 0006 · The desktop is written in Blood
 
-**Status.** Proposed, December 2026. Changes the toolkit under the interface that [ADR 0001](0001-conversation-first-interface.md) describes.
+**Status.** Accepted, December 2026. Changes the toolkit under the interface that [ADR 0001](0001-conversation-first-interface.md) describes.
 
 ## Context
 
