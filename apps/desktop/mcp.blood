@@ -2,14 +2,15 @@ namespace desktop
 
 fn State.server_request(mut s: State, action: str, mut cmds: ui.Cmds<Msg>) {
     let request = Request { op: "mcp", index: s.selected, text: action.clone(), id: s.form.server_revision, token: s.form.server_key.clone() }
-    if action == "save" {
+    if action == "save" || action == "preview" {
         request.role = s.form.name.text.clone()
         request.command = s.form.about.text.clone()
-        request.arguments = s.form.memory.text.clone()
-        s.dismiss(mut cmds)
+        request.model = s.form.server_preview.clone()
     }
+    if action == "preview" { s.form.server_waiting = true }
+    if action == "save" { s.form.server_saving = true }
     s.ask(move request)
-    if s.top() is .Some(.Server(_)) { s.dismiss(mut cmds) }
+    if action != "preview" && action != "save" && s.top() is .Some(.Server(_)) { s.dismiss(mut cmds) }
 }
 
 fn servers(mut v: ui.View<Msg>, s: State, width: f32) {
@@ -17,6 +18,7 @@ fn servers(mut v: ui.View<Msg>, s: State, width: f32) {
     heading(mut v, s, "MCP servers", width)
     words(mut v, s, "scope", "Choose which local servers ${bot.name} can use. Servers in your CLI settings are managed separately.", width, s.colors.muted)
     if !s.w.server_notice.is_empty() { words(mut v, s, "error", s.w.server_notice, width, s.colors.ink) }
+    if s.w.servers.is_empty() { words(mut v, s, "empty", "No local servers yet. Add one to give this bot more tools.", width, s.colors.muted) }
     if !s.w.servers.is_empty() {
         let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(300.0))
         for i in 0..s.w.servers.len() {
@@ -38,8 +40,10 @@ fn server_detail(mut v: ui.View<Msg>, s: State, at: u64, width: f32) {
     let bot = s.w.threads[s.selected]
     let enabled = server.enabled.contains(s.selected)
     heading(mut v, s, server.name, width)
+    if !s.w.server_notice.is_empty() { words(mut v, s, "result", s.w.server_notice, width, s.colors.ink) }
     let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(200.0))
-    words(mut v, s, "command", "${server.command}\n${std.json.encode(server.args)}", width, s.colors.ink)
+    words(mut v, s, "command", "Executable: ${server.command}", width, s.colors.ink)
+    for arg in server.args { words(mut v, s, "argument", "Argument: ${std.json.encode(arg)}", width, s.colors.muted) }
     close_area(mut v, s, .Upper, move g)
     let names = ""
     for i in server.enabled {
@@ -58,9 +62,15 @@ fn server_detail(mut v: ui.View<Msg>, s: State, at: u64, width: f32) {
 
 fn server_form(mut v: ui.View<Msg>, s: State, width: f32) {
     heading(mut v, s, if s.form.server_key.is_empty() { "Add MCP server" } else { "Edit MCP server" }, width)
-    field(mut v, s, "name", .Name, "Server name", s.box_look(32.0))
-    field(mut v, s, "command", .About, "Absolute path to executable", s.box_look(48.0))
-    field(mut v, s, "arguments", .Memory, "Arguments, one per line", s.box_look(96.0))
-    words(mut v, s, "note", "Saved disabled. Arguments are stored as plain text. Leave out passwords and tokens.", width, s.colors.muted)
-    actions(mut v, s, true, "Save", { mut _v => () })
+    words(mut v, s, "intro", "Paste the command you would run to start a local stdio server.", width, s.colors.muted)
+    field(mut v, s, "command", .About, "npx -y @modelcontextprotocol/server-filesystem /home/me/projects", s.box_look(72.0))
+    if s.form.about.text.is_empty() {
+        option(mut v, s, "example", 0, "Filesystem example", "Use command", width, false, true, .Pasted { field: .About, text: "npx -y @modelcontextprotocol/server-filesystem /home/me/projects" })
+        option(mut v, s, "example", 1, "Python server example", "Use command", width, false, true, .Pasted { field: .About, text: "python3 -m my_mcp_server" })
+    }
+    field(mut v, s, "name", .Name, "Name (optional; defaults to executable)", s.box_look(32.0))
+    if !s.form.server_preview.is_empty() { words(mut v, s, "preview", s.form.server_preview, width, s.colors.ink) }
+    if !s.w.server_notice.is_empty() && s.w.server_notice != s.form.server_preview && !s.form.server_waiting { words(mut v, s, "error", s.w.server_notice, width, s.colors.ink) }
+    words(mut v, s, "note", "Saved disabled. No shell runs this command; quotes group arguments, but variables and substitutions stay literal. Do not include secrets.", width, s.colors.muted)
+    actions(mut v, s, true, if s.form.server_preview.is_empty() { "Review command" } else { "Confirm & save" }, { mut _v => () })
 }

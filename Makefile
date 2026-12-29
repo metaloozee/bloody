@@ -1,7 +1,7 @@
 .NOTPARALLEL:
 -include build/local.mk
 CC = clang
-SYS_LIBS ?= $(shell pkg-config --libs gio-2.0 sqlite3)
+SYS_LIBS ?= $(shell pkg-config --libs gio-2.0 json-c sqlite3)
 CFLAGS ?= $(shell pkg-config --cflags gio-2.0 json-c sqlite3)
 CFLAGS += -Ibuild -O2 -Wall -Wextra -Wno-unused-parameter
 LDLIBS = -pthread -lm -ldl

@@ -75,6 +75,18 @@ fn State.view(mut s: State, kind: Viewing, owner: u64, path: str, mut cmds: ui.C
 }
 
 fn State.take(mut s: State, move w: bots.Workspace) {
+    if s.top() is .Some(.EditServer) {
+        if s.form.server_waiting && w.server_notice.starts_with("Resolved executable:") {
+            s.form.server_preview = w.server_notice.clone()
+            s.form.server_waiting = false
+        } else if s.form.server_saving && w.server_revision != s.form.server_revision && w.server_notice.is_empty() {
+            let _ = s.sheets.pop() ?? .EditServer
+            s.focus = s.before.pop() ?? ui.Id.none()
+        } else if !w.server_notice.is_empty() && !w.server_notice.starts_with("Resolved executable:") {
+            s.form.server_waiting = false
+            s.form.server_saving = false
+        }
+    }
     s.w = move w
     s.ready = true
     s.notice = ""
@@ -168,13 +180,13 @@ fn State.show(mut s: State, move sheet: Sheet, mut cmds: ui.Cmds<Msg>) {
         if s.top() is .Some(.Server(at)) {
             let server = s.w.servers[at]
             s.form.name.set(server.name)
-            s.form.about.set(server.command)
+            let command = server.command.clone()
             let lines = ""
             for i in 0..server.args.len() {
                 if i > 0 { lines.push("\n") }
-                lines.push(server.args[i])
+                lines.push(" ${std.json.encode(server.args[i])}")
             }
-            s.form.memory.set(lines)
+            s.form.about.set("$command$lines")
         } else {
             s.form.server_key = ""
             s.form.server_revision = s.w.server_revision
@@ -292,7 +304,7 @@ fn State.agree(mut s: State, mut cmds: ui.Cmds<Msg>) {
                 s.confirm(.Change, mut cmds)
             } else { s.save_settings(mut cmds) }
         }
-        .EditServer => s.server_request("save", mut cmds)
+        .EditServer => s.server_request(if s.form.server_preview.is_empty() { "preview" } else { "save" }, mut cmds)
         .Remember => {
             s.ask(Request { op: "remember", index: s.selected, text: s.form.memory.text.clone(), always: s.form.always })
             s.dismiss(mut cmds)
@@ -375,7 +387,10 @@ fn State.field(mut s: State, field: Field, change: Change) {
             if changed { s.chats[i].typed_at = s.now }
         }
         .Name => s.form.name = move edit
-        .About => s.form.about = move edit
+        .About => {
+            s.form.about = move edit
+            if s.top() is .Some(.EditServer) && changed { s.form.server_preview = "" }
+        }
         .Memory => s.form.memory = move edit
     }
     if changed { s.rearranged = true }

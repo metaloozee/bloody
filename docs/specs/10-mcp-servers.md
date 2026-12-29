@@ -1,6 +1,6 @@
 # 10 · Local MCP servers
 
-Open a bot’s **Settings → MCP servers**. Choose **Add server**, enter a name and the absolute path to an executable, then enter each argument on its own line. A path containing spaces is one argument. Leave off shell quotes. The service checks the path and saves the server disabled. Definitions are shared across bots. [ADR 0007](../adr/0007-provider-managed-mcp.md)
+Open a bot’s **Settings → MCP servers**. Choose **Add server**, paste a local stdio launch command (for example `npx -y @modelcontextprotocol/server-filesystem /home/me/projects`), and optionally name it. Quotes group arguments; the command is parsed without running a shell, so variables, pipes and substitutions do not execute. Choose **Review command** to see the absolute executable resolved on the service’s PATH and the parsed arguments, then **Confirm & save**. A rejected command or name stays in the editor with an inline explanation. The definition is saved disabled and shared across bots. Existing command-plus-arguments clients still work. [ADR 0007](../adr/0007-provider-managed-mcp.md)
 
 ## Test and enable
 

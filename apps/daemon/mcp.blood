@@ -18,6 +18,16 @@ priv fn configure_server(mut w: bots.Workspace, mut runtime: Runtime, c: std.jso
         return ""
     }
     if action == "test" && !key.is_empty() { return test_server(mut w,mut runtime,i,at) }
+    if action == "preview" {
+        let parsed = server_line(val(c,"command"))
+        let .Ok(data) = parsed else {
+            let .Err(reason) = parsed else { return "" }
+            w.server_notice = reason
+            return ""
+        }
+        w.server_notice = server_preview(data)
+        return ""
+    }
     let rpc = ""
     if action == "enable" || action == "disable" {
         if key.is_empty() || w.threads[i].pending_settings { return "" }
@@ -48,17 +58,43 @@ priv fn configure_server(mut w: bots.Workspace, mut runtime: Runtime, c: std.jso
             let name = val(c,"role").trim()
             let command = val(c,"command")
             let lines = val(c,"arguments")
-            w.server_notice = "Use a unique name and an absolute executable path. Keep the definition under 16 KiB."
-            if name.is_empty() || name.len() > 128 || name.contains("\n") || command.contains("\n") || Host.executable(command) == 0 { return "" }
-            if w.servers.any({ s => s.key != key && s.name == name }) { return "" }
+            let preview = val(c,"model")
+            let parsed: Option<ServerLine> = if preview.is_empty() { .None } else {
+                let result = server_line(command)
+                let .Ok(data) = result else {
+                    let .Err(reason) = result else { return "" }
+                    w.server_notice = reason
+                    return ""
+                }
+                if server_preview(data) != preview {
+                    w.server_notice = "The command changed. Review its resolved path again."
+                    return ""
+                }
+                .Some(data.clone())
+            }
+            let path = if parsed is .Some(data) { data.command.clone() } else { command.clone() }
+            w.server_notice = "Use a unique name and an executable command under 16 KiB."
+            if name.len() > 128 || name.contains("\n") || Host.executable(path) == 0 { return "" }
             let args: Vec<str> = []
-            if !lines.is_empty() {
+            if parsed is .Some(data) {
+                for item in data.args { args.push(item.clone()) }
+            } else if !lines.is_empty() {
                 for arg in lines.split("\n") { args.push("$arg") }
+            }
+            if name.is_empty() {
+                let slash = path.rfind("/") ?? 0
+                name = path[slash + 1..path.len()].clone()
+                if name.len() > 128 { name = name[0..128].clone() }
+            }
+            if name.is_empty() { return "" }
+            if w.servers.any({ s => s.key != key && s.name == name }) {
+                w.server_notice = "A server with this name already exists. Choose another name."
+                return ""
             }
             let data = Vec.filled<u8>(16,0)
             Host.server_key(mut data.items.slice_mut(0,16))
             let suffix = std.text.from_utf8_slice(data.view_of()) ?? { return "" }
-            let server = bots.McpServer { key: "ext_$suffix", name: name.clone(), command: command.clone(), args: move args }
+            let server = bots.McpServer { key: "ext_$suffix", name: name.clone(), command: path.clone(), args: move args }
             if std.json.encode(server).len() > 16384 || w.servers.any({ s => s.key == server.key }) { return "" }
             if key.is_empty() {
                 if w.servers.len() >= 32 {
@@ -147,4 +183,26 @@ priv fn server_status(mut w: bots.Workspace, mut runtime: Runtime, i: u64, resul
     }
     fail_discovery(mut w,mut runtime,i,"MCP unavailable · ${bots.joined(missing,", ")}. Check Settings or update the provider CLI before retrying.")
     ""
+}
+
+@derive(std.Json)
+priv struct ServerLine { command: str, args: Vec<str> }
+
+priv fn server_line(line: str) -> Result<ServerLine, str> needs { Host } {
+    let data = Vec.filled<u8>(32768,0)
+    let size = Host.server_command(line,mut data.items.slice_mut(0,data.len()))
+    if size <= 0 {
+        return .Err(match size {
+            -1 => "Enter a local launch command, such as npx -y @modelcontextprotocol/server-filesystem /home/me/projects."
+            -2 => "Check the command's quotes and spaces. Shell substitutions and variables are not evaluated."
+            -3 => "Executable not found or not runnable. Install it or check the service's PATH."
+            _ => "Command is too long."
+        })
+    }
+    let text = std.text.from_utf8_slice(data.view_of()[0..size.to_u64()]) ?? { return .Err("Invalid command encoding.") }
+    .Ok(std.json.Cursor.new(text).decode<ServerLine>() ?? { return .Err("Invalid parsed command.") })
+}
+
+priv fn server_preview(data: ServerLine) -> str {
+    "Resolved executable: ${data.command}\nArguments: ${std.json.encode(data.args)}\nConfirm to save disabled."
 }

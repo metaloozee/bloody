@@ -1,6 +1,7 @@
 namespace daemon
 
 extern service Host {
+    fn server_command(line: [u8], mut output: [u8]) -> i32 = "host_server_command"
     fn executable(path: [u8]) -> i32 = "host_executable"
     fn server_key(mut data: [u8]) = "host_server_key"
     fn save(data: [u8]) -> i32 = "host_save"

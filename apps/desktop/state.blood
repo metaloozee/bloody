@@ -190,6 +190,9 @@ struct Chat {
 struct Form {
     server_key: str = ""
     server_revision: u64 = 0
+    server_preview: str = ""
+    server_waiting: bool = false
+    server_saving: bool = false
     name: Edit = Edit { limit: 48 }
     about: Edit = Edit {}
     memory: Edit = Edit { limit: 2000 }
@@ -548,7 +551,7 @@ fn State.can_agree(s: State) -> bool {
     match s.sheets[s.sheets.len() - 1] {
         .NewBot => !s.form.name.text.trim().is_empty()
         .Settings => s.execution_changed() || s.form.face != s.face_of(s.selected)
-        .EditServer => !s.form.name.text.trim().is_empty() && s.form.about.text.starts_with("/") && !s.form.about.text.contains("\n")
+        .EditServer => !s.form.about.text.trim().is_empty() && !s.form.server_waiting && !s.form.server_saving
         .Remember => !s.form.memory.text.trim().is_empty()
         _ => true
     }

@@ -1295,6 +1295,36 @@ def managed_servers(root, env):
         assert not client.wait("deleted", lambda w: w["server_revision"] == 4).get("servers")
 
 
+def pasted_server_commands(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        for command, expected in (("echo 'unterminated", "quotes"),
+                                  ("missing-bloody-command --version", "not found")):
+            client.command("mcp", "preview", index=0, id=0, command=command)
+            client.wait("invalid command", lambda w: expected in w.get("server_notice", ""))
+            assert not client.last.get("servers", [])
+        marker = root / "must-not-run"
+        launch = f"echo 'two words' '$(touch {marker})' 'a\"b'"
+        client.command("mcp", "preview", index=0, id=0, command=launch)
+        notice = client.wait("resolved command", lambda w: w.get("server_notice", "").startswith("Resolved executable:"))["server_notice"]
+        assert "/echo" in notice and "$(touch" in notice
+        client.command("mcp", "save", index=0, id=0, command=launch + " changed", model=notice)
+        client.wait("changed arguments", lambda w: "changed" in w.get("server_notice", ""))
+        assert not client.last.get("servers", [])
+        client.command("mcp", "save", index=0, id=0, command=launch, model=notice)
+        server = client.wait("pasted command saved", lambda w: len(w.get("servers", [])) == 1)["servers"][0]
+        assert server["name"] == "echo"
+        assert server["command"].startswith("/") and server["command"].endswith("/echo")
+        assert server["args"] == ["two words", f"$(touch {marker})", 'a"b']
+        assert not server["enabled"] and not marker.exists()
+        client.command("mcp", "preview", index=0, id=1, command="/bin/echo ok")
+        new_notice = client.wait("preview absolute", lambda w: w.get("server_notice", "").startswith("Resolved executable:"))["server_notice"]
+        client.command("mcp", "save", index=0, id=1, command="/bin/echo ok", model=new_notice)
+        client.wait("duplicate auto name", lambda w: "name already exists" in w.get("server_notice", ""))
+        assert len(client.last.get("servers", [])) == 1
+
+
 def claude_turns(root, env):
     (root / "claude-account").write_text("claude@example.org")
     with Service(root, env) as service:
@@ -1749,7 +1779,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (managed_servers, isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, unsent_drafts, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, new_bot_preferences, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (pasted_server_commands, managed_servers, isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, unsent_drafts, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, new_bot_preferences, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:

@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
+#include <json-c/json.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -83,6 +84,42 @@ int32_t host_executable(const char *path, size_t n) {
   int ok = g_file_test(name, G_FILE_TEST_IS_REGULAR) && access(name, X_OK) == 0;
   g_free(name);
   return ok;
+}
+
+int32_t host_server_command(const char *line, size_t n, char *out, size_t capacity) {
+  if (!n || memchr(line, 0, n)) return -1;
+  char *input = g_strndup(line, n);
+  char **argv = NULL;
+  int argc = 0;
+  GError *error = NULL;
+  if (!g_shell_parse_argv(input, &argc, &argv, &error)) {
+    g_clear_error(&error);
+    g_free(input);
+    return -2;
+  }
+  g_free(input);
+  char *path = g_find_program_in_path(argv[0]);
+  if (!path || !g_file_test(path, G_FILE_TEST_IS_REGULAR) || access(path, X_OK)) {
+    g_free(path);
+    g_strfreev(argv);
+    return -3;
+  }
+  char *absolute = g_canonicalize_filename(path, NULL);
+  struct json_object *root = json_object_new_object();
+  struct json_object *args = json_object_new_array();
+  json_object_object_add(root, "command", json_object_new_string(absolute));
+  for (int i = 1; i < argc; ++i)
+    json_object_array_add(args, json_object_new_string(argv[i]));
+  json_object_object_add(root, "args", args);
+  const char *json = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
+  size_t len = strlen(json);
+  int32_t result = len < capacity ? (int32_t)len : -4;
+  if (result > 0) memcpy(out, json, len);
+  json_object_put(root);
+  g_free(absolute);
+  g_free(path);
+  g_strfreev(argv);
+  return result;
 }
 
 void host_server_key(char *data, size_t n) {
