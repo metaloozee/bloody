@@ -334,21 +334,16 @@ fn file_in(address: str) -> str {
 fn State.scroll(mut s: State, area: Area, by: f32, glide: bool) {
     let i = area.slot()
     let t = s.tracks[i]
-    let end = most(0.0, t.content - t.view)
-    let from = if t.since > 0 { t.goal } else { t.offset }
-    let to = most(0.0, least(end, from + by))
+    let end = t.end()
+    let to = most(0.0, least(end, t.bound_for() + by))
     s.menu = false
     s.tip = ""
     s.pointed = .None
     if glide && s.desktop_moves {
-        s.tracks[i].start = t.offset
-        s.tracks[i].goal = to
-        s.tracks[i].since = s.now
-    } else {
-        s.tracks[i].offset = to
-        s.tracks[i].since = 0
-    }
-    s.tracks[i].follows = end - to <= 24.0
+        t.head_for(to, s.now)
+    } else { t.rest_at(to) }
+    t.follows = end - to <= (if by < 0.0 { 0.0 } else { 24.0 })
+    s.tracks[i] = t
 }
 
 fn State.field(mut s: State, field: Field, change: Change) {

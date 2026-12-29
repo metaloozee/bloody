@@ -1,7 +1,5 @@
 namespace desktop
 
-const GLIDE: f32 = 150.0
-const CARRIED: f32 = 30.0
 const TIP_WAIT: u64 = 500
 const TALLEST_PICTURE: f32 = 4096.0
 
@@ -34,15 +32,13 @@ fn State.place_track(mut s: State, area: Area, view: f32, content: f32) -> bool 
     let before = t
     t.view = view
     t.content = content
-    let end = most(0.0, content - view)
+    let end = t.end()
     let arrived = content > before.content && before.content > 0.0 && match area {
-        .Talk(side) => s.talks[if side { 1u64 } else { 0u64 }].items.any({ item => item.fresh || (item.arriving && (content - before.content > CARRIED || !item.offers.is_empty())) })
+        .Talk(side) => s.talks[if side { 1u64 } else { 0u64 }].items.any({ item => item.fresh || item.arriving })
         _ => false
     }
     if arrived && t.follows && t.since == 0 && s.desktop_moves && end > t.offset {
-        t.start = t.offset
-        t.goal = end
-        t.since = s.now
+        t.head_for(end, s.now)
     } else if t.since > 0 { t.goal = if t.follows { end } else { least(t.goal, end) } } else if t.follows { t.offset = end } else { t.offset = most(0.0, least(end, t.offset)) }
     s.tracks[i] = t
     t.view != before.view || t.content != before.content || t.offset != before.offset
@@ -53,14 +49,7 @@ fn State.glide(mut s: State) -> bool {
     for i in 0..AREAS {
         let t = s.tracks[i]
         if t.since == 0 { continue }
-        let share = (s.now - t.since).to_f32() / (GLIDE * 1000000.0)
-        if share >= 1.0 {
-            t.offset = t.goal
-            t.since = 0
-        } else {
-            let left = 1.0 - share
-            t.offset = t.start + (t.goal - t.start) * (1.0 - left * left * left * left)
-        }
+        t.advance(s.now)
         s.tracks[i] = t
         moved = true
     }
@@ -106,9 +95,8 @@ fn State.arrange(mut s: State) needs { Host } {
         if changed {
             let c = s.chats[s.index_of(side)]
             let track = s.tracks[Area.Talk(side).slot()]
-            track.offset = c.offset
+            track.rest_at(c.offset)
             track.follows = c.follows
-            track.since = 0
             s.tracks[Area.Talk(side).slot()] = track
         }
     }
@@ -426,4 +414,42 @@ fn State.load_viewer(mut s: State, mut window: ui.Window) needs { ui.WindowHost,
         }
     }
     s.rearranged = true
+}
+
+priv fn scrolled_state() -> State {
+    let s = State {}
+    s.tracks = Vec.filled<Track>(AREAS, Track {})
+    s
+}
+
+priv fn long_track() -> Track { Track { offset: 1000.0, view: 500.0, content: 1500.0, follows: true } }
+
+test "a stream of wheel events keeps moving on every frame and never jumps" {
+    let s = scrolled_state()
+    s.desktop_moves = true
+    let area = Area.Talk(false)
+    s.tracks[area.slot()] = long_track()
+    let last: f32 = 0.0
+    for frame in 1..=60u64 {
+        s.now = frame * 16000000
+        if frame <= 30 { s.scroll(area, -10.0, true) }
+        let before = s.tracks[area.slot()].offset
+        let _ = s.glide()
+        let step = before - s.tracks[area.slot()].offset
+        if frame > 2 && frame <= 30 { assert step > 0.0 }
+        assert step >= 0.0 && std.f32.abs(step - last) < 4.0
+        last = step
+    }
+    assert s.tracks[area.slot()].offset == 700.0 && s.tracks[area.slot()].since == 0
+}
+
+test "the smallest move up leaves the end, and coming near it again stays there" {
+    let s = scrolled_state()
+    let area = Area.Talk(false)
+    s.tracks[area.slot()] = long_track()
+    s.scroll(area, -1.5, false)
+    let _ = s.place_track(area, 500.0, 1500.0)
+    assert s.tracks[area.slot()].offset == 998.5 && !s.tracks[area.slot()].follows
+    s.scroll(area, 0.5, false)
+    assert s.tracks[area.slot()].follows
 }

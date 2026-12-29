@@ -109,7 +109,8 @@ Motion shows where something came from or went. It never delays input: a control
 | A reply is finished | Its suggestions fade in together, 200 ms. The bubble and its blocks don’t repeat their entrance. |
 | Work state, a request for approval or a recovery button appears | It fades in, 200 ms. A request also rises 8 px. |
 | The Appearance menu opens | It fades in, 150 ms. |
-| A wheel notch | The view glides to its new place, 150 ms. Touchpads scroll directly. |
+| The wheel or a touchpad scrolls | The view is pulled to its new place and settles in about 200 ms. More scrolling on the way moves the goal and keeps the speed, so it never stops or starts over. |
+| A reply being written gets longer | The view follows its end in the same way. Scrolling up at all lets go, and coming within 24 px of the end takes hold again. |
 | Hover and press | The fill changes in 160 ms, or 100 ms for a press. An icon shrinks to 90% while pressed. |
 
 - **Curve.** Movement uses `cubic-bezier(0.23, 1, 0.32, 1)`, and the edge of a pane `cubic-bezier(0.32, 0.72, 0, 1)`. Hover uses `ease`.

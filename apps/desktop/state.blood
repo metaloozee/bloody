@@ -164,12 +164,42 @@ enum Errand { Ask(Request), Copy(str), Open(str), Paste(Field), Raise, KeepPrefe
 @derive(Copy, Eq)
 struct Track {
     offset: f32 = 0.0
-    start: f32 = 0.0
+    speed: f32 = 0.0
     goal: f32 = 0.0
     since: u64 = 0
     view: f32 = 0.0
     content: f32 = 0.0
     follows: bool = false
+}
+
+fn Track.end(t: Track) -> f32 { most(0.0, t.content - t.view) }
+
+fn Track.bound_for(t: Track) -> f32 { if t.since > 0 { t.goal } else { t.offset } }
+
+fn Track.head_for(mut t: Track, goal: f32, now: u64) {
+    if t.since == 0 {
+        t.since = now
+        t.speed = 0.0
+    }
+    t.goal = goal
+}
+
+fn Track.rest_at(mut t: Track, offset: f32) {
+    t.offset = offset
+    t.speed = 0.0
+    t.since = 0
+}
+
+fn Track.advance(mut t: Track, now: u64) {
+    if now <= t.since { return }
+    let passed = (now - t.since).to_f32() / 1000000000.0
+    let away = t.offset - t.goal
+    let pull = t.speed + PULL * away
+    let left = std.f32.exp(-PULL * passed)
+    let still = (away + pull * passed) * left
+    t.speed = (pull - PULL * (away + pull * passed)) * left
+    t.since = now
+    if std.f32.abs(still) < 0.25 && std.f32.abs(t.speed) < 20.0 { t.rest_at(t.goal) } else { t.offset = t.goal + still }
 }
 
 fn Track.overflows(t: Track) -> bool { t.view > 0.0 && t.content > t.view + 0.5 }
@@ -322,6 +352,7 @@ const NARROW: f32 = 640.0
 const SIDEBAR: f32 = 240.0
 const COLUMN: f32 = 720.0
 const MARGIN: f32 = 16.0
+const PULL: f32 = 25.0
 const DIVIDER: f32 = 9.0
 const LEAST_PANE: f32 = 400.0
 const WIDEST_PANE: f32 = 752.0
