@@ -1,6 +1,14 @@
 namespace desktop
 
 const DOOR: str = "window.sock"
+const UNOPENED: str = "Couldn’t open the link. Its address is on the clipboard."
+
+fn figure_pairs() -> str {
+    let signs = "0123456789,.$%KMB"
+    let out = ""
+    for i in 0..signs.len() { for j in 0..signs.len() { out.push("${signs[i..i + 1]}${signs[j..j + 1]} ") } }
+    out
+}
 
 fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "Bloody", ui.app.WindowSpec {
@@ -18,6 +26,7 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.focused && s.in_field() { sh.every("blink", std.time.millis(600), .Blink) }
     if s.viewer.kind != .Nothing || !s.sheets.is_empty() { sh.every("minute", std.time.seconds(5), .Minute) }
     if s.chats.any({ c => !c.sending.is_empty() || (c.met && c.edit.text != c.saved) }) { sh.every("settle", std.time.millis(250), .Settle) }
+    if s.copied_until > 0 { sh.at("copied", s.copied_until, .Nothing) }
     if s.tip_due > 0 { sh.at("tip", s.tip_due, .Nothing) }
     if s.moving_imps || s.slides() || s.tracks.any({ t => t.since > 0 }) { sh.frame() }
 }
@@ -221,7 +230,8 @@ fn run() -> u8 needs { ui.WindowHost, Host, std.sys.Env, std.sys.Fs, std.sys.Net
         r.with_window(ui.app.MAIN, { mut window =>
             if shown_scale != s.scale {
                 s.measure(window)
-                s.learn(window, "…’·•—–“”‘₹€£")
+                s.learn(window, "…’·•—–−“”‘₹€£¥")
+                s.learn(window, figure_pairs())
                 s.draw_faces(mut window)
                 news = true
             }
@@ -241,6 +251,11 @@ fn run() -> u8 needs { ui.WindowHost, Host, std.sys.Env, std.sys.Fs, std.sys.Net
                 match errand {
                     .Ask(request) => s.tell(request)
                     .Copy(text) => { let _ = window.clipboard_write(text) }
+                    .Open(address) => if !Host.open(address) {
+                        let _ = window.clipboard_write(address)
+                        s.notice = UNOPENED
+                        changed = true
+                    }
                     .Paste(field) => if window.clipboard_read() is .Some(text) {
                         s.learn(window, text)
                         s.field(field, .Insert(if field == .Name { one_line(text) } else { text.clone() }))
@@ -276,6 +291,11 @@ fn run() -> u8 needs { ui.WindowHost, Host, std.sys.Env, std.sys.Fs, std.sys.Net
             changed = true
         }
         if s.arrange_fields() { changed = true }
+        if s.copied_until > 0 && s.now >= s.copied_until {
+            s.copied = ""
+            s.copied_until = 0
+            changed = true
+        }
         if s.glide() { changed = true }
         let adrift = s.keys && seen.focused.is_none() && !s.focus.is_none() && s.aimed.is_none()
         if s.absorb(seen) { changed = true }

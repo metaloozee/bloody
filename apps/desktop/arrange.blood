@@ -15,7 +15,16 @@ struct Item {
     w: f32 = 0.0
     h: f32 = 0.0
     fresh: bool = false
+    draft: bool = false
+    arriving: bool = false
+    reply: Reply = Reply { parts: [], offers: [] }
+    page: Page = Page {}
+    body: f32 = 0.0
+    offers: Vec<Offered> = []
 }
+
+@derive(Copy)
+struct Offered { x: f32, y: f32, w: f32 }
 
 struct Talk {
     thread: u64 = 18446744073709551615
@@ -47,7 +56,7 @@ fn thread_card(w: bots.Workspace, index: u64, author: u64, open: u64) -> Item {
     let expects = !t.busy && !t.fresh_required && bots.waiting(w, index)
     let detail = if expects { "Waiting for ${awaited(w, index)}" } else if t.busy || !t.approval.is_empty() || !t.status.is_empty() {
         t.status.clone()
-    } else if t.history.len() > 1 || (!t.history.is_empty() && t.history[0].mine) { t.history[t.history.len() - 1].text.clone() } else { "" }
+    } else if t.history.len() > 1 || (!t.history.is_empty() && t.history[0].mine) { bots.gist(t.history[t.history.len() - 1].text) } else { "" }
     Item { shape: .Card { index, urgent: !t.approval.is_empty() || t.fresh_required, open: index == open }, text: t.name.clone(), detail: one_line(detail), face: t.owner, author }
 }
 
@@ -86,8 +95,26 @@ fn talk_items(w: bots.Workspace, index: u64, open: u64) -> Vec<Item> {
             items.push(schedule_card(t.schedules[m.schedule - 1]))
         } else if !m.files.is_empty() { items.push(files_card(m.files)) } else { items.push(Item { shape: .Bubble(m.mine), text: m.text.clone(), author }) }
     }
-    if !t.draft.is_empty() { items.push(Item { shape: .Bubble(false), text: t.draft.clone(), author: t.owner }) }
+    if !t.draft.is_empty() { items.push(Item { shape: .Bubble(false), text: t.draft.clone(), author: t.owner, draft: true }) }
     items
+}
+
+const OFFERS_ABOVE: f32 = 8.0
+
+fn State.place_offers(s: State, offers: Vec<Offer>, room: f32) -> Vec<Offered> {
+    let placed: Vec<Offered> = []
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for offer in offers {
+        let w = least(room, std.f32.ceil(s.ruler.width(offer.label, .Body)) + 25.0)
+        if x > 0.0 && x + w > room {
+            x = 0.0
+            y += CONTROL + 8.0
+        }
+        placed.push(Offered { x, y, w })
+        x += w + 8.0
+    }
+    placed
 }
 
 fn State.arrange_talk(mut s: State, side: bool, width: f32) {
@@ -113,7 +140,24 @@ fn State.arrange_talk(mut s: State, side: bool, width: f32) {
         let inset: f32 = if items[i].author > 0 { FACE + 8.0 } else { 0.0 }
         let kept = same && i < s.talks[slot].items.len() && s.talks[slot].items[i].text == items[i].text && s.talks[slot].items[i].rows.len() > 0
         items[i].fresh = same && i >= s.talks[slot].items.len()
-        if items[i].shape is .Bubble(_) {
+        if items[i].shape is .Bubble(false) {
+            let room = least(LINE_OF_WORDS, width - inset - 48.0 - 24.0)
+            let read = i < s.talks[slot].items.len() && s.talks[slot].items[i].shape is .Bubble(false) && s.talks[slot].items[i].draft == items[i].draft && s.talks[slot].items[i].text == items[i].text
+            items[i].reply = if read { s.talks[slot].items[i].reply.clone() } else { read_reply(items[i].text, !items[i].draft) }
+            items[i].page = if read && same { s.talks[slot].items[i].page.clone() } else { lay_out(s.ruler, items[i].reply.parts, room) }
+            items[i].arriving = same && (items[i].draft || (i < s.talks[slot].items.len() && s.talks[slot].items[i].draft) || (read && s.talks[slot].items[i].arriving))
+            items[i].body = items[i].page.h + 16.0
+            items[i].h = items[i].body
+            items[i].w = std.f32.ceil(items[i].page.w) + 25.0
+            items[i].x = inset
+            items[i].speaks = items[i].author > 0 && (!spoke || turned)
+            if i + 1 == items.len() && !items[i].draft {
+                items[i].offers = s.place_offers(items[i].reply.offers, width - inset)
+                let count = items[i].offers.len()
+                if count > 0 { items[i].h += OFFERS_ABOVE + items[i].offers[count - 1].y + CONTROL }
+            }
+            spoke = true
+        } else if items[i].shape is .Bubble(_) {
             let room = least(LINE_OF_WORDS, width - inset - 48.0 - 24.0)
             items[i].rows = if kept { s.talks[slot].items[i].rows.clone() } else { s.ruler.wrap(items[i].text, room, .Large) }
             items[i].w = std.f32.ceil(widest(items[i].rows)) + 25.0

@@ -5,6 +5,7 @@ const TYPING_PAUSE: u64 = 500
 const TIME_TO_SEE_REQUEST: u64 = 500
 const NOTCH: f32 = 24.0
 const USAGE_AGE: u64 = 60000
+const COPIED_FOR: u64 = 1500
 
 fn State.aim(mut s: State, mut cmds: ui.Cmds<Msg>, id: ui.Id) {
     s.aimed = id
@@ -34,9 +35,15 @@ fn State.open_side(mut s: State, side: u64, mut cmds: ui.Cmds<Msg>) {
     s.aim(mut cmds, entry_id(s.has_side()))
 }
 
+fn State.unpoint(mut s: State) {
+    if s.pointed is .Some(_) { s.tip = "" }
+    s.pointed = .None
+}
+
 fn State.settled(mut s: State) {
     s.menu = false
     s.picked = Picked {}
+    s.unpoint()
     s.rearranged = true
     for side in [false, true] {
         let i: u64 = if side { 1 } else { 0 }
@@ -307,13 +314,21 @@ fn State.compose(mut s: State, index: u64) {
             s.ask(Request { op: "stop", index })
             s.w.threads[index].stopping = true
         }
-    } else if s.can_send(index, side) {
-        let text = s.chats[index].edit.text.clone()
-        s.ask(Request { op: "send", index, text: text.clone() })
-        s.chats[index].sending = text
-        s.chats[index].sent_at = s.now
-        s.chats[index].follows = true
-    }
+    } else if s.can_send(index, side) { s.say_in(index, s.chats[index].edit.text.clone()) }
+}
+
+fn State.say_in(mut s: State, index: u64, text: str) {
+    s.ask(Request { op: "send", index, text: text.clone() })
+    s.chats[index].sending = text.clone()
+    s.chats[index].sent_at = s.now
+    s.chats[index].follows = true
+}
+
+fn file_in(address: str) -> str {
+    let colon = address.rfind(":") ?? { return address.clone() }
+    let bytes: [u8] = address
+    for i in colon + 1..bytes.len { if !is_digit(bytes[i]) { return address.clone() } }
+    address[0..colon].clone()
 }
 
 fn State.scroll(mut s: State, area: Area, by: f32, glide: bool) {
@@ -324,6 +339,7 @@ fn State.scroll(mut s: State, area: Area, by: f32, glide: bool) {
     let to = most(0.0, least(end, from + by))
     s.menu = false
     s.tip = ""
+    s.pointed = .None
     if glide && s.desktop_moves {
         s.tracks[i].start = t.offset
         s.tracks[i].goal = to
@@ -430,6 +446,24 @@ fn State.answer(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Edited { field, change } => s.field(field, change)
         .Copy(text) => s.errands.push(.Copy(text))
+        .CopyCode(text) => {
+            s.copied = text.clone()
+            s.copied_until = s.now + COPIED_FOR * MS
+            s.errands.push(.Copy(text))
+        }
+        .Say { side, text } => {
+            let index = s.index_of(side)
+            if s.can_say(index, side) { s.say_in(index, text) }
+        }
+        .Follow(address) => if address.starts_with("/") { s.view(.Preview, s.shown(), file_in(address), mut cmds) } else { s.errands.push(.Open(address)) }
+        .Point { at, tip, over } => {
+            s.pointed = .Some(at)
+            s.over_text = false
+            s.tip = tip
+            s.tip_at = over
+            s.tip_due = 0
+        }
+        .Unpoint => s.unpoint()
         .Cut(field) => {
             let e = s.edit(field)
             if e.caret != e.from {

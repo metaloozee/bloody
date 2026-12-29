@@ -49,6 +49,11 @@ enum Msg {
     ToggleSidebar
     Edited { field: Field, change: Change }
     Copy(str)
+    CopyCode(str)
+    Say { side: bool, text: str }
+    Follow(str)
+    Point { at: Pointed, tip: str, over: ui.Rect }
+    Unpoint
     Cut(Field)
     Paste(Field)
     Pasted { field: Field, text: str }
@@ -154,7 +159,7 @@ fn Look.toolkit(l: Look) -> ui.PointerCursor {
     }
 }
 
-enum Errand { Ask(Request), Copy(str), Paste(Field), Raise, KeepPreferences, Frame(Control) }
+enum Errand { Ask(Request), Copy(str), Open(str), Paste(Field), Raise, KeepPreferences, Frame(Control) }
 
 @derive(Copy, Eq)
 struct Track {
@@ -200,6 +205,9 @@ struct Live { id: ui.Id, face: u64, size: u64, portrait: imp.Portrait, image: ui
 
 @derive(Copy, Eq)
 struct Picked { area: Area = .Viewer, item: u64 = 0, from: u64 = 0, to: u64 = 0, held: bool = false }
+
+@derive(Copy, Eq)
+struct Pointed { side: bool, item: u64, spot: u64 }
 
 enum Content { Nothing, Text { text: str, rows: Vec<Row>, width: f32 }, Picture { image: ui.ImageId, w: f32, h: f32 }, Note(str) }
 
@@ -271,6 +279,9 @@ struct State {
     pane: f32 = 0.0
     menu: bool = false
     tip: str = ""
+    pointed: Option<Pointed> = .None
+    copied: str = ""
+    copied_until: u64 = 0
     tip_at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     hovered: ui.Id = ui.Id.none()
     hovered_at: u64 = 0
@@ -516,6 +527,8 @@ fn State.edit(s: State, field: Field) -> view Edit from { s } {
 fn State.can_send(s: State, index: u64, side: bool) -> bool {
     s.ready && s.facts(index, side).enabled && s.chats[index].sending.is_empty() && !s.chats[index].edit.text.trim().is_empty()
 }
+
+fn State.can_say(s: State, index: u64, side: bool) -> bool { s.ready && s.facts(index, side).enabled && s.chats[index].sending.is_empty() }
 
 fn mode_name(mode: bots.Permission) -> str {
     match mode {

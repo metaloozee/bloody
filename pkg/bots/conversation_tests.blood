@@ -271,3 +271,7 @@ test "only work the schedule started is named after it" {
     leave_ending(mut t,.Message,"waiting","Codex hit a limit.","")
     assert t.status == "Codex hit a limit."
 }
+
+test "a card or notification gets a reply’s words without its marks or drawings" {
+    assert gist("## Plans\n**Atlas** is cheaper.\n\n```openui\nroot = Stack([])\n```\n\nRun `make`.") == "Plans\nAtlas is cheaper.\nRun make."
+}

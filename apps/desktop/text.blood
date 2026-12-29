@@ -9,7 +9,7 @@ struct Ruler {
     kerns: Vec<f32> = []
 }
 
-const FACES: [Face; 6] = [.Body, .Strong, .Large, .Heading, .Small, .Mono]
+const FACES: [Face; 7] = [.Body, .Strong, .Large, .Heading, .Small, .Mono, .Fine]
 const TAB: f32 = 8.0
 const UNMET: f32 = 1000.0
 const PAIRS: u64 = 16384

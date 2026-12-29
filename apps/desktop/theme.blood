@@ -8,22 +8,23 @@ struct Palette {
     muted: ui.Color
     accent: ui.Color
     on_accent: ui.Color
+    hues: [ui.Color; 5]
 }
 
 fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
 
 fn palette(dark: bool) -> Palette {
     if dark {
-        Palette { ground: rgb(0x19191a), surface: rgb(0x2a2a2b), ink: rgb(0xf3f3f4), muted: rgb(0xa9a9ab), accent: rgb(0xcf1b36), on_accent: rgb(0xf3f3f4) }
+        Palette { ground: rgb(0x19191a), surface: rgb(0x2a2a2b), ink: rgb(0xf3f3f4), muted: rgb(0xa9a9ab), accent: rgb(0xcf1b36), on_accent: rgb(0xf3f3f4), hues: [rgb(0x338ced), rgb(0xe76624), rgb(0x00a888), rgb(0xd28e05), rgb(0x9887ef)] }
     } else {
-        Palette { ground: rgb(0xfdfdfe), surface: rgb(0xededf0), ink: rgb(0x161617), muted: rgb(0x5c5c5f), accent: rgb(0xcf1b36), on_accent: rgb(0xfdfdfe) }
+        Palette { ground: rgb(0xfdfdfe), surface: rgb(0xededf0), ink: rgb(0x161617), muted: rgb(0x5c5c5f), accent: rgb(0xcf1b36), on_accent: rgb(0xfdfdfe), hues: [rgb(0x257de0), rgb(0xf47230), rgb(0x00b894), rgb(0xf2a600), rgb(0x6a4ce2)] }
     }
 }
 
 fn mix(a: ui.Color, b: ui.Color, share: f32) -> ui.Color { ui.Color.mix_srgb(a, b, share) }
 
 @derive(Copy, Eq)
-enum Face { Body, Strong, Large, Heading, Small, Mono }
+enum Face { Body, Strong, Large, Heading, Small, Mono, Fine }
 
 const REGULAR: u8 = 16
 const SEMIBOLD: u8 = 17
@@ -37,13 +38,14 @@ fn Face.slot(t: Face) -> u64 {
         .Heading => 3,
         .Small => 4,
         .Mono => 5,
+        .Fine => 6,
     }
 }
 
 fn Face.size(t: Face) -> f32 {
     match t {
         .Large | .Heading => 16.0,
-        .Small => 12.0,
+        .Small | .Fine => 12.0,
         _ => 14.0,
     }
 }
@@ -59,7 +61,7 @@ fn Face.slant(t: Face) -> u8 {
 fn Face.line(t: Face) -> f32 {
     match t {
         .Large | .Heading => 22.0,
-        .Small => 16.0,
+        .Small | .Fine => 16.0,
         _ => 20.0,
     }
 }

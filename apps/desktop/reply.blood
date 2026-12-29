@@ -1,0 +1,196 @@
+namespace desktop
+
+@derive(Copy, Eq)
+struct Stretch { from: u64, to: u64, strong: bool = false, code: bool = false, struck: bool = false, link: u64 = 0 }
+
+struct Phrase { text: str = "", stretches: Vec<Stretch> = [], links: Vec<str> = [] }
+
+struct Column { title: Phrase, right: bool, cells: Vec<Phrase> }
+
+struct Series { name: str, values: Vec<f64> }
+
+struct Stat { label: str, value: str, detail: str }
+
+@derive(Eq)
+enum Deed { Say(str), Open(str), Copy(str) }
+
+struct Offer { label: str, does: Deed }
+
+enum Part {
+    Paragraph { words: Phrase, marker: str, depth: u64, heading: bool, quoted: bool }
+    Rule
+    Code(str)
+    Unread(str)
+    Table { title: str, columns: Vec<Column> }
+    Stats(Vec<Stat>)
+    Chart { title: str, labels: Vec<str>, series: Vec<Series>, unit: str, line: bool, stacked: bool }
+    Share { title: str, labels: Vec<str>, shares: Vec<f64> }
+    Progress { label: str, share: f64 }
+    Diagram { title: str, source: str }
+    Buttons(Vec<Offer>)
+    Waiting
+    Lost
+}
+
+const HUES: u64 = 5
+const MOST_POINTS: u64 = 200
+const MOST_BARS: u64 = 60
+
+fn phrase(text: str, strong: bool) -> Phrase { Phrase { text: text.clone(), stretches: [Stretch { from: 0, to: text.len(), strong }], links: [] } }
+
+fn openable(address: str) -> bool {
+    let start = std.text.lower(address)
+    start.starts_with("https://") || start.starts_with("http://") || start.starts_with("mailto:") || (start.starts_with("/") && !start.starts_with("//"))
+}
+
+struct Hand { made: Phrase = Phrase {}, strong: u64 = 0, struck: u64 = 0, link: u64 = 0 }
+
+fn Hand.add(mut h: Hand, bytes: [u8], code: bool) {
+    let from = h.made.text.len()
+    h.made.text.push(std.text.from_utf8_lossy(bytes))
+    let to = h.made.text.len()
+    if to > from { h.made.stretches.push(Stretch { from, to, strong: h.strong > 0, code, struck: h.struck > 0, link: h.link }) }
+}
+
+fn Hand.lead(mut h: Hand, address: str) {
+    if !openable(address) { return }
+    h.made.links.push(address.clone())
+    h.link = h.made.links.len()
+}
+
+fn Hand.take_in(mut h: Hand, piece: md.Inline) {
+    match piece {
+        .Text { text } => h.add(text, false)
+        .Code { text } => h.add(text, true)
+        .Html { text } => if std.text.lower(std.text.from_utf8_lossy(text)).starts_with("<br") { h.add("\n", false) } else { h.add(text, false) }
+        .Autolink { kind, text, .. } => {
+            let address = std.text.from_utf8_lossy(text)
+            h.lead(if kind is .Email { "mailto:${address}" } else if address.contains("://") || address.starts_with("mailto:") { address } else { "https://${address}" })
+            h.add(text, false)
+            h.link = 0
+        }
+        .Open { tag } => if tag is .Strong { h.strong += 1 } else if tag is .Del { h.struck += 1 }
+        .Close { tag } => if tag is .Strong { h.strong -= 1 } else if tag is .Del { h.struck -= 1 }
+        .Link { dest, .. } => h.lead(std.text.from_utf8_lossy(dest))
+        .Image { dest, .. } => h.lead(std.text.from_utf8_lossy(dest))
+        .EndLink | .EndImage => h.link = 0
+        .Break { kind } => h.add(if kind is .Hard { "\n" } else { " " }, false)
+    }
+}
+
+fn read_phrase(mut inlines: md.Inlines, source: [u8], cell: bool) -> Phrase {
+    let hand = Hand {}
+    if cell { inlines.parse_cell(source) { piece => hand.take_in(piece) } } else { inlines.parse(source) { piece => hand.take_in(piece) } }
+    hand.made
+}
+
+fn read_table(batch: md.Batch, source: [u8], layout: md.TableLayout, mut inlines: md.Inlines) -> Part {
+    let columns: Vec<Column> = []
+    for i in layout.start..layout.end {
+        let c = batch.columns[i]
+        columns.push(Column { title: read_phrase(mut inlines, c.cell.slice(source), true), right: c.align is .Right, cells: [] })
+    }
+    let at = layout.body
+    while at < source.len {
+        let end = at
+        while end < source.len && source[end] != '\n' { end += 1 }
+        let cells: Vec<md.Span> = []
+        let row = source[at..end]
+        md.split_table_row(row, mut cells)
+        if !cells.is_empty() {
+            for i in 0..columns.len() { columns[i].cells.push(if i < cells.len() { read_phrase(mut inlines, cells[i].slice(row), true) } else { Phrase {} }) }
+        }
+        at = end + 1
+    }
+    .Table { title: "", columns }
+}
+
+struct Outline { parts: Vec<Part> = [], counts: Vec<u64> = [], quotes: u64 = 0, marker: str = "" }
+
+fn Outline.say(mut o: Outline, words: Phrase, heading: bool) {
+    o.parts.push(.Paragraph { words: words.clone(), marker: o.marker.clone(), depth: o.counts.len(), heading, quoted: o.quotes > 0 })
+    o.marker = ""
+}
+
+fn Outline.take_in(mut o: Outline, batch: md.Batch, mut inlines: md.Inlines) {
+    for event in batch.events {
+        match event {
+            .Quote { count } => o.quotes += count
+            .EndQuote { count } => o.quotes -= std.num.min(count, o.quotes)
+            .EndList { count, .. } => o.counts.truncate(o.counts.len() - std.num.min(count, o.counts.len()))
+            .Item { kind, position, task } => {
+                if position is .First { .. } { o.counts.push(if kind is .Ordered { start } { start } else { 0 }) } else if !o.counts.is_empty() { o.counts[o.counts.len() - 1] += 1 }
+                let n = if o.counts.is_empty() { 0 } else { o.counts[o.counts.len() - 1] }
+                o.marker = match task {
+                    .Checked => "[x]"
+                    .Unchecked => "[ ]"
+                    .None => if kind is .Ordered { .. } { "${n}." } else { "•" }
+                }
+            }
+            .EndItem => o.marker = ""
+            .Heading { text, .. } => {
+                let words = read_phrase(mut inlines, text.slice(batch.text), false)
+                o.say(words, true)
+            }
+            .Para { text, .. } => {
+                let words = read_phrase(mut inlines, text.slice(batch.text), false)
+                o.say(words, false)
+            }
+            .Rule => o.parts.push(.Rule)
+            .Code { info, text } => {
+                let kind = std.text.from_utf8_lossy(info.slice(batch.text)).trim().clone()
+                let source = std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().clone()
+                o.parts.push(if kind == "openui" { .Unread(source) } else if kind == "mermaid" { .Diagram { title: "", source } } else { .Code(source) })
+            }
+            .Raw { text } => o.say(phrase(std.text.from_utf8_lossy(text.slice(batch.text)).trim(), false), false)
+            .Table { text, layout } => {
+                let table = read_table(batch, text.slice(batch.text), layout, mut inlines)
+                o.parts.push(move table)
+            }
+        }
+    }
+}
+
+fn read_markdown(source: str) -> Vec<Part> {
+    let outline = Outline {}
+    md.parse_events(source, .Gfm, { batch, mut inlines => outline.take_in(batch, mut inlines) })
+    outline.parts
+}
+
+fn times(text: str, mark: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.split(mark) { n += 1 }
+    n - 1
+}
+
+fn closed_up(draft: str) -> str {
+    let fences: u64 = 0
+    let last = ""
+    for line in draft.lines() {
+        if line.trim().starts_with("```") { fences += 1 }
+        last = if line.trim().is_empty() { "" } else { "${last}\n${line}" }
+    }
+    let out = draft.trim_end().clone()
+    if fences % 2 == 1 { return out }
+    for mark in ["`", "**"] {
+        if times(last, mark) % 2 == 0 { continue }
+        if out.ends_with(mark) { out = out[0..out.len() - mark.len()].trim_end().clone() } else { out.push(mark) }
+    }
+    out
+}
+
+struct Reply { parts: Vec<Part>, offers: Vec<Offer> }
+
+fn read_reply(source: str, done: bool) -> Reply {
+    let reply = Reply { parts: [], offers: [] }
+    let found = read_markdown(if done { source } else { closed_up(source) })
+    for i in 0..found.len() {
+        if found[i] is .Unread(program) {
+            let ended = done || i + 1 < found.len()
+            for part in read_program(program, ended).parts(ended) {
+                if part is .Buttons(offers) { for offer in offers { reply.offers.push(offer.clone()) } } else if !(part is .Waiting && reply.parts.any({ p => p is .Waiting })) && !(part is .Lost && reply.parts.any({ p => p is .Lost })) { reply.parts.push(part.clone()) }
+            }
+        } else { reply.parts.push(found[i].clone()) }
+    }
+    reply
+}

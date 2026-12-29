@@ -161,6 +161,11 @@ int bloody_font(uint64_t which) {
   return fd;
 }
 
+bool bloody_open(const unsigned char *address, size_t size) {
+  g_autofree char *uri = g_strndup((const char *)address, size);
+  return g_app_info_launch_default_for_uri(uri, NULL, NULL);
+}
+
 size_t bloody_font_for(uint32_t character, unsigned char *path, size_t room) {
   FcCharSet *wanted = FcCharSetCreate();
   FcPattern *pattern = FcPatternCreate();

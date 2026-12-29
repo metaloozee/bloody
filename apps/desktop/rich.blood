@@ -1,0 +1,140 @@
+namespace desktop
+
+fn Palette.paint(c: Palette, p: Paint) -> ui.Color {
+    match p {
+        .Ink => c.ink
+        .Muted => c.muted
+        .Ground => c.ground
+        .Surface => c.surface
+        .Faint => mix(c.surface, c.ink, 0.16)
+        .Hue(i) => c.hues[i % HUES]
+        .Track => mix(c.surface, c.hues[0], 0.24)
+    }
+}
+
+fn reply(mut v: ui.View<Msg>, s: State, area: Area, i: u64, item: Item) {
+    let look = v.style(ui.Style { bg: .Some(s.colors.surface), radius: ROUNDER, fade_enter: item.fresh && s.desktop_moves })
+    v.col("reply", ui.Box { w: .Hug, h: pt(item.h), gap: OFFERS_ABOVE }) { mut v =>
+        v.row("line", ui.Box { w: .Hug, h: pt(item.body), gap: 8.0 }) { mut v =>
+            if item.author > 0 {
+                if item.speaks { portrait(mut v, s, area.id().child("face").index(i), s.face_of(item.author - 1), 32) } else { v.spacer("under", pt(FACE), pt(FACE)) }
+            }
+            v.row("bubble", ui.Box { w: pt(item.w), h: .Fill, pad: ui.Insets.xy(12.0, 8.0), style: look }) { mut v => page(mut v, s, area, i, item) }
+        }
+        if !item.offers.is_empty() { offers(mut v, s, area == .Talk(true), item) }
+    }
+}
+
+fn offers(mut v: ui.View<Msg>, s: State, side: bool, item: Item) {
+    let index = s.index_of(side)
+    let live = s.can_say(index, side)
+    let look = v.style(ui.Style { fade_enter: item.arriving && s.desktop_moves })
+    let left = if item.author > 0 { FACE + 8.0 } else { 0.0 }
+    v.stack("offers", ui.Box { w: .Hug, h: .Hug, style: look }) { mut v =>
+        for j in 0..item.offers.len() {
+            let at = item.offers[j]
+            let offer = item.reply.offers[j]
+            let label = s.ruler.elide(offer.label, at.w - 24.0, .Body)
+            v.col_at("at", j, ui.Box { w: .Hug, h: .Hug, pad: insets(left + at.x, at.y, 0.0, 0.0) }) { mut v =>
+                match offer.does {
+                    .Say(text) => {
+                        let sent = s.chats[index].sending == text
+                        button(mut v, s, "offer", label, if sent { .Chosen } else { .Card }, live, .Say { side, text: text.clone() })
+                    }
+                    .Open(address) => button(mut v, s, "offer", label, .Card, true, .Follow(address.clone()))
+                    .Copy(text) => button(mut v, s, "offer", label, .Card, true, .Copy(text.clone()))
+                }
+            }
+        }
+    }
+}
+
+fn page(mut v: ui.View<Msg>, s: State, area: Area, i: u64, item: Item) {
+    let p = item.page
+    let track = s.tracks[area.slot()]
+    let above = track.offset - item.y - 408.0
+    let below = track.offset + track.view - item.y + 400.0
+    v.stack("page", ui.Box { w: pt(p.w), h: pt(p.h) }) { mut v =>
+        for k in 0..p.cuts.len() {
+            let cut = p.cuts[k]
+            if cut.y + cut.h < above || cut.y > below { continue }
+            let look = v.style(ui.Style { fade_enter: cut.rich && item.arriving && s.desktop_moves })
+            v.stack_at(cut.kind(), k, ui.Box { w: .Fill, h: .Fill, style: look }) { mut v => piece(mut v, s, area, i, p, k, above, below) }
+        }
+        if s.pointed is .Some(at) { if area == .Talk(at.side) && at.item == i && at.spot < p.spots.len() { crosshair(mut v, s, p.spots[at.spot]) } }
+    }
+}
+
+fn piece(mut v: ui.View<Msg>, s: State, area: Area, i: u64, p: Page, k: u64, above: f32, below: f32) {
+    let c = s.colors
+    let (from, to) = s.picked_in(area, i)
+    let cut = p.cuts[k]
+    let last = k + 1 == p.cuts.len()
+    for j in cut.figures..(if last { p.figures.len() } else { p.cuts[k + 1].figures }) {
+        match p.figures[j] {
+            .Fill { x, y, w, h, radius, paint, starts, ends } => {
+                let left = if starts { radius } else { 0.0 }
+                let right = if ends { radius } else { 0.0 }
+                let fill = v.style(ui.Style { bg: .Some(c.paint(paint)), radius, radii: if starts && ends { .None } else { .Some(ui.CornerRadii { tl: left, tr: right, br: right, bl: left }) } })
+                v.col_at("fill", j, ui.Box { w: .Hug, h: .Hug, pad: insets(x, y, 0.0, 0.0) }) { mut v => v.rect("it", ui.Box { w: pt(w), h: pt(h), style: fill }) }
+            }
+            .Drawing { x, y, w, h, curves, wedges } => v.col_at("drawing", j, ui.Box { w: .Hug, h: .Hug, pad: insets(x, y, 0.0, 0.0) }) { mut v =>
+                v.canvas_static("it", ui.Size { w, h }, { mut ctx => draw_on(mut ctx, c, curves, wedges) })
+            }
+        }
+    }
+    for j in cut.presses..(if last { p.presses.len() } else { p.cuts[k + 1].presses }) {
+        let press = p.presses[j]
+        if press.y + press.h < above || press.y > below { continue }
+        v.col_at("press", j, ui.Box { w: .Hug, h: .Hug, pad: insets(press.x, press.y, 0.0, 0.0) }) { mut v => pressable(mut v, s, press) }
+    }
+    for j in cut.words..(if last { p.words.len() } else { p.cuts[k + 1].words }) {
+        let w = p.words[j]
+        if w.y + 24.0 < above || w.y > below { continue }
+        v.col_at("word", j, ui.Box { w: .Hug, h: .Hug, pad: insets(w.x, w.y, 0.0, 0.0) }) { mut v =>
+            paragraph(mut v, "it", p.text, [Row { from: w.from, to: w.to, width: w.w }], 0, 1, w.face, c.paint(w.paint), from, to, c.ground, c.ink)
+        }
+    }
+}
+
+fn pressable(mut v: ui.View<Msg>, s: State, press: Press) {
+    let opens = press.does is .Open(_)
+    let id = v.scope_id().child("it")
+    let copies = press.does is .Copy(_)
+    let look = v.style(s.skin(id, if copies { .Plain } else { .Raised }, true))
+    let under = v.style(ui.Style { bg: .Some(s.colors.ink) })
+    v.row("it", ui.Box { w: pt(press.w), h: pt(press.h), align: if opens { .End } else { .Center }, justify: .Center, pad: if opens { insets(0.0, 0.0, 0.0, 2.0) } else { ui.Insets.all(0.0) }, style: look }) { mut v =>
+        if opens { v.rect("under", ui.Box { w: pt(press.w), h: pt(1.0), style: under }) }
+        if press.does is .Copy(text) { say(mut v, "words", if s.copied == text { COPIED } else { "Copy" }, .Body, s.colors.muted) }
+    }
+    match press.does {
+        .Copy(text) => v.on_click(.CopyCode(text.clone()))
+        .Open(address) => v.on_click(.Follow(address.clone()))
+        .Say(_) => {}
+    }
+}
+
+fn crosshair(mut v: ui.View<Msg>, s: State, spot: Spot) {
+    if spot.dots.is_empty() { return }
+    let c = s.colors
+    let rule = v.style(ui.Style { bg: .Some(c.muted) })
+    v.col("rule", ui.Box { w: .Hug, h: .Hug, pad: insets(spot.rule, spot.y, 0.0, 0.0) }) { mut v => v.rect("it", ui.Box { w: pt(1.0), h: pt(spot.h), style: rule }) }
+    for j in 0..spot.dots.len() {
+        let dot = v.style(ui.Style { bg: .Some(c.hues[j % HUES]), radius: 5.0, border_w: 1.0, border: .Some(c.surface) })
+        v.col_at("dot", j, ui.Box { w: .Hug, h: .Hug, pad: insets(spot.rule - 4.5, spot.dots[j] - 5.0, 0.0, 0.0) }) { mut v => v.rect("it", ui.Box { w: pt(10.0), h: pt(10.0), style: dot }) }
+    }
+}
+
+fn draw_on(mut ctx: ui.canvas.Ctx, c: Palette, curves: Vec<Curve>, wedges: Vec<Wedge>) {
+    for w in wedges { ctx.tri_solid(drawn(w.a), drawn(w.b), drawn(w.c), c.paint(w.paint), w.sharp) }
+    for k in curves {
+        let st = ui.canvas.StrokeStyle { width: k.width, ink: c.paint(k.paint), dash_period: k.period, dash_duty: if k.period > 0.0 { k.duty } else { 1.0 } }
+        match k.kind {
+            .Line => ctx.line(drawn(k.a), drawn(k.b), st)
+            .QuadBezier => ctx.quad_bezier(drawn(k.a), drawn(k.bend), drawn(k.b), st)
+            .Arc => ctx.arc(drawn(k.a), k.b.x, k.bend.x, k.bend.y, st)
+        }
+    }
+}
+
+fn drawn(p: mermaid.Pt) -> ui.canvas.Pt { ui.canvas.Pt { x: p.x, y: p.y } }

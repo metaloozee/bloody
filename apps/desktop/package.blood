@@ -7,6 +7,9 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "svg", source: .Blood }
         Dep { name: "image", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["bloody_*"]

@@ -44,11 +44,22 @@ Beside a conversation, the sidebar is halfway between `ground` and `surface`, wi
 
 Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows.
 
+Charts have five more colors, always in this order, so the first series is blue in every chart. They mark data and nothing else. None is red, which belongs to the user’s messages and to failures.
+
+| | 1 | 2 | 3 | 4 | 5 |
+| --- | --- | --- | --- | --- | --- |
+| Light | `#257de0` | `#f47230` | `#00b894` | `#f2a600` | `#6a4ce2` |
+| Dark | `#338ced` | `#e76624` | `#00a888` | `#d28e05` | `#9887ef` |
+
+Words and numbers in a chart are `ink` or `muted`, never the color of a series.
+
 ## Components
 
 Draw a fill or an outline only around a message, output or something the user can act on. Say state in words, once. Use an icon only in the places listed under **Icons**.
 
 - **Message.** A bubble. The user’s are `accent`, at the right. A bot’s are `surface`, at the left.
+- **Reply.** A bot’s message shows Markdown and blocks drawn from OpenUI Lang: tables, figures, bar and line charts, shares, progress and diagrams. They sit in the bubble without frames of their own, and a bubble that has one is as wide as a message can be. Only code has a fill, `ground`, with **Copy** in its corner, which reads **Copied** for 1.5 seconds. A chart gives its values as words too, and one that can’t be drawn truthfully, such as one with more than five series, becomes a table. A line that can’t be read costs only its own block, which says so. All of the text can be selected and copied.
+- **Suggestions.** Outlined buttons under the bubble with what the user may want to say next. They belong to the latest reply and appear once it is finished. A click sends the button’s message. Its button stays filled and the others turn `muted` until the message appears, and then all of them go. A tooltip shows the message when it says more than the button.
 - **Button.** The main action is filled. The others are words alone, with a fill on hover, a stronger one while pressed and the ring on focus.
 - **Thread card.** An outlined button with the title and one line of state: what the bot is doing, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card is filled like the open bot’s row.
 - **File card.** One for each turn that changed files, above the reply. It shows the file’s name, or the number of files and their names. Several files open a sheet to choose from.
@@ -78,7 +89,7 @@ Draw a fill or an outline only around a message, output or something the user ca
 
 | Over | Cursor |
 | --- | --- |
-| A button, card, radio button, check box or menu row that can be used | Hand |
+| A button, card, link, radio button, check box or menu row that can be used | Hand |
 | A text field, all the way to its edges, or a message whose text can be selected | Text |
 | The line between the conversation and the right pane | Resize |
 | Anything else, controls that can’t be used now included | Arrow |
@@ -94,13 +105,15 @@ Motion shows where something came from or went. It never delays input: a control
 | One right pane replaces another | They crossfade in place. The old one is gone in 150 ms. |
 | A step in Activity opens | Its output fades in, 200 ms. |
 | A message arrives | It fades in while the list above is carried up, 200 ms. |
+| A block of a reply is complete while the reply is still being written | The block alone fades in, 200 ms. Until then one … stands in its place, in a bubble that already has its full width. |
+| A reply is finished | Its suggestions fade in together, 200 ms. The bubble and its blocks don’t repeat their entrance. |
 | Work state, a request for approval or a recovery button appears | It fades in, 200 ms. A request also rises 8 px. |
 | The Appearance menu opens | It fades in, 150 ms. |
 | A wheel notch | The view glides to its new place, 150 ms. Touchpads scroll directly. |
 | Hover and press | The fill changes in 160 ms, or 100 ms for a press. An icon shrinks to 90% while pressed. |
 
 - **Curve.** Movement uses `cubic-bezier(0.23, 1, 0.32, 1)`, and the edge of a pane `cubic-bezier(0.32, 0.72, 0, 1)`. Hover uses `ease`.
-- **None.** Switching bots, sheets, panes and menus opened or closed from the keyboard, resizing, minimizing and maximizing the window, changing words and counts, the rows inside a sheet and the steps in Activity when it opens.
+- **None.** Switching bots, sheets, panes and menus opened or closed from the keyboard, resizing, minimizing and maximizing the window, changing words and counts, a chart’s tooltip and the line that follows the pointer, suggestions that go away, the rows inside a sheet and the steps in Activity when it opens.
 - **Reduced motion.** With the desktop’s animations off, every change is immediate.
 
 ## Keyboard

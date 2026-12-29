@@ -57,7 +57,7 @@ priv fn tell_news(w: bots.Workspace, runtime: Runtime, seen: Vec<Before>) needs 
             if t.state != "completed" {
                 if t.status.is_empty() { tell(w,runtime,i,title,t.state) } else { tell(w,runtime,i,title,t.status) }
             } else if !t.wake && !bots.waiting(w,i) && !t.history.is_empty() {
-                tell(w,runtime,i,title,t.history[t.history.len() - 1].text)
+                tell(w,runtime,i,title,bots.gist(t.history[t.history.len() - 1].text))
             }
         }
     }

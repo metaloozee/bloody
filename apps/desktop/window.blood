@@ -1,7 +1,8 @@
 namespace desktop
 
-const TIP_WAIT: u64 = 500
 const GLIDE: f32 = 150.0
+const CARRIED: f32 = 30.0
+const TIP_WAIT: u64 = 500
 const TALLEST_PICTURE: f32 = 4096.0
 
 struct Seen {
@@ -35,7 +36,7 @@ fn State.place_track(mut s: State, area: Area, view: f32, content: f32) -> bool 
     t.content = content
     let end = most(0.0, content - view)
     let arrived = content > before.content && before.content > 0.0 && match area {
-        .Talk(side) => s.talks[if side { 1u64 } else { 0u64 }].items.any({ item => item.fresh })
+        .Talk(side) => s.talks[if side { 1u64 } else { 0u64 }].items.any({ item => item.fresh || (item.arriving && (content - before.content > CARRIED || !item.offers.is_empty())) })
         _ => false
     }
     if arrived && t.follows && t.since == 0 && s.desktop_moves && end > t.offset {
@@ -202,6 +203,32 @@ fn State.arrange_fields(mut s: State) -> bool {
     changed
 }
 
+fn State.address_of(s: State, id: ui.Id) -> str {
+    for side in [false, true] {
+        let t = s.talks[if side { 1u64 } else { 0u64 }]
+        for i in 0..t.items.len() {
+            let item = t.items[i]
+            let at = Area.Talk(side).id().child("view").child("all").child("item").index(i).child("reply")
+            for j in 0..item.offers.len() {
+                if at.child("offers").child("at").index(j).child("offer") != id { continue }
+                let label = item.reply.offers[j].label
+                return match item.reply.offers[j].does {
+                    .Say(text) | .Open(text) | .Copy(text) => if text == label || text == "${label}." { "" } else { one_line(text) }
+                }
+            }
+            let sheet = at.child("line").child("bubble").child("page")
+            for k in 0..item.page.cuts.len() {
+                let cut = item.page.cuts[k]
+                let end = if k + 1 < item.page.cuts.len() { item.page.cuts[k + 1].presses } else { item.page.presses.len() }
+                for j in cut.presses..end {
+                    if item.page.presses[j].does is .Open(address) && sheet.child(cut.kind()).index(k).child("press").index(j).child("it") == id { return address.clone() }
+                }
+            }
+        }
+    }
+    ""
+}
+
 fn State.tip_for(s: State, id: ui.Id) -> str {
     let named: [(str, str); 10] = [
         ("app/panes/main/header/tools/activity", "Activity"),
@@ -240,6 +267,8 @@ fn State.tip_for(s: State, id: ui.Id) -> str {
     for face in 1..=imp.COUNT {
         if place("app/sheet/middle/card/imps").child("row").index((face - 1) / IMPS_IN_ROW).child("imp").index(face) == id { return imp.NAMES[face - 1].clone() }
     }
+    let promised = s.address_of(id)
+    if !promised.is_empty() { return s.ruler.elide(promised, least(480.0, s.width - 32.0), .Body) }
     for i in 0..s.marks.len() {
         if s.marks[i].entry is .Step { timed: true, at, .. } {
             if place("app/panes/aux/viewer/activity/view/all").child("mark").index(i).child("at").child("step").child("button") == id { return s.exact.lookup(at) ?? "" }
@@ -278,8 +307,10 @@ fn State.absorb(mut s: State, seen: Seen) -> bool {
     if seen.hovered != s.hovered || !seen.pressed.is_none() {
         s.hovered = seen.hovered
         s.hovered_at = s.now
-        if !s.tip.is_empty() { changed = true }
-        s.tip = ""
+        if s.pointed.is_none() || !seen.pressed.is_none() {
+            if !s.tip.is_empty() { changed = true }
+            s.tip = ""
+        }
         s.tip_due = if seen.pressed.is_none() && !s.tip_for(s.hovered).is_empty() { s.now + TIP_WAIT * MS } else { 0 }
     }
     if s.tip_due > 0 && s.now >= s.tip_due {
@@ -298,7 +329,7 @@ fn State.look(s: State) -> Look {
     if s.held == .Divider { return .Columns }
     if s.edge.code() > 0 { return s.edge.look() }
     if s.hovered == divider { return .Columns }
-    if s.over_text || s.picked.held || s.hovered == entry_id(false) || s.hovered == entry_id(true) { return .Words }
+    if (s.over_text && ALL_AREAS.any({ area => area.id() == s.hovered })) || s.picked.held || s.hovered == entry_id(false) || s.hovered == entry_id(true) { return .Words }
     for path in ["app/sheet/middle/card/who/field/name", "app/sheet/middle/card/role/about", "app/sheet/middle/card/memory"] {
         if s.hovered == place(path) { return .Words }
     }

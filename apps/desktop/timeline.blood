@@ -96,11 +96,7 @@ priv fn step_line(s: bots.Step) -> Line {
 }
 
 priv fn first_words(reply: str) -> str {
-    for line in reply.lines() {
-        let words = line.replace("**","").replace("`","").trim().clone()
-        while words.starts_with("#") { words = words[1..words.len()].trim().clone() }
-        if !words.is_empty() { return words }
-    }
+    for line in bots.gist(reply).lines() { return line.clone() }
     ""
 }
 

@@ -1,0 +1,422 @@
+namespace desktop
+
+enum Term { Words(str), Number(f64), Flag(bool), Blank, Name(str), List(Vec<Term>), Call { name: str, args: Vec<Term> } }
+
+struct Reader { src: str, at: u64 = 0 }
+
+struct Program { names: Map<str, Term> }
+
+const DEEPEST: u64 = 24
+const MOST_TERMS: u64 = 6000
+const MOST_LINES: u64 = 2000
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn Reader.peek(r: Reader) -> u8 {
+    let bytes: [u8] = r.src
+    if r.at < bytes.len { bytes[r.at] } else { 0 }
+}
+
+fn Reader.skip(mut r: Reader) {
+    while r.peek() == ' ' || r.peek() == '\t' || r.peek() == '\n' || r.peek() == '\r' { r.at += 1 }
+}
+
+fn Reader.word(mut r: Reader) -> str {
+    let from = r.at
+    while is_letter(r.peek()) || is_digit(r.peek()) { r.at += 1 }
+    r.src[from..r.at].clone()
+}
+
+fn Reader.escaped(mut r: Reader) -> Option<str> {
+    let c = r.peek()
+    r.at += 1
+    match c {
+        'n' => .Some("\n")
+        't' => .Some("\t")
+        'r' => .Some("")
+        '"' => .Some("\"")
+        '\\' => .Some("\\")
+        '/' => .Some("/")
+        'u' => {
+            let code: u32 = 0
+            for _ in 0..4u64 {
+                let d = r.peek()
+                let low = d | 32
+                let part: u32 = if is_digit(d) { (d - '0').to_u32() } else if low >= 'a' && low <= 'f' { (low - 'a').to_u32() + 10 } else { return .None }
+                code = code * 16 + part
+                r.at += 1
+            }
+            if code < 32 || (code >= 0xd800 && code <= 0xdfff) { .Some("") } else { .Some(std.text.from_scalar(code)) }
+        }
+        _ => .None
+    }
+}
+
+fn Reader.quoted(mut r: Reader) -> Option<Term> {
+    r.at += 1
+    let out = ""
+    let from = r.at
+    while r.at < r.src.len() {
+        let c = r.peek()
+        if c == '"' {
+            out.push(r.src[from..r.at])
+            r.at += 1
+            return .Some(.Words(out))
+        }
+        if c == '\\' {
+            out.push(r.src[from..r.at])
+            r.at += 1
+            let .Some(piece) = r.escaped() else { return .None }
+            out.push(piece)
+            from = r.at
+        } else { r.at += 1 }
+    }
+    .None
+}
+
+fn Reader.number(mut r: Reader) -> Option<Term> {
+    let from = r.at
+    if r.peek() == '-' { r.at += 1 }
+    while is_digit(r.peek()) || r.peek() == '.' || r.peek() == 'e' || r.peek() == 'E' { r.at += 1 }
+    let n = std.num.parse_f64(r.src[from..r.at]) ?? { return .None }
+    if n.abs() < 1.0e15 { .Some(.Number(n)) } else { .None }
+}
+
+fn Reader.until(mut r: Reader, end: u8, depth: u64) -> Option<Vec<Term>> {
+    let items: Vec<Term> = []
+    r.at += 1
+    r.skip()
+    while r.peek() != end {
+        let .Some(item) = r.term(depth + 1) else { return .None }
+        items.push(move item)
+        r.skip()
+        if r.peek() == ',' {
+            r.at += 1
+            r.skip()
+        } else if r.peek() != end { return .None }
+    }
+    r.at += 1
+    .Some(items)
+}
+
+fn Reader.term(mut r: Reader, depth: u64) -> Option<Term> {
+    r.skip()
+    if depth > DEEPEST { return .None }
+    let c = r.peek()
+    if c == '"' { return r.quoted() }
+    if c == '-' || is_digit(c) { return r.number() }
+    if c == '[' {
+        let .Some(items) = r.until(']', depth) else { return .None }
+        return .Some(.List(items))
+    }
+    let acts = c == '@'
+    if acts { r.at += 1 }
+    if !is_letter(r.peek()) { return .None }
+    let name = r.word()
+    if r.peek() == '(' {
+        let .Some(args) = r.until(')', depth) else { return .None }
+        return .Some(.Call { name: if acts { "@${name}" } else { name }, args })
+    }
+    if acts { return .None }
+    .Some(match name {
+        "true" => .Flag(true)
+        "false" => .Flag(false)
+        "null" => .Blank
+        _ => .Name(name.clone())
+    })
+}
+
+fn names_something(line: str) -> bool {
+    let r = Reader { src: line.clone() }
+    if !is_letter(r.peek()) { return false }
+    let _ = r.word()
+    r.skip()
+    if r.peek() != '=' { return false }
+    r.at += 1
+    r.peek() != '='
+}
+
+fn read_program(source: str, done: bool) -> Program {
+    let program = Program { names: Map.new<str, Term>() }
+    let whole = if done { source.len() } else { source.rfind("\n") ?? 0u64 }
+    let statements: Vec<str> = []
+    for line in source[0..whole].lines() {
+        if statements.len() > MOST_LINES { break }
+        if names_something(line.trim()) { statements.push(line.trim().clone()) } else if !statements.is_empty() {
+            let last = statements.len() - 1
+            statements[last] = "${statements[last]}\n${line}"
+        }
+    }
+    for statement in statements {
+        let r = Reader { src: statement.clone() }
+        let name = r.word()
+        r.skip()
+        r.at += 1
+        let .Some(term) = r.term(0) else { continue }
+        r.skip()
+        if r.at == statement.len() { program.names.insert(name, term) }
+    }
+    program
+}
+
+fn Program.settle(p: Program, term: Term, depth: u64, mut left: u64) -> Option<Term> {
+    if depth > DEEPEST || left == 0 { return .None }
+    left -= 1
+    match term {
+        .Name(name) => {
+            let .Some(meant) = p.names.get_view_str(name) else { return .None }
+            p.settle(meant, depth + 1, mut left)
+        }
+        .List(items) => {
+            let .Some(all) = p.settle_all(items, depth, mut left) else { return .None }
+            .Some(.List(all))
+        }
+        .Call { name, args } => {
+            let .Some(all) = p.settle_all(args, depth, mut left) else { return .None }
+            .Some(.Call { name: name.clone(), args: all })
+        }
+        _ => .Some(term.clone())
+    }
+}
+
+fn Program.settle_all(p: Program, items: Vec<Term>, depth: u64, mut left: u64) -> Option<Vec<Term>> {
+    let out: Vec<Term> = []
+    for item in items {
+        let .Some(settled) = p.settle(item, depth + 1, mut left) else { return .None }
+        out.push(move settled)
+    }
+    .Some(out)
+}
+
+fn Program.parts(p: Program, done: bool) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let left = MOST_TERMS
+    p.walk(.Name("root"), 0, done, mut left, mut out)
+    out
+}
+
+fn Program.walk(p: Program, term: Term, depth: u64, done: bool, mut left: u64, mut out: Vec<Part>) {
+    let missing: Part = if done { .Lost } else { .Waiting }
+    if depth > DEEPEST || left == 0 {
+        out.push(move missing)
+        return
+    }
+    left -= 1
+    match term {
+        .Name(name) => {
+            let .Some(meant) = p.names.get_view_str(name) else {
+                out.push(move missing)
+                return
+            }
+            p.walk(meant, depth + 1, done, mut left, mut out)
+        }
+        .List(items) => for item in items { p.walk(item, depth + 1, done, mut left, mut out) }
+        .Call { name, args } => {
+            if name == "Stack" {
+                if args.len() > 0 { p.walk(args[0], depth + 1, done, mut left, mut out) }
+                return
+            }
+            let .Some(settled) = p.settle(term, depth, mut left) else {
+                out.push(move missing)
+                return
+            }
+            let .Call { args: whole, .. } = settled else { return }
+            if name == "TextContent" && words_at(whole, 0) is .Some(source) {
+                for piece in read_markdown(source) { out.push(piece.clone()) }
+                return
+            }
+            let .Some(part) = component(name, whole) else {
+                out.push(.Lost)
+                return
+            }
+            if part is .Stats(stats) && !out.is_empty() {
+                let last = out.len() - 1
+                if out[last] is .Stats(before) {
+                    let all = before.clone()
+                    for stat in stats { all.push(stat.clone()) }
+                    out[last] = .Stats(all)
+                    return
+                }
+            }
+            out.push(move part)
+        }
+        _ => out.push(.Lost)
+    }
+}
+
+fn figure(n: f64) -> str {
+    let text = std.text.fmt_f64_fixed(n, 2)
+    if text.ends_with(".00") { text[0..text.len() - 3].clone() } else if text.ends_with("0") { text[0..text.len() - 1].clone() } else { text }
+}
+
+fn words_at(args: Vec<Term>, i: u64) -> Option<str> {
+    if i >= args.len() { return .None }
+    match args[i] {
+        .Words(text) => .Some(text.clone())
+        .Number(n) => .Some(figure(n))
+        .Flag(yes) => .Some(if yes { "Yes" } else { "No" })
+        .Blank => .Some("")
+        _ => .None
+    }
+}
+
+fn number_at(args: Vec<Term>, i: u64) -> Option<f64> {
+    if i < args.len() && args[i] is .Number(n) { .Some(n) } else { .None }
+}
+
+fn list_at(args: Vec<Term>, i: u64) -> Option<Vec<Term>> {
+    if i < args.len() && args[i] is .List(items) { .Some(items.clone()) } else { .None }
+}
+
+fn texts_at(args: Vec<Term>, i: u64) -> Option<Vec<str>> {
+    let .Some(items) = list_at(args, i) else { return .None }
+    let out: Vec<str> = []
+    for k in 0..items.len() {
+        let .Some(text) = words_at(items, k) else { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+fn numbers_at(args: Vec<Term>, i: u64) -> Option<Vec<f64>> {
+    let .Some(items) = list_at(args, i) else { return .None }
+    let out: Vec<f64> = []
+    for k in 0..items.len() {
+        let .Some(n) = number_at(items, k) else { return .None }
+        out.push(n)
+    }
+    .Some(out)
+}
+
+fn calls_at(args: Vec<Term>, i: u64, wanted: str) -> Option<Vec<Vec<Term>>> {
+    let .Some(items) = list_at(args, i) else { return .None }
+    let out: Vec<Vec<Term>> = []
+    for item in items {
+        let .Call { name, args: inner } = item else { return .None }
+        if name != wanted { return .None }
+        out.push(inner.clone())
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+fn component(name: str, args: Vec<Term>) -> Option<Part> {
+    match name {
+        "Stat" => {
+            let .Some(label) = words_at(args, 0) else { return .None }
+            let .Some(value) = words_at(args, 1) else { return .None }
+            .Some(.Stats([Stat { label, value, detail: words_at(args, 2) ?? "" }]))
+        }
+        "Table" => table_of(args)
+        "BarChart" | "LineChart" => chart_of(args, name == "LineChart")
+        "Share" => {
+            let .Some(title) = words_at(args, 0) else { return .None }
+            let .Some(labels) = texts_at(args, 1) else { return .None }
+            let .Some(values) = numbers_at(args, 2) else { return .None }
+            share_of(title, labels, values)
+        }
+        "Progress" => {
+            let .Some(label) = words_at(args, 0) else { return .None }
+            let .Some(value) = number_at(args, 1) else { return .None }
+            let end = number_at(args, 2) ?? 100.0
+            if end > 0.0 { .Some(.Progress { label, share: value / end }) } else { .None }
+        }
+        "Diagram" => {
+            let .Some(title) = words_at(args, 0) else { return .None }
+            let .Some(source) = words_at(args, 1) else { return .None }
+            .Some(.Diagram { title, source })
+        }
+        "Buttons" => {
+            let .Some(all) = calls_at(args, 0, "Button") else { return .None }
+            let offers: Vec<Offer> = []
+            for inner in all {
+                let .Some(label) = words_at(inner, 0) else { return .None }
+                let does: Deed = .Say(label.clone())
+                if inner.len() > 1 && !(inner[1] is .Blank) {
+                    let .Call { name: act, args: what } = inner[1] else { return .None }
+                    let .Some(text) = words_at(what, 0) else { return .None }
+                    if act == "@ToAssistant" { does = .Say(text) } else if act == "@OpenUrl" && openable(text) && !text.starts_with("/") { does = .Open(text) } else { return .None }
+                }
+                offers.push(Offer { label: one_line(label), does })
+            }
+            .Some(.Buttons(offers))
+        }
+        _ => .None
+    }
+}
+
+fn table_of(args: Vec<Term>) -> Option<Part> {
+    let .Some(all) = calls_at(args, 0, "Col") else { return .None }
+    let columns: Vec<Column> = []
+    let tall: u64 = 0
+    for inner in all {
+        let .Some(title) = words_at(inner, 0) else { return .None }
+        let .Some(cells) = texts_at(inner, 1) else { return .None }
+        let right = (words_at(inner, 2) ?? "") == "number"
+        let strong = columns.is_empty() && !right
+        if cells.len() > tall { tall = cells.len() }
+        columns.push(Column { title: phrase(title, false), right, cells: cells.map({ cell => phrase(cell, strong) }) })
+    }
+    if columns.any({ c => c.cells.len() != tall }) { return .None }
+    .Some(.Table { title: "", columns })
+}
+
+fn chart_of(args: Vec<Term>, line: bool) -> Option<Part> {
+    let .Some(title) = words_at(args, 0) else { return .None }
+    let .Some(labels) = texts_at(args, 1) else { return .None }
+    let .Some(all) = calls_at(args, 2, "Series") else { return .None }
+    let unit = words_at(args, 3) ?? ""
+    let stacked = (words_at(args, 4) ?? "") == "stacked"
+    let series: Vec<Series> = []
+    for inner in all {
+        let .Some(name) = words_at(inner, 0) else { return .None }
+        let .Some(values) = numbers_at(inner, 1) else { return .None }
+        if values.len() != labels.len() { return .None }
+        series.push(Series { name, values })
+    }
+    if labels.is_empty() { return .None }
+    let fits = series.len() <= HUES && if line { labels.len() > 1 && labels.len() <= MOST_POINTS } else {
+        labels.len() * series.len() <= MOST_BARS && !series.any({ s => s.values.any({ n => n < 0.0 }) })
+    }
+    if fits { .Some(.Chart { title, labels, series, unit, line, stacked: stacked && series.len() > 1 }) } else { .Some(.Table { title, columns: chart_columns(labels, series, unit) }) }
+}
+
+fn chart_columns(labels: Vec<str>, series: Vec<Series>, unit: str) -> Vec<Column> {
+    let columns: Vec<Column> = [Column { title: phrase("", false), right: false, cells: labels.map({ l => phrase(l, true) }) }]
+    for s in series { columns.push(Column { title: phrase(s.name, false), right: true, cells: s.values.map({ n => phrase(amount(n, unit), false) }) }) }
+    columns
+}
+
+fn share_of(title: str, labels: Vec<str>, values: Vec<f64>) -> Option<Part> {
+    if labels.is_empty() || labels.len() != values.len() || values.any({ n => n < 0.0 }) { return .None }
+    let total: f64 = 0.0
+    for n in values { total += n }
+    if total <= 0.0 { return .None }
+    if labels.len() > HUES { return .Some(.Table { title: title.clone(), columns: chart_columns(labels, [Series { name: "Share", values: values.map({ n => n / total * 100.0 }) }], "%") }) }
+    .Some(.Share { title: title.clone(), labels: labels.clone(), shares: values.map({ n => n / total }) })
+}
+
+fn amount(n: f64, unit: str) -> str {
+    let plain_text = figure(n.abs())
+    let dot = plain_text.find(".") ?? plain_text.len()
+    let out = if n < 0.0 { "−" } else { "" }
+    let before = unit == "$" || unit == "₹" || unit == "€" || unit == "£" || unit == "¥"
+    if before { out.push(unit) }
+    for i in 0..dot {
+        if i > 0 && (dot - i) % 3 == 0 { out.push(",") }
+        out.push(plain_text[i..i + 1])
+    }
+    out.push(plain_text[dot..plain_text.len()])
+    if !before && !unit.is_empty() { out.push(if unit == "%" { "%" } else { " ${unit}" }) }
+    out
+}
+
+fn short_amount(n: f64, unit: str) -> str {
+    let size = n.abs()
+    let (by, mark): (f64, str) = if size >= 1.0e9 { (1.0e9, "B") } else if size >= 1.0e6 { (1.0e6, "M") } else if size >= 1.0e4 { (1.0e3, "K") } else { return amount(n, unit) }
+    let digits = std.f64.round(n / by * 10.0) / 10.0
+    let whole = amount(digits, "")
+    let before = unit == "$" || unit == "₹" || unit == "€" || unit == "£" || unit == "¥"
+    if before { if n < 0.0 { "−${unit}${whole[3..whole.len()]}${mark}" } else { "${unit}${whole}${mark}" } } else if unit.is_empty() { "${whole}${mark}" } else if unit == "%" { "${whole}${mark}%" } else { "${whole}${mark} ${unit}" }
+}

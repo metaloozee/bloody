@@ -241,6 +241,7 @@ fn message(mut v: ui.View<Msg>, s: State, area: Area, i: u64, item: Item) {
     let (from, to) = s.picked_in(area, i)
     let c = s.colors
     match item.shape {
+        .Bubble(false) => reply(mut v, s, area, i, item)
         .Bubble(mine) => {
             let look = v.style(ui.Style { bg: .Some(if mine { c.accent } else { c.surface }), radius: ROUNDER, fade_enter: item.fresh && s.desktop_moves })
             v.row("line", ui.Box { w: .Hug, h: pt(item.h), gap: 8.0 }) { mut v =>

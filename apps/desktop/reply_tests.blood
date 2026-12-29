@@ -1,0 +1,123 @@
+namespace desktop
+
+priv fn evenly() -> Ruler {
+    let r = Ruler {}
+    r.learn({ glyphs, _ => glyphs.len().to_f32() * 8.0 })
+    r
+}
+
+priv fn drawn_reply(program: str) -> Reply { read_reply("```openui\n${program}\n```", true) }
+
+priv const PRICES: str = "root = Stack([bars, next])\nnext = Buttons([Button(\"Draft the order\", @ToAssistant(\"Draft it for 12 seats\")), Button(\"Later\")])\nbars = BarChart(\"Cost\", [\"Atlas\", \"Kite\"], [Series(\"Licences\", [3456, 2736])], \"$\")"
+
+test "names may be used before they are given, and suggestions leave the bubble" {
+    let r = drawn_reply(PRICES)
+    assert r.parts.len() == 1 && r.parts[0] is .Chart { line: false, .. }
+    assert r.offers.len() == 2
+    assert r.offers[0].label == "Draft the order" && r.offers[0].does == .Say("Draft it for 12 seats")
+    assert r.offers[1].does == .Say("Later")
+    assert lay_out(evenly(), r.parts, 600.0).text == "Cost\nAtlas\t$3,456\nKite\t$2,736"
+}
+
+test "one bad line costs only its own block and says so" {
+    let r = drawn_reply("root = Stack([a, b, c, d])\na = Stat(\"Spend\", \"$48K\")\nb = Oops(\"x\")\nc = Stat(\"Broken\", \"2\"\nd = Progress(\"Budget\", 86)")
+    assert r.parts.len() == 3
+    assert r.parts[0] is .Stats(_) && r.parts[1] is .Lost && r.parts[2] is .Progress { .. }
+}
+
+test "a program that names itself or grows without end stops" {
+    let r = drawn_reply("root = Stack([root, a])\na = Stat(b, b)\nb = a")
+    assert r.parts.len() == 1 && r.parts[0] is .Lost
+    let wide = "root = Table([Col(\"x\", a0)])\n"
+    for i in 0..20u64 { wide.push("a${i} = [a${i + 1}, a${i + 1}, a${i + 1}, a${i + 1}]\n") }
+    wide.push("a20 = 1")
+    assert drawn_reply(wide).parts[0] is .Lost
+}
+
+test "a streaming reply waits once for what is missing and never shows half a mark" {
+    let whole = "Here:\n\n```openui\n${PRICES}\n```\n\nThat is **all**."
+    let most_waits: u64 = 0
+    for end in 1..=whole.len() {
+        let r = read_reply(whole[0..end], false)
+        let waits: u64 = 0
+        for part in r.parts {
+            if part is .Waiting { waits += 1 }
+            assert !(part is .Lost)
+            if part is .Paragraph { words, .. } { assert !words.text.contains("**") && !words.text.contains("```") }
+        }
+        if waits > most_waits { most_waits = waits }
+        let _ = lay_out(evenly(), r.parts, 300.0)
+    }
+    assert most_waits == 1
+}
+
+test "a chart that can’t be drawn truthfully becomes a table" {
+    let many = drawn_reply("root = LineChart(\"x\", [\"a\", \"b\"], [Series(\"1\", [1, 2]), Series(\"2\", [1, 2]), Series(\"3\", [1, 2]), Series(\"4\", [1, 2]), Series(\"5\", [1, 2]), Series(\"6\", [1, 2])])")
+    assert many.parts[0] is .Table { .. }
+    assert drawn_reply("root = BarChart(\"x\", [\"a\"], [Series(\"1\", [-4])])").parts[0] is .Table { .. }
+    assert drawn_reply("root = LineChart(\"x\", [\"a\", \"b\"], [Series(\"1\", [1])])").parts[0] is .Lost
+}
+
+test "Markdown keeps its marks, and only addresses that can be opened become links" {
+    let r = read_reply("**Atlas**. See [prices](https://a.test/p) or [this](javascript:x).\n\n1. One\n   - Two\n2. ~~Three~~", true)
+    let .Paragraph { words, .. } = r.parts[0] else { assert false }
+    assert words.text == "Atlas. See prices or this."
+    assert words.stretches[0].strong && words.links == ["https://a.test/p"]
+    let marks: Vec<str> = []
+    for part in r.parts { if part is .Paragraph { marker, depth, .. } { marks.push("${marker}${depth}") } }
+    assert marks == ["0", "1.1", "•2", "2.1"]
+    let .Paragraph { words: last, .. } = r.parts[3] else { assert false }
+    assert last.stretches[0].struck
+}
+
+test "everything stays inside a narrow bubble, however long the words are" {
+    let source = "| Plan | Notes | Price |\n|---|---|---:|\n| Unbreakableunbreakableunbreakable | many words that have to wrap somewhere | 1200 |\n\n```openui\n${PRICES}\n```\n\n**verylongstrongwordverylongstrongword**`and code that goes on`"
+    for room in [200.0f32, 320.0, 600.0] {
+        let p = lay_out(evenly(), read_reply(source, true).parts, room)
+        for w in p.words { assert w.x > -0.5 && w.x + w.w <= room + 1.5 }
+        for f in p.figures { if f is .Fill { x, w, .. } { assert x >= 0.0 && x + w <= room + 1.0 } }
+    }
+}
+
+test "a click finds the same letter the layout drew there" {
+    let r = evenly()
+    let p = lay_out(r, read_reply("Plain **strong** words\n\n| a | b |\n|---|---|\n| left | right |", true).parts, 400.0)
+    let lettered = p.words.filter({ w => w.to > w.from })
+    assert lettered.len() == 7
+    assert lettered.all({ w => p.at_point(r, w.x + 1.0, w.y + 2.0) == w.from })
+}
+
+test "a scale covers its numbers with round steps" {
+    for pair in [(0.0f64, 6100.0f64), (850.0, 6100.0), (-40.0, 25.0), (0.02, 0.09), (980.0, 1000.0), (0.0, 0.0), (5.0, 5.0), (-9.0, -2.0)] {
+        let s = scale_of(pair.0, pair.1)
+        assert s.low <= pair.0 && s.high >= pair.1 && s.high > s.low
+        assert (s.high - s.low) / s.step <= 7.01
+    }
+}
+
+test "amounts keep their sign, unit and size" {
+    assert amount(-1234567.5, "$") == "−$1,234,567.5"
+    assert amount(43.0, "%") == "43%" && amount(12.0, "days") == "12 days"
+    assert short_amount(48200.0, "$") == "$48.2K" && short_amount(-48200.0, "$") == "−$48.2K" && short_amount(5700.0, "$") == "$5,700"
+}
+
+test "a diagram that fits is drawn, and one that can’t be read shows its source" {
+    let p = lay_out(evenly(), read_reply("```mermaid\nflowchart LR\n A[Tag] --> B[Build] --> C[Publish]\n```", true).parts, 600.0)
+    assert p.text == "Tag\nBuild\nPublish"
+    assert lay_out(evenly(), read_reply("```mermaid\nnonsense here\n```", true).parts, 600.0).text == "nonsense here"
+}
+
+test "a table that must shrink wraps between words before it splits one" {
+    let p = lay_out(evenly(), read_reply("| Plan | Log |\n|---|---|\n| Northwind Pro | Unlimited, with search and export |", true).parts, 200.0)
+    for w in p.words { assert w.to == w.from || !p.text[w.from..w.to].trim().is_empty() }
+    assert p.words.any({ w => p.text[w.from..w.to].trim() == "Northwind" }) && p.words.any({ w => p.text[w.from..w.to].trim() == "Unlimited," })
+}
+
+test "the example in the bots’ instructions is one the window can draw" {
+    let told = bots.brief(bots.fresh(), 0)
+    let start = told.find("```openui\n") ?? 0
+    let r = read_reply(told[start..told.len()], true)
+    assert r.parts[0] is .Table { .. } && r.parts[1] is .Chart { .. }
+    assert r.offers.len() == 1
+    for part in r.parts { assert !(part is .Lost) }
+}

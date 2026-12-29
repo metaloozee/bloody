@@ -13,6 +13,14 @@
 
 These are published examples. They establish observable patterns, not the products’ internal prompts or behavior in every conversation.
 
+## Form
+
+Most replies are one to three sentences. Markdown is shown, and a comparison, a set of figures, a trend or a process can be drawn inside the message with [OpenUI Lang](https://www.openui.com/docs/openui-lang), as [ADR 0007](../adr/0007-replies-can-be-drawn.md) describes.
+
+- Say the conclusion in words first. The reply must still make sense where only its words show, such as a notification or a thread’s card.
+- Don’t draw what one sentence can say, and draw only figures the bot has.
+- Put likely next requests in `Buttons`, one to three of them. They appear under the message. Clicking one sends its text as the user’s own message, so it never counts as approval of an action.
+
 ## Message examples
 
 The following are original examples for evaluating replies. Each assumes the evidence in the first column.

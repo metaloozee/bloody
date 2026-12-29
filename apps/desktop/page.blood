@@ -1,0 +1,653 @@
+namespace desktop
+
+@derive(Copy, Eq)
+enum Paint { Ink, Muted, Ground, Surface, Faint, Hue(u64), Track }
+
+@derive(Copy, Eq)
+struct Words { from: u64, to: u64, x: f32, y: f32, w: f32, face: Face, paint: Paint }
+
+@derive(Copy)
+struct Curve { kind: mermaid.StrokeKind, a: mermaid.Pt, bend: mermaid.Pt = mermaid.Pt {}, b: mermaid.Pt, width: f32, paint: Paint, period: f32 = 0.0, duty: f32 = 1.0 }
+
+@derive(Copy)
+struct Wedge { a: mermaid.Pt, b: mermaid.Pt, c: mermaid.Pt, sharp: u32, paint: Paint }
+
+enum Figure {
+    Fill { x: f32, y: f32, w: f32, h: f32, radius: f32, paint: Paint, starts: bool, ends: bool }
+    Drawing { x: f32, y: f32, w: f32, h: f32, curves: Vec<Curve>, wedges: Vec<Wedge> }
+}
+
+struct Press { x: f32, y: f32, w: f32, h: f32, does: Deed }
+
+struct Spot { x: f32, y: f32, w: f32, h: f32, tip: str, rule: f32 = 0.0, dots: Vec<f32> = [] }
+
+@derive(Copy)
+struct Cut { y: f32, h: f32, rich: bool, words: u64, figures: u64, presses: u64 }
+
+fn Cut.kind(c: Cut) -> str { if c.rich { "block" } else { "words" } }
+
+struct Page {
+    text: str = ""
+    words: Vec<Words> = []
+    figures: Vec<Figure> = []
+    presses: Vec<Press> = []
+    spots: Vec<Spot> = []
+    cuts: Vec<Cut> = []
+    w: f32 = 0.0
+    h: f32 = 0.0
+}
+
+const COPIED: str = "Copied"
+const CELL_GAP: f32 = 24.0
+const RIM: f32 = 4.0
+const BAR: f32 = 20.0
+const PLOT: f32 = 160.0
+const LEAST_CELL: f32 = 24.0
+const MOST_CURVES: u64 = 200
+const MOST_WEDGES: u64 = 100
+
+fn strong_of(t: Face) -> Face { if t == .Large { .Heading } else if t == .Body { .Strong } else { t } }
+
+fn Stretch.face(s: Stretch, base: Face) -> Face { if s.code { .Mono } else if s.strong { strong_of(base) } else { base } }
+
+fn Ruler.span(r: Ruler, words: Phrase, from: u64, to: u64, base: Face) -> f32 {
+    let sum: f32 = 0.0
+    for s in words.stretches {
+        let a = if s.from > from { s.from } else { from }
+        let b = if s.to < to { s.to } else { to }
+        if a < b { sum += r.reach(words.text, a, b, s.face(base)) }
+    }
+    sum
+}
+
+fn Ruler.wrap_phrase(r: Ruler, words: Phrase, width: f32, base: Face) -> Vec<Row> {
+    let text = words.text
+    if words.stretches.all({ s => s.face(base) == base }) { return r.wrap(text, width, base) }
+    let bytes: [u8] = text
+    let rows: Vec<Row> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let solid: u64 = 0
+    while at < bytes.len {
+        if bytes[at] == '\n' {
+            rows.push(Row { from: start, to: at, width: r.span(words, start, solid, base) })
+            at += 1
+            start = at
+            solid = at
+            continue
+        }
+        if bytes[at] == ' ' || bytes[at] == '\t' {
+            at += 1
+            continue
+        }
+        let end = at
+        while end < bytes.len && bytes[end] != ' ' && bytes[end] != '\t' && bytes[end] != '\n' {
+            let wide = is_wide(text.scalar_at(end))
+            if wide && end > at { break }
+            end += step_of(bytes[end])
+            if wide { break }
+        }
+        if at > start && r.span(words, start, end, base) > width {
+            rows.push(Row { from: start, to: at, width: r.span(words, start, solid, base) })
+            start = at
+        }
+        if r.span(words, at, end, base) > width {
+            while at < end {
+                let next = ui.next_utf8_cluster(bytes, at, end)
+                if at > start && r.span(words, start, next, base) > width {
+                    rows.push(Row { from: start, to: at, width: r.span(words, start, at, base) })
+                    start = at
+                }
+                at = next
+            }
+        }
+        at = end
+        solid = end
+    }
+    rows.push(Row { from: start, to: bytes.len, width: r.span(words, start, solid, base) })
+    rows
+}
+
+fn Page.reach(mut p: Page, right: f32, bottom: f32) {
+    p.w = most(p.w, right)
+    p.h = most(p.h, bottom)
+}
+
+fn Page.fill(mut p: Page, x: f32, y: f32, w: f32, h: f32, radius: f32, paint: Paint) {
+    p.figures.push(.Fill { x, y, w, h, radius, paint, starts: true, ends: true })
+    p.reach(x + w, y + h)
+}
+
+fn Page.segment(mut p: Page, x: f32, y: f32, w: f32, h: f32, paint: Paint, starts: bool, ends: bool) {
+    p.figures.push(.Fill { x, y, w, h, radius: least(4.0, w / 2.0), paint, starts, ends })
+    p.reach(x + w, y + h)
+}
+
+fn Page.set(mut p: Page, r: Ruler, words: Phrase, x: f32, y: f32, room: f32, base: Face, paint: Paint, right: bool, joint: str) -> f32 {
+    if !p.text.is_empty() { p.text.push(joint) }
+    let start = p.text.len()
+    p.text.push(words.text)
+    let line = base.line()
+    let rows = r.wrap_phrase(words, room, base)
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let left = if right { x + room - row.width } else { x }
+        let top = y + i.to_f32() * line
+        for s in words.stretches {
+            let a = if s.from > row.from { s.from } else { row.from }
+            let b = if s.to < row.to { s.to } else { row.to }
+            if a >= b { continue }
+            let t = s.face(base)
+            let w = r.reach(words.text, a, b, t)
+            let sunk: f32 = if base == .Large && t == .Mono { 2.0 } else { 0.0 }
+            p.words.push(Words { from: start + a, to: start + b, x: left, y: top + sunk, w, face: t, paint })
+            if s.link > 0 {
+                p.presses.push(Press { x: left, y: top, w, h: line, does: .Open(words.links[s.link - 1].clone()) })
+            }
+            if s.struck { p.fill(left, top + line / 2.0, w, 1.0, 0.0, paint) }
+            left += w
+        }
+        p.reach(left, top + line)
+    }
+    rows.len().to_f32() * line
+}
+
+fn Page.label(mut p: Page, r: Ruler, text: str, x: f32, y: f32, room: f32, t: Face, paint: Paint, right: bool) {
+    let _ = p.set(r, phrase(r.elide(one_line(text), room, t), false), x, y, room + 1.0, t, paint, right, "\n")
+}
+
+fn Part.gap_after(p: Part, next: Part) -> f32 {
+    match (p, next) {
+        (.Paragraph { depth: a, heading, .. }, .Paragraph { depth: b, .. }) => if (a > 0 && b > 0) || heading { 4.0 } else { 12.0 }
+        _ => 16.0
+    }
+}
+
+fn Part.rich(p: Part) -> bool { !(p is .Paragraph { .. } || p is .Rule || p is .Lost) }
+
+fn lay_out(r: Ruler, parts: Vec<Part>, room: f32) -> Page {
+    let p = Page {}
+    let y: f32 = if parts.is_empty() || !parts[0].rich() { 0.0 } else { RIM }
+    for i in 0..parts.len() {
+        if i > 0 { y += parts[i - 1].gap_after(parts[i]) }
+        let cut = Cut { y, h: 0.0, rich: parts[i].rich() && !(parts[i] is .Waiting), words: p.words.len(), figures: p.figures.len(), presses: p.presses.len() }
+        cut.h = p.lay(r, parts[i], y, room)
+        y += cut.h
+        p.cuts.push(cut)
+        p.reach(if parts[i].rich() { room } else { 0.0 }, if i + 1 == parts.len() && parts[i].rich() { y + RIM } else { y })
+    }
+    p
+}
+
+fn Page.titled(mut p: Page, r: Ruler, title: str, y: f32, room: f32) -> f32 {
+    if title.is_empty() { return 0.0 }
+    p.set(r, phrase(title, false), 0.0, y, room, .Strong, .Ink, false, "\n") + 8.0
+}
+
+fn Page.lay(mut p: Page, r: Ruler, part: Part, y: f32, room: f32) -> f32 {
+    match part {
+        .Paragraph { words, marker, depth, heading, quoted } => {
+            let left = (if depth > 0 { depth.to_f32() * 20.0 } else { 0.0 }) + (if quoted { 12.0 } else { 0.0 })
+            let pushed = least(left, room / 2.0)
+            if !marker.is_empty() {
+                let wide = r.width(marker, .Large)
+                p.label(r, marker, most(0.0, pushed - 6.0 - wide), y, wide + 1.0, .Large, .Muted, false)
+            }
+            let tall = p.set(r, words, pushed, y, room - pushed, if heading { .Heading } else { .Large }, if quoted { .Muted } else { .Ink }, false, if marker.is_empty() { "\n" } else { " " })
+            if quoted { p.fill(0.0, y, 2.0, tall, 0.0, .Faint) }
+            tall
+        }
+        .Rule => {
+            p.fill(0.0, y, room, 1.0, 0.0, .Faint)
+            1.0
+        }
+        .Code(source) => {
+            let copy = r.width(COPIED, .Body)
+            let rows = r.wrap(source, room - 24.0 - copy - 16.0, .Mono).len()
+            let tall = rows.to_f32() * Face.Mono.line() + 16.0
+            p.fill(0.0, y, room, tall, ROUND, .Ground)
+            let _ = p.set(r, phrase(source, false), 12.0, y + 8.0, room - 24.0 - copy - 16.0, .Mono, .Ink, false, "\n")
+            p.presses.push(Press { x: room - copy - 20.0, y: y + 4.0, w: copy + 16.0, h: 28.0, does: .Copy(source.clone()) })
+            tall
+        }
+        .Table { title, columns } => {
+            let head = p.titled(r, title, y, room)
+            head + p.lay_table(r, columns, y + head, room)
+        }
+        .Stats(stats) => p.lay_stats(r, stats, y, room)
+        .Chart { title, labels, series, unit, line, stacked } => {
+            let head = p.titled(r, title, y, room)
+            if series.len() > 1 { head += p.legend(r, series.map({ s => s.name.clone() }), [], y + head, room) + 8.0 }
+            head + (if line { p.lay_lines(r, labels, series, unit, y + head, room) } else { p.lay_bars(r, labels, series, unit, stacked, y + head, room) })
+        }
+        .Share { title, labels, shares } => {
+            let head = p.titled(r, title, y, room)
+            let left: f32 = 0.0
+            let shown: u64 = 0
+            for n in shares { if n > 0.0 { shown += 1 } }
+            let usable = room - 2.0 * (shown.to_f32() - 1.0)
+            let sizes = shares.map({ n => percent(n) })
+            for i in 0..shares.len() {
+                if shares[i] <= 0.0 { continue }
+                let w = most(2.0, shares[i].to_f32() * usable)
+                p.segment(left, y + head, w, BAR, .Hue(i), left == 0.0, left + w > room - 1.0)
+                p.spots.push(Spot { x: left, y: y + head, w, h: BAR, tip: "${labels[i]}: ${sizes[i]}" })
+                left += w + 2.0
+            }
+            head + BAR + 8.0 + p.legend(r, labels, sizes, y + head + BAR + 8.0, room)
+        }
+        .Progress { label, share } => {
+            let size = percent(share)
+            let wide = r.width(size, .Strong)
+            p.label(r, label, 0.0, y, room - wide - 16.0, .Body, .Ink, false)
+            let _ = p.set(r, phrase(size, false), room - wide - 1.0, y, wide + 1.0, .Strong, .Ink, true, "\t")
+            p.fill(0.0, y + 24.0, room, 8.0, 4.0, .Track)
+            let done = share.to_f32()
+            if done > 0.0 { p.fill(0.0, y + 24.0, most(8.0, least(1.0, done) * room), 8.0, 4.0, .Hue(0)) }
+            32.0
+        }
+        .Diagram { title, source } => {
+            let head = p.titled(r, title, y, room)
+            let .Some(drawn) = p.lay_diagram(r, source, y + head, room) else { return head + p.lay(r, .Code(source.clone()), y + head, room) }
+            head + drawn
+        }
+        .Waiting => p.set(r, phrase("…", false), 0.0, y, room, .Large, .Muted, false, "\n")
+        .Lost => p.set(r, phrase("Part of this reply couldn’t be shown.", false), 0.0, y, room, .Body, .Muted, false, "\n")
+        .Unread(_) | .Buttons(_) => 0.0
+    }
+}
+
+fn percent(share: f64) -> str {
+    let whole = share * 100.0
+    if whole > 0.0 && whole < 1.0 { "<1%" } else { "${figure(std.f64.round(whole))}%" }
+}
+
+fn fitted(natural: Vec<f32>, words: Vec<f32>, room: f32) -> Vec<f32> {
+    let gaps = CELL_GAP * (natural.len().to_f32() - 1.0)
+    let sum: f32 = 0.0
+    for w in natural { sum += w }
+    let spare = room - gaps - sum
+    if spare >= 0.0 { return natural.map({ w => w + spare / natural.len().to_f32() }) }
+    let unsplit: f32 = 0.0
+    for w in words { unsplit += w }
+    if unsplit <= room - gaps {
+        let extra = natural.map({ w => w })
+        for i in 0..extra.len() { extra[i] = most(0.0, natural[i] - words[i]) }
+        let share = (room - gaps - unsplit) / most(1.0, sum - unsplit)
+        for i in 0..extra.len() { extra[i] = words[i] + extra[i] * share }
+        return extra
+    }
+    let cap: f32 = room
+    let left = room - gaps
+    let open = natural.len()
+    let settled = natural.map({ _ => false })
+    while open > 0 {
+        cap = left / open.to_f32()
+        let changed = false
+        for i in 0..natural.len() {
+            if !settled[i] && natural[i] <= cap {
+                settled[i] = true
+                left -= natural[i]
+                open -= 1
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    natural.map({ w => least(w, most(LEAST_CELL, cap)) })
+}
+
+fn Ruler.longest_word(r: Ruler, words: Phrase) -> f32 {
+    let wide: f32 = 0.0
+    for s in words.stretches {
+        let part = words.text[s.from..s.to].clone()
+        for word in part.split(" ") { wide = most(wide, r.width(word, s.face(.Body))) }
+    }
+    wide
+}
+
+fn Page.lay_table(mut p: Page, r: Ruler, columns: Vec<Column>, y: f32, room: f32) -> f32 {
+    if columns.is_empty() { return 0.0 }
+    let natural: Vec<f32> = []
+    let words: Vec<f32> = []
+    for c in columns {
+        let wide = widest(r.wrap_phrase(c.title, 100000.0, .Body))
+        for cell in c.cells { wide = most(wide, widest(r.wrap_phrase(cell, 100000.0, .Body))) }
+        natural.push(std.f32.ceil(wide) + 1.0)
+        let word = r.longest_word(c.title)
+        for cell in c.cells { word = most(word, r.longest_word(cell)) }
+        words.push(std.f32.ceil(word) + 1.0)
+    }
+    let widths = fitted(natural, words, room)
+    let tall: f32 = 0.0
+    let titled = columns.any({ c => !c.title.text.is_empty() })
+    for line in 0..=columns[0].cells.len() {
+        if line == 0 && !titled { continue }
+        if tall > 0.0 {
+            p.fill(0.0, y + tall, room, 1.0, 0.0, .Faint)
+            tall += 1.0
+        }
+        let x: f32 = 0.0
+        let row: f32 = 0.0
+        for i in 0..columns.len() {
+            let c = columns[i]
+            let words: Phrase = if line == 0 { c.title.clone() } else { c.cells[line - 1].clone() }
+            row = most(row, p.set(r, words, x, y + tall + 6.0, widths[i], .Body, if line == 0 { .Muted } else { .Ink }, c.right, if i == 0 { "\n" } else { "\t" }))
+            x += widths[i] + CELL_GAP
+        }
+        tall += row + 12.0
+    }
+    tall
+}
+
+fn Page.lay_stats(mut p: Page, r: Ruler, stats: Vec<Stat>, y: f32, room: f32) -> f32 {
+    let across = least(stats.len().to_f32(), most(1.0, std.f32.floor((room + CELL_GAP) / 144.0)))
+    let w = (room - CELL_GAP * (across - 1.0)) / across
+    let columns = across.to_u64()
+    let tall: f32 = 0.0
+    let at: u64 = 0
+    while at < stats.len() {
+        if at > 0 { tall += 12.0 }
+        let row: f32 = 0.0
+        for i in 0..columns {
+            if at + i >= stats.len() { break }
+            let stat = stats[at + i]
+            let x = i.to_f32() * (w + CELL_GAP)
+            let h = p.set(r, phrase(stat.label, false), x, y + tall, w, .Body, .Muted, false, "\n")
+            h += p.set(r, phrase(stat.value, false), x, y + tall + h, w, .Heading, .Ink, false, "\n")
+            if !stat.detail.is_empty() { h += p.set(r, phrase(stat.detail, false), x, y + tall + h, w, .Body, .Muted, false, "\n") }
+            row = most(row, h)
+        }
+        tall += row
+        at += columns
+    }
+    p.reach(room, y + tall)
+    tall
+}
+
+fn Page.legend(mut p: Page, r: Ruler, names: Vec<str>, values: Vec<str>, y: f32, room: f32) -> f32 {
+    let x: f32 = 0.0
+    let down: f32 = 0.0
+    for i in 0..names.len() {
+        let value = if i < values.len() { values[i].clone() } else { "" }
+        let end = if value.is_empty() { 0.0 } else { r.width(value, .Strong) + 5.0 }
+        let wide = least(r.width(names[i], .Body) + 1.0, room - 16.0 - end)
+        if x > 0.0 && x + 16.0 + wide + end > room {
+            x = 0.0
+            down += 24.0
+        }
+        p.fill(x, y + down + 6.0, 8.0, 8.0, 2.0, .Hue(i))
+        p.label(r, names[i], x + 14.0, y + down, wide, .Body, .Muted, false)
+        if !value.is_empty() { let _ = p.set(r, phrase(value, false), x + 14.0 + wide + 4.0, y + down, end + 1.0, .Strong, .Ink, false, " ") }
+        x += 14.0 + wide + end + 16.0
+    }
+    down + 20.0
+}
+
+fn Page.lay_bars(mut p: Page, r: Ruler, labels: Vec<str>, series: Vec<Series>, unit: str, stacked: bool, y: f32, room: f32) -> f32 {
+    let bars: u64 = if stacked { 1 } else { series.len() }
+    let named: f32 = 0.0
+    for label in labels { named = most(named, r.width(one_line(label), .Body) + 1.0) }
+    named = least(std.f32.ceil(named), room * 0.35)
+    let peak: f64 = 0.0
+    let ends: Vec<Vec<f64>> = []
+    let valued: f32 = 0.0
+    for i in 0..labels.len() {
+        let line: Vec<f64> = []
+        if stacked {
+            let sum: f64 = 0.0
+            for s in series { sum += s.values[i] }
+            line.push(sum)
+        } else { for s in series { line.push(s.values[i]) } }
+        for n in line {
+            if n > peak { peak = n }
+            valued = most(valued, r.width(amount(n, unit), .Strong) + 1.0)
+        }
+        ends.push(line)
+    }
+    let left = named + 12.0
+    let reach = most(8.0, room - left - valued - 8.0)
+    let tall: f32 = 0.0
+    let thick: f32 = if bars > 1 { 16.0 } else { BAR }
+    for i in 0..labels.len() {
+        if i > 0 { tall += if bars > 1 { 12.0 } else { 8.0 } }
+        let group = bars.to_f32() * thick + (bars.to_f32() - 1.0) * 2.0
+        p.label(r, labels[i], 0.0, y + tall + (group - 20.0) / 2.0, named, .Body, .Ink, false)
+        for k in 0..bars {
+            let top = y + tall + k.to_f32() * (thick + 2.0)
+            let x = left
+            let final_part = k
+            if stacked { for j in 0..series.len() { if series[j].values[i] > 0.0 { final_part = j } } }
+            for j in 0..series.len() {
+                if !stacked && j != k { continue }
+                let n = series[j].values[i]
+                if n <= 0.0 || peak <= 0.0 { continue }
+                let w = most(2.0, (n / peak).to_f32() * reach)
+                p.segment(x, top, if j < final_part { most(1.0, w - 2.0) } else { w }, thick, .Hue(j), false, j == final_part)
+                let part = if series.len() > 1 { "${labels[i]}, ${series[j].name}: ${amount(n, unit)}" } else { "${labels[i]}: ${amount(n, unit)}" }
+                p.spots.push(Spot { x, y: top, w, h: thick, tip: part })
+                x += w
+            }
+            let value = amount(ends[i][k], unit)
+            let _ = p.set(r, phrase(value, false), x + 8.0, top + (thick - 20.0) / 2.0, valued + 1.0, .Strong, .Ink, false, "\t")
+        }
+        tall += group
+    }
+    p.reach(room, y + tall)
+    tall
+}
+
+@derive(Copy, Eq)
+struct Scale { low: f64, high: f64, step: f64 }
+
+fn scale_of(low: f64, high: f64) -> Scale {
+    let floor = if low > 0.0 && high - low > high * 0.3 { 0.0 } else if low > 0.0 && high == low { 0.0 } else { low }
+    let ceiling = if high < 0.0 && low < high { high } else { std.num.max(high, 0.0) }
+    let raw = (ceiling - floor) / 4.0
+    if raw <= 0.0 { return Scale { low: floor, high: floor + 4.0, step: 1.0 } }
+    let step: f64 = 1.0
+    while step * 10.0 <= raw { step *= 10.0 }
+    while step > raw { step /= 10.0 }
+    step *= if raw > step * 5.0 { 10.0 } else if raw > step * 2.0 { 5.0 } else if raw > step { 2.0 } else { 1.0 }
+    Scale { low: std.f64.floor(floor / step) * step, high: std.f64.ceil(ceiling / step) * step, step }
+}
+
+fn Scale.down(s: Scale, n: f64) -> f32 { PLOT * (1.0 - ((n - s.low) / (s.high - s.low)).to_f32()) }
+
+fn Page.lay_lines(mut p: Page, r: Ruler, labels: Vec<str>, series: Vec<Series>, unit: str, y: f32, room: f32) -> f32 {
+    let low = series[0].values[0]
+    let high = low
+    for s in series {
+        for n in s.values {
+            if n < low { low = n }
+            if n > high { high = n }
+        }
+    }
+    let scale = scale_of(low, high)
+    let ticks = std.f64.round((scale.high - scale.low) / scale.step).to_u64()
+    let axis: f32 = 0.0
+    for i in 0..=ticks { axis = most(axis, r.width(short_amount(scale.low + i.to_f64() * scale.step, unit), .Fine) + 1.0) }
+    let last = labels.len() - 1
+    let ending: f32 = 0.0
+    for s in series { ending = most(ending, r.width(short_amount(s.values[last], unit), .Strong) + 1.0) }
+    let left = std.f32.ceil(axis) + 8.0
+    let wide = most(16.0, room - left - ending - 12.0)
+    let top = y + 8.0
+    for i in 0..=ticks {
+        let n = scale.low + i.to_f64() * scale.step
+        let at = std.f32.round(top + scale.down(n))
+        p.fill(left, at, wide, 1.0, 0.0, .Faint)
+        p.label(r, short_amount(n, unit), 0.0, at - 8.0, axis, .Fine, .Muted, true)
+    }
+    let gap = wide / last.to_f32()
+    let used: f32 = -8.0
+    for i in 0..labels.len() {
+        let name = one_line(labels[i])
+        let w = r.width(name, .Fine) + 1.0
+        let x = most(0.0, least(room - w, left + i.to_f32() * gap - w / 2.0))
+        if x < used + 8.0 { continue }
+        p.label(r, name, x, top + PLOT + 8.0, w, .Fine, .Muted, false)
+        used = x + w
+    }
+    for j in 0..series.len() {
+        let curves: Vec<Curve> = []
+        for i in 0..last {
+            curves.push(Curve { kind: .Line, a: mermaid.Pt.new(left + i.to_f32() * gap, top + scale.down(series[j].values[i]) - y), b: mermaid.Pt.new(left + (i + 1).to_f32() * gap, top + scale.down(series[j].values[i + 1]) - y), width: 2.0, paint: .Hue(j) })
+        }
+        p.figures.push(.Drawing { x: 0.0, y, w: room, h: PLOT + 16.0, curves, wedges: [] })
+        let end = top + scale.down(series[j].values[last])
+        p.fill(left + wide - 5.0, end - 5.0, 10.0, 10.0, 5.0, .Surface)
+        p.fill(left + wide - 4.0, end - 4.0, 8.0, 8.0, 4.0, .Hue(j))
+    }
+    let order: Vec<u64> = []
+    for j in 0..series.len() {
+        let k = order.len()
+        order.push(j)
+        while k > 0 && series[order[k - 1]].values[last] < series[j].values[last] {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[k] = j
+    }
+    let spare = PLOT + 16.0 - 18.0 * order.len().to_f32()
+    let next = y
+    for k in 0..order.len() {
+        let n = series[order[k]].values[last]
+        let at = least(most(next, top + scale.down(n) - 10.0), y + spare + 18.0 * k.to_f32())
+        p.label(r, short_amount(n, unit), left + wide + 10.0, at, ending, .Strong, .Ink, false)
+        next = at + 18.0
+    }
+    for i in 0..labels.len() {
+        let tip = "${labels[i]}: "
+        for j in 0..series.len() {
+            if j > 0 { tip.push(", ") }
+            tip.push(if series.len() > 1 { "${series[j].name} ${amount(series[j].values[i], unit)}" } else { amount(series[j].values[i], unit) })
+        }
+        let from = most(left, left + i.to_f32() * gap - gap / 2.0)
+        p.spots.push(Spot { x: from, y: top, w: least(left + wide, left + i.to_f32() * gap + gap / 2.0) - from, h: PLOT, tip, rule: left + i.to_f32() * gap, dots: series.map({ s => top + scale.down(s.values[i]) }) })
+    }
+    p.reach(room, top + PLOT + 24.0)
+    PLOT + 32.0
+}
+
+fn spec_face(font: mermaid.FontSpec) -> Face { if font.mono { .Mono } else if font.weight >= 600 { .Strong } else { .Body } }
+
+impl mermaid.TextMeasure for Ruler {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        mermaid.TextBox { w: m.width(text, spec_face(font)) + 1.0, h: 20.0, wrapped: false }
+    }
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+        let rows = m.wrap(text, max_w, spec_face(font))
+        mermaid.TextBox { w: widest(rows) + 1.0, h: rows.len().to_f32() * 20.0, wrapped: rows.len() > 1 }
+    }
+}
+
+const DIAGRAM_PAINTS: [Paint; 4] = [.Surface, .Faint, .Muted, .Ink]
+
+fn tag(p: Paint) -> color.Rgba {
+    for i in 0..DIAGRAM_PAINTS.len { if DIAGRAM_PAINTS[i] == p { return color.from_rgba_u32((((i + 1) * 0x20202000) | 0xff).to_u32()) } }
+    color.from_rgba_u32(0x000000ff)
+}
+
+fn untagged(c: color.Rgba, other: Paint) -> Paint {
+    for p in DIAGRAM_PAINTS { if tag(p) == c { return p } }
+    other
+}
+
+fn softened(move chart: mermaid.Flowchart) -> mermaid.Flowchart {
+    for id in chart.nodes.ids() { chart.nodes.update_at(id, { mut node => if node.shape == .Rect { node.shape = .Rounded } }) }
+    chart
+}
+
+fn Page.lay_diagram(mut p: Page, r: Ruler, source: str, y: f32, room: f32) -> Option<f32> {
+    let diagram = mermaid.parse(source) ?? { return .None }
+    if diagram is .Pie(pie) {
+        let .Some(part) = share_of(pie.title ?? "", pie.slices.map({ s => s.label.clone() }), pie.slices.map({ s => s.value })) else { return .None }
+        return .Some(p.lay(r, part, y, room))
+    }
+    let style = mermaid.Style {
+        text: tag(.Ink), muted: tag(.Muted), surface: tag(.Surface), surface_border: tag(.Faint), node_fill: tag(.Surface), node_border: tag(.Muted), line: tag(.Muted)
+        cluster_fill: tag(.Surface), cluster_border: tag(.Faint), label_bg: tag(.Surface)
+        font_pt: 14.0, edge_font_pt: 14.0, title_font_pt: 14.0, max_width: room, min_scale: 1.0, padding: 2.0
+        node_pad_x: 12.0, node_pad_y: 6.0, min_node_h: 32.0, node_spacing: 16.0, rank_spacing: 32.0, stroke_width: 1.0, thick_stroke_width: 2.0
+    }
+    let drawable: mermaid.Diagram = match move diagram {
+        .Flowchart(chart) => .Flowchart(softened(move chart))
+        other => move other
+    }
+    let scene = mermaid.layout_with(drawable, style, r) ?? { return .None }
+    if scene.width > room + 1.0 { return .None }
+    for layer in 0..4u8 {
+        let wedges: Vec<Wedge> = []
+        for f in scene.fills {
+            match f {
+                .Rect { x, y: top, w, h, radius, color: c, layer: l, .. } => if l == layer { p.fill(x, y + top, w, h, radius, untagged(c, .Surface)) }
+                .Tris { from, len, color: c, layer: l } => if l == layer {
+                    for i in from.to_u64()..(from + len).to_u64() {
+                        let t = scene.tris[i]
+                        wedges.push(Wedge { a: t.a, b: t.b, c: t.c, sharp: t.sharp_bits, paint: untagged(c, .Surface) })
+                    }
+                }
+            }
+        }
+        let curves: Vec<Curve> = []
+        for s in scene.strokes {
+            if s.layer == layer { curves.push(Curve { kind: s.kind, a: s.p0, bend: s.ctrl, b: s.p1, width: s.width, paint: untagged(s.color, .Muted), period: s.dash_period, duty: s.dash_duty }) }
+        }
+        let i: u64 = 0
+        while i * MOST_WEDGES < wedges.len() {
+            p.figures.push(.Drawing { x: 0.0, y, w: scene.width, h: scene.height, curves: [], wedges: wedges.slice(i * MOST_WEDGES, std.num.min(wedges.len(), (i + 1) * MOST_WEDGES)) })
+            i += 1
+        }
+        i = 0
+        while i * MOST_CURVES < curves.len() {
+            p.figures.push(.Drawing { x: 0.0, y, w: scene.width, h: scene.height, curves: curves.slice(i * MOST_CURVES, std.num.min(curves.len(), (i + 1) * MOST_CURVES)), wedges: [] })
+            i += 1
+        }
+    }
+    for l in scene.labels {
+        let t = spec_face(l.font)
+        let w = r.width(l.text, t)
+        let x = match l.align {
+            .Left => l.x
+            .Center => l.x + (l.w - w) / 2.0
+            .Right => l.x + l.w - w
+        }
+        let _ = p.set(r, phrase(l.text, false), x, y + l.y + (l.h - 20.0) / 2.0, w + 1.0, t, untagged(l.color, .Ink), false, "\n")
+    }
+    p.reach(scene.width, y + scene.height)
+    .Some(scene.height)
+}
+
+fn beyond(at: f32, from: f32, size: f32) -> f32 { if at < from { from - at } else if at > from + size { at - from - size } else { 0.0 } }
+
+fn Page.at_point(p: Page, r: Ruler, x: f32, y: f32) -> u64 {
+    let found: Option<Words> = .None
+    let best: f32 = 0.0
+    for w in p.words {
+        if w.from == w.to { continue }
+        let far = beyond(y, w.y, w.face.line()) * 1000.0 + beyond(x, w.x, w.w)
+        if found is .None || far < best {
+            found = .Some(w)
+            best = far
+        }
+    }
+    let .Some(w) = found else { return 0 }
+    if y > w.y + w.face.line() && w.to == p.text.len() { return w.to }
+    let bytes: [u8] = p.text
+    let left = w.x
+    let at = w.from
+    while at < w.to {
+        let next = ui.next_utf8_cluster(bytes, at, w.to)
+        let step = r.step(p.text, w.from, at, next, w.face)
+        if x < left + step / 2.0 { return at }
+        left += step
+        at = next
+    }
+    w.to
+}
+
+fn Page.spot_at(p: Page, x: f32, y: f32) -> Option<u64> {
+    for i in 0..p.spots.len() { if beyond(x, p.spots[i].x, p.spots[i].w) == 0.0 && beyond(y, p.spots[i].y, p.spots[i].h) == 0.0 { return .Some(i) } }
+    .None
+}
