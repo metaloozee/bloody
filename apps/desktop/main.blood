@@ -177,7 +177,7 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
         if item.parent == 0 {
             let working = item.busy
             for j in 0..w.threads.len() {
-                if w.threads[j].busy && bots.root(w,j) == i { working = true }
+                if w.threads[j].busy && (bots.root(w,j) == i || bots.owner_of(w,j) == i) { working = true }
             }
             Window.bot(i,item.name,item.face,working,i == selected)
         }
