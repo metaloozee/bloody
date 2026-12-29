@@ -31,7 +31,7 @@ typedef struct {
   guint index, rendered, align_id, back, author, bot;
   enum { CLEAR, CHOOSE_MODEL, RECONNECT_PROVIDER } way;
   int width, left, column, list_height, dock_height;
-  gboolean gliding, mine, spoke, busy, enabled, stopping, retry, adjusting, answered, worked;
+  gboolean entry_overflows, gliding, mine, spoke, busy, enabled, stopping, retry, adjusting, answered, worked;
   gint64 asked_at;
   char *token, *provider;
 } Panel;
@@ -488,10 +488,40 @@ static gboolean has_text(const char *s) {
       return TRUE;
   return FALSE;
 }
+enum { ENTRY_ROW = 32, TALLEST_ENTRY = 144, ENTRY_SIDE = 8, ENTRY_ABOVE = 6, ENTRY_BELOW = 4, ENOUGH_TO_FILL_IT = 4096 };
+static void fit_entry(Panel *p) {
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(p->entry));
+  int width = gtk_widget_get_allocated_width(p->entry_scroll) - 2 * ENTRY_SIDE, height;
+  if (width <= 0)
+    return;
+  GtkTextIter first, last;
+  gtk_text_buffer_get_start_iter(buffer, &first);
+  gtk_text_buffer_get_iter_at_offset(buffer, &last, ENOUGH_TO_FILL_IT);
+  g_autofree char *text = gtk_text_buffer_get_text(buffer, &first, &last, FALSE);
+  g_autoptr(PangoLayout) rows = gtk_widget_create_pango_layout(p->entry, text);
+  pango_layout_set_width(rows, width * PANGO_SCALE);
+  pango_layout_set_wrap(rows, PANGO_WRAP_WORD_CHAR);
+  pango_layout_get_pixel_size(rows, NULL, &height);
+  height += ENTRY_ABOVE + ENTRY_BELOW;
+  p->entry_overflows = height > TALLEST_ENTRY;
+  height = CLAMP(height, ENTRY_ROW, TALLEST_ENTRY);
+  GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(p->entry_scroll);
+  gtk_scrolled_window_set_policy(scroll, GTK_POLICY_NEVER, p->entry_overflows ? GTK_POLICY_AUTOMATIC : GTK_POLICY_EXTERNAL);
+  if (gtk_scrolled_window_get_min_content_height(scroll) == height)
+    return;
+  gtk_scrolled_window_set_min_content_height(scroll, -1);
+  gtk_scrolled_window_set_max_content_height(scroll, height);
+  gtk_scrolled_window_set_min_content_height(scroll, height);
+}
+static void entry_allocated(Widget *w, GtkAllocation *area, Panel *p) {
+  if (!p->entry_overflows)
+    gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w)), 0);
+}
 static void update_composer(Panel *p) {
   GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(p->entry));
   gboolean empty = gtk_text_buffer_get_char_count(buffer) == 0;
   gtk_widget_set_visible(p->placeholder, empty);
+  fit_entry(p);
   gboolean can_send = FALSE;
   if (ready && p->enabled && p->chat && !p->chat->pending && !empty) {
     g_autofree char *text = buffer_text(buffer);
@@ -2009,6 +2039,7 @@ static gboolean fit_later(gpointer data) {
   Panel *p = data;
   p->align_id = 0;
   fit_details(p);
+  fit_entry(p);
   return G_SOURCE_REMOVE;
 }
 static void pane_resize(Widget *w, GtkAllocation *area, Panel *p) {
@@ -2171,17 +2202,18 @@ static void panel(Panel *p, gboolean second) {
   p->entry = gtk_text_view_new();
   gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(p->entry), GTK_WRAP_WORD_CHAR);
   gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(p->entry), FALSE);
-  gtk_text_view_set_left_margin(GTK_TEXT_VIEW(p->entry), 8);
-  gtk_text_view_set_right_margin(GTK_TEXT_VIEW(p->entry), 8);
+  gtk_text_view_set_left_margin(GTK_TEXT_VIEW(p->entry), ENTRY_SIDE);
+  gtk_text_view_set_right_margin(GTK_TEXT_VIEW(p->entry), ENTRY_SIDE);
   g_signal_connect(p->entry, "key-press-event", G_CALLBACK(composer_key), p);
   ring(p->entry, composer);
-  p->entry_scroll = detail_scroll("Message", p->entry, 144);
+  p->entry_scroll = detail_scroll("Message", p->entry, TALLEST_ENTRY);
+  g_signal_connect_after(p->entry_scroll, "size-allocate", G_CALLBACK(entry_allocated), p);
   g_signal_handlers_disconnect_by_func(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->entry_scroll)),
                                        scroll_stop, p->entry_scroll);
   gtk_widget_set_valign(p->entry_scroll, GTK_ALIGN_CENTER);
-  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(p->entry_scroll), 32);
-  gtk_text_view_set_top_margin(GTK_TEXT_VIEW(p->entry), 6);
-  gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(p->entry), 4);
+  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(p->entry_scroll), ENTRY_ROW);
+  gtk_text_view_set_top_margin(GTK_TEXT_VIEW(p->entry), ENTRY_ABOVE);
+  gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(p->entry), ENTRY_BELOW);
   Widget *overlay = gtk_overlay_new();
   gtk_widget_set_valign(overlay, GTK_ALIGN_CENTER);
   gtk_container_add(GTK_CONTAINER(overlay), p->entry_scroll);
