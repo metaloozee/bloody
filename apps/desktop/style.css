@@ -54,7 +54,7 @@ label { border-radius: 8px; }
 .header { min-height: 32px; padding: 8px; }
 .title { font-weight: 600; }
 .heading { font-size: 16px; font-weight: 600; }
-.muted, .note { color: @muted; }
+.muted, .note, .ended { color: @muted; }
 .count { min-width: 12px; padding: 0 4px; background-color: @accent; color: @on_accent; font-size: 12px; font-weight: 600; }
 .notice { margin: 0 8px 8px; padding: 8px 12px; background-color: @surface; }
 
@@ -63,6 +63,7 @@ label { border-radius: 8px; }
 .mine { background-color: @accent; color: @on_accent; }
 .mine selection { background-color: @on_accent; color: @accent; }
 .theirs { background-color: @surface; }
+.ended { padding: 4px 0; }
 .approval, .composer { border-radius: 8px; background-color: @surface; }
 .approval { padding: 12px; }
 .composer { padding: 4px; }

@@ -108,7 +108,7 @@ pub fn serve() -> i32 needs { Host } {
     bots.restore_memory(mut w)
     w.protocol = 1
     let runtime = Runtime {}
-    for t in w.threads { runtime.runs.push(Run {}) }
+    for t in w.threads { runtime.runs.push(Run { cause: bots.cause_of(t), acted: true }) }
     let running = before(w,runtime)
     disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.")
     cut_off(mut w,mut runtime,.Claude)

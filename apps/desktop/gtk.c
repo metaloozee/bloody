@@ -2203,6 +2203,19 @@ void window_message(bool mine, uint64_t bot, const char *s, size_t n) {
     gtk_widget_set_opacity(g_object_get_data(G_OBJECT(row), "face"), p->spoke ? 0 : 1);
   p->spoke = TRUE;
 }
+static Widget *new_note(void) {
+  Widget *w = selectable(wrapped("", "ended", 64));
+  gtk_widget_set_halign(w, GTK_ALIGN_START);
+  gtk_widget_show(w);
+  return w;
+}
+void window_note(uint64_t bot, const char *s, size_t n) {
+  Panel *p = current;
+  Widget *w = p->latest = slot(p, new_note);
+  set(w, s, n);
+  gtk_widget_set_margin_start(w, bot ? 40 : 0);
+  place(p, w, FALSE, bot);
+}
 void window_activity(const char *activity, size_t n, const char *status,
                      size_t sn, const char *work_state, size_t wn,
                      const char *token, size_t tn, const char *action,
@@ -2217,8 +2230,8 @@ void window_activity(const char *activity, size_t n, const char *status,
   g_autofree char *text = NULL;
   if (tn || (!sn && same("completed", work_state, wn))) {
     text = g_strdup("");
-  } else if (wn && (!sn || same("failed", work_state, wn) ||
-                    same("interrupted", work_state, wn))) {
+  } else if (wn && !(sn >= wn && !g_ascii_strncasecmp(status, work_state, wn)) &&
+             (!sn || same("failed", work_state, wn) || same("interrupted", work_state, wn))) {
     text = g_strdup_printf("%.*s%s%.*s", (int)wn, work_state, sn ? ". " : "", (int)sn, status);
     text[0] = g_ascii_toupper(text[0]);
   } else {

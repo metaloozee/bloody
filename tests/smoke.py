@@ -521,7 +521,8 @@ def bot_threads(root, env):
         assert side["permission"] == "AskMe" and side["model"] == MODELS[0]
         assert original_texts(side) == ["compare vendors", "Reply to compare vendors"]
         assert not side["history"][0]["mine"]
-        card = {"mine": False, "text": "Vendors", "thread": 2, "from": 0, "schedule": 0, "files": []}
+        card = {"mine": False, "text": "Vendors", "thread": 2, "from": 0, "schedule": 0, "files": [],
+                "ended": "", "unfinished": False}
         assert card in main["history"] and main["history"][-1]["text"] == "Reply to event"
         assert not any(m["mine"] for m in main["history"][-2:])
         assert reports(root) == ["Vendors · completed\nReply to compare vendors"]
@@ -562,7 +563,7 @@ def conclusions(root, env):
         client.command("send", delegate("Outage", "fail task"))
         reported(client, 1)
         assert client.last["threads"][1]["state"] == "failed"
-        assert reports(root) == ["Outage · failed\nThe source is offline"]
+        assert reports(root) == ["Outage · failed\nFailed. The source is offline."]
 
         # The user's retry inside the thread still answers the bot's task.
         reply(client, "try again", 1)
@@ -677,6 +678,7 @@ def unfinished_report(root, env):
     with Service(root, env) as service, service.connect() as client:
         state = reported(client, 1)
         assert not state["reporting"] and not state["reported"]
+        assert [m["text"] for m in state["history"] if m["ended"]] == ["Stopped."], "A report that is given again left a line"
         settle(client, root)
         lost = "Vendors · completed\nReply to compare vendors"
         assert reports(root) == ["Prices · completed\nReply to compare prices", lost, lost]
@@ -825,7 +827,8 @@ def version_one(root, env):
             assert [t["name"] for t in (chief, atlas, side)] == ["Bloody", "Atlas", "Vendors"]
             assert chief["memory"][0]["text"] == "Preferred name: Morgan"
             assert original_texts(side) == ["Compare vendors", "Atlas is cheaper"]
-            assert atlas["history"][1] == {"mine": False, "text": "Vendors", "thread": 3, "from": 0, "schedule": 0, "files": []}
+            assert atlas["history"][1] == {"mine": False, "text": "Vendors", "thread": 3, "from": 0, "schedule": 0, "files": [],
+                                              "ended": "", "unfinished": False}
             assert side["owner"] == 0 and side["parent"] == 2 and side["session"] == "v1-side"
             assert atlas["decisions"] == [{"tool": "Command execution", "outcome": "approved"}]
         with sqlite3.connect(database) as db:
@@ -1316,7 +1319,8 @@ def claude_troubles(root, env):
         client.command("stop")
         client.thread(0, "stopped by force", lambda t: not t["busy"] and t["state"] == "interrupted", 9)
         ends("vanish", "interrupted", "Interrupted")
-        ends("limit", "waiting", "resets at 5pm")
+        refused = ends("limit", "waiting", "resets at 5pm")
+        assert sum("resets at 5pm" in text for text in original_texts(refused)) == 1, "The refusal is shown twice"
         assert reply(client, "still here")["session"] == first["session"]
 
         (root / "claude-mode").write_text("acceptEdits")
@@ -1419,7 +1423,8 @@ def permissions(root, env):
         for thread in settled["threads"][:2]:
             assert not thread["draft"] and not thread["approval"]
             assert thread["state"] == "interrupted"
-            assert "Draft" not in original_texts(thread)
+            assert [(m["text"], m["unfinished"], m["ended"]) for m in thread["history"][-2:]] == [
+                ("Draft", True, ""), ("Stopped.", False, "stopped")]
             assert "blocked during transition" not in original_texts(thread)
         acknowledge_fresh(client, 0, settled["threads"][0])
 
@@ -1465,7 +1470,8 @@ def reconnect(root, env):
             assert original_texts(state).count("wait restart") == 1
     with Service(root, env) as service, service.connect() as client:
         recovered = connected(client)["threads"][0]
-        assert original_texts(recovered)[-2:] == ["Reply to initial question", "wait restart"]
+        assert original_texts(recovered)[-4:] == ["Reply to initial question", "wait restart", "Draft",
+                                                 "Interrupted. Check the last action before trying again."]
         assert recovered["state"] == "interrupted" and not recovered["draft"]
         assert recovered["session"] == original
         client.command("send", "disconnect")
@@ -1511,8 +1517,8 @@ def denied_binding(root, env):
         configure(client, 0, "AskMe")
         client.command("send", "must stay blocked")
         blocked = client.thread(0, "wrong reviewer blocked", lambda t:
-                                not t["busy"] and t["history"][-1]["text"] == "must stay blocked")
-        assert blocked["status"]
+                                not t["busy"] and t["history"][-2]["text"] == "must stay blocked")
+        assert blocked["history"][-1]["ended"] == "waiting" and blocked["history"][-1]["text"] == blocked["status"]
         assert all(r.get("method") != "turn/start" for r in requests(root))
 
 
@@ -1551,14 +1557,15 @@ def legacy_migration(root, env):
             assert not atlas["draft"] and not atlas["approval"]
             assert side["parent"] == 2
             assert original_texts(chief) == ["Existing chief reply"]
-            assert original_texts(atlas) == ["Existing specialist request"]
+            assert original_texts(atlas) == ["Existing specialist request", "Provisional reply",
+                                             "Interrupted. Check the last action before trying again."]
             assert original_texts(side) == ["Existing side reply"]
         with sqlite3.connect(database) as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             assert db.execute("SELECT COUNT(*) FROM bots").fetchone()[0] == 2
             assert db.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 3
-            assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 3
+            assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 5
             assert db.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 2
             assert db.execute("SELECT id,bot_id,parent_id FROM threads ORDER BY id").fetchall() == [
                 (1, 1, None), (2, 2, None), (3, 2, 2),
@@ -1583,11 +1590,50 @@ def invalid_migration(root, env):
         assert db.execute("SELECT data FROM workspace").fetchone()[0] == snapshot
 
 
+def ended_work(root, env):
+    def endings(thread):
+        return [(m["ended"], m["text"]) for m in thread["history"] if m["ended"]]
+
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        reply(client, "first")
+
+        client.command("send", "fail task")
+        failed = client.thread(0, "failed work", lambda t: t["state"] == "failed")
+        request, partial, line = failed["history"][-3:]
+        assert request["text"] == "fail task" and partial["text"] == "Draft" and partial["unfinished"]
+        assert line["ended"] == "failed" and line["text"] == failed["status"] == "Failed. The source is offline."
+        reply(client, "what happened")
+        told = json.loads(turn_inputs(root)[-1])["conversation"]
+        assert [m["from"] for m in told] == ["user", "you, unfinished", "status"]
+        reply(client, "carry on")
+        assert turn_inputs(root)[-1].count("offline") == 0, "The bot is told again after it has replied"
+
+        for text, line in (("hold normal", "Stopped."),
+                           ("build slowly", "Stopped. Check the last action before trying again.")):
+            client.command("send", text)
+            client.thread(0, "work to stop", lambda t: t["busy"] and t["draft"] == "Draft"
+                          and (text == "hold normal" or t["commands"]))
+            client.command("stop")
+            stopped = client.thread(0, "stopped work", lambda t: not t["busy"] and t["state"] == "interrupted")
+            assert endings(stopped)[-1] == ("stopped", line)
+
+        client.command("send", "hold normal")
+        client.thread(0, "work to lose", lambda t: t["busy"] and t["draft"] == "Draft")
+    for _ in range(2):
+        with Service(root, env) as service, service.connect() as client:
+            connected(client)
+            assert [state for state, _ in endings(client.last["threads"][0])] == [
+                "failed", "stopped", "stopped", "interrupted"]
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:

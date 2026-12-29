@@ -231,3 +231,42 @@ test "a fresh session gets recent messages but not ones from before a forgotten 
     w.threads[1].history.push(Message { mine: true, text: "And now?" })
     assert turn_input(w,1,.Message,true) == "And now?"
 }
+
+test "a turn that ends without a reply is told to the bot as status, once, until it replies" {
+    let w = fresh()
+    onboard(mut w,"Morgan")
+    onboard(mut w,"Planning")
+    w.threads.push(Thread { name: "Scout", instructions: "Research", session: "open" })
+    w.threads[1].history = [Message { mine: true, text: "First" }, Message { mine: false, text: "Answer" }, Message { mine: true, text: "Send it" }]
+    leave_ending(mut w.threads[1],.Message,"interrupted","Check the last action before trying again."," Half a rep ")
+    assert shows_ending(w.threads[1])
+    assert w.threads[1].status == "Interrupted. Check the last action before trying again."
+    let told = std.json.Cursor.new(memory_context(w,1,"Again"))
+    let said = told.field("conversation")?
+    assert said.index(0)?.field("text")?.as_str()? == "Send it"
+    assert said.index(1)?.field("from")?.as_str()? == "you, unfinished"
+    assert said.index(1)?.field("text")?.as_str()? == "Half a rep"
+    assert said.index(2)?.field("from")?.as_str()? == "status"
+    assert told.field("userMessage")?.as_str()? == "Again"
+    w.threads[1].history.push(Message { mine: false, text: "Done" })
+    assert memory_context(w,1,"Next") == "Next"
+}
+
+test "a cut-off reply leaves a thread owing its first answer" {
+    let t = Thread { name: "Side", instructions: "Research", parent: 1, history: [Message { mine: false, text: "Compare them" }] }
+    leave_ending(mut t,.Message,"failed","The tool crashed.","Half")
+    assert on_task(t)
+    assert !is_reply(t.history[1])
+    assert !is_reply(t.history[2])
+}
+
+test "only work the schedule started is named after it" {
+    let t = Thread { name: "Scout", instructions: "Research" }
+    t.schedules.push(Schedule { id: 1, title: "Morning review", task: "Check", minute: 480, days: 127, runs: [Occurrence { due: 0, at: "Mon", outcome: .Running }] })
+    leave_ending(mut t,.Schedule,"failed","The tool crashed.","")
+    assert t.status == "Morning review failed. The tool crashed."
+    leave_ending(mut t,.Message,"stopped","","")
+    assert t.status == "Stopped."
+    leave_ending(mut t,.Message,"waiting","Codex hit a limit.","")
+    assert t.status == "Codex hit a limit."
+}

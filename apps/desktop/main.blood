@@ -16,6 +16,7 @@ extern service Window {
     fn panel(side: bool, index: u64, title: [u8], subtitle: [u8], enabled: bool, busy: bool, stopping: bool, can_share: bool, back: u64) = "window_panel"
     fn unblock(way: u64, bot: u64, provider: [u8]) = "window_unblock"
     fn message(mine: bool, face: u64, text: [u8]) = "window_message"
+    fn note(face: u64, text: [u8]) = "window_note"
     fn files(paths: [u8], count: u64) = "window_files"
     fn command(line: [u8], output: [u8], state: [u8], exit: [u8]) = "window_command"
     fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], waiting: bool, open: bool) = "window_card"
@@ -98,13 +99,22 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
     for i in 0..w.threads.len() {
         if w.threads[i].parent == index + 1 && !t.history.any({ m => m.thread == i + 1 }) { card(w,i,0,open) }
     }
+    let cut_off = false
     for m in t.history {
+        if !m.ended.is_empty() {
+            Window.note(face(t,m),if cut_off { "${m.text} The reply above is unfinished." } else { m.text.clone() })
+            continue
+        }
+        cut_off = m.unfinished
         if m.thread > 0 && m.thread <= w.threads.len() { card(w,m.thread - 1,face(t,m),open) } else if m.schedule > 0 && m.schedule <= t.schedules.len() { schedule_card(t.schedules[m.schedule - 1]) } else if !m.files.is_empty() {
             Window.files(m.text,m.files.len())
         } else { Window.message(m.mine,face(t,m),m.text) }
     }
     if !t.draft.is_empty() { Window.message(false,t.owner,t.draft) }
-    let status = if !t.status.is_empty() {
+    let ended = !t.busy && bots.shows_ending(t)
+    let status = if ended && t.status == t.history[t.history.len() - 1].text {
+        ""
+    } else if !t.status.is_empty() {
         t.status.clone()
     } else if pending {
         "Waiting for the execution settings to take effect."
@@ -118,7 +128,7 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
         if !details.is_empty() { details.push("\n") }
         details.push("${decision.tool} · ${decision.outcome}")
     }
-    Window.activity(details,status,t.state,t.approval,t.action,(w.connected || t.provider == .Claude) && !t.stopping && !pending,t.fresh_required,enabled && available,t.retry_pending)
+    Window.activity(details,status,if ended { "" } else { t.state.clone() },t.approval,t.action,(w.connected || t.provider == .Claude) && !t.stopping && !pending,t.fresh_required,enabled && available,t.retry_pending)
 }
 
 @export("bloody_desktop")
@@ -147,7 +157,8 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
         let replies: u64 = 0
         let last_sent: u64 = item.history.len()
         for j in 0..item.history.len() {
-            if item.history[j].mine { last_sent = j } else if item.history[j].schedule == 0 && item.history[j].files.is_empty() { replies += 1 }
+            let m = item.history[j]
+            if m.mine { last_sent = j } else if m.schedule == 0 && m.files.is_empty() && !m.unfinished && m.ended != "stopped" { replies += 1 }
         }
         let top = if item.parent > 0 { bots.root(w,i) + 1 } else { 0 }
         let visible = i == selected || (has_side && i == side)

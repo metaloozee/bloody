@@ -146,9 +146,9 @@ priv fn begin_claude(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
 priv fn abandon(mut w: bots.Workspace, mut runtime: Runtime, i: u64, state: str, reason: str) {
     let early = runtime.runs[i].bind_id != 0 && runtime.runs[i].cause != .Schedule
     order(mut runtime,i,"kill","")
-    finish(mut w.threads[i],mut runtime.runs[i],state,reason)
     // Nothing is left to wait for, so another try would only fail again.
-    if early && can_dispatch(w,i) { w.threads[i].wake = false }
+    if early && !held(w,i) && bots.available(w,w.threads[i]) { w.threads[i].wake = false }
+    finish(mut w.threads[i],mut runtime.runs[i],state,reason)
 }
 
 priv fn stop_claude(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
@@ -317,6 +317,7 @@ priv fn claude_spoke(mut t: bots.Thread, mut run: Run, message: std.json.Cursor)
         let tool = val(block,"name")
         let input = block.field("input") ?? std.json.Cursor.new("{}")
         t.draft = ""
+        if tool != "Read" && tool != "Glob" && tool != "Grep" && !tool.starts_with("mcp__bloody__") { run.acted = true }
         if tool == "Bash" {
             let line = val(input,"command")
             t.activity = line.clone()
@@ -395,7 +396,7 @@ priv fn claude_result(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: st
         if text.starts_with("[") { text = "" }
     }
     let outcome = if w.threads[i].stopping {
-        Outcome { state: "interrupted", reason: "Interrupted. Check the last action before trying again." }
+        Outcome { state: "interrupted", reason: check_first }
     } else if missing {
         Outcome { state: "missing", reason: "The session is no longer on this computer." }
     } else if c.bool_or("is_error",false) ?? true {
@@ -422,7 +423,7 @@ priv fn claude_ended(mut w: bots.Workspace, mut runtime: Runtime, i: u64, code: 
             claude_down(mut w,"Install Claude Code, then reconnect.")
             w.claude.missing = true
         }
-        let reason = if code == "127" { "Claude Code isn’t installed any more. Install it, then reconnect." } else if early { "Couldn’t start Claude Code. Run claude in a terminal to check it, then try again." } else { "Interrupted. Check the last action before trying again." }
+        let reason = if code == "127" { "Claude Code isn’t installed any more. Install it, then reconnect." } else if early { "Couldn’t start Claude Code. Run claude in a terminal to check it, then try again." } else { check_first }
         abandon(mut w,mut runtime,i,if early { "failed" } else { "interrupted" },reason)
         return
     }

@@ -17,6 +17,8 @@ priv struct Runtime {
     claude_usage: bool = false
 }
 
+priv const check_first: str = "Check the last action before trying again."
+
 priv struct Run {
     bind_id: u64 = 0
     start_id: u64 = 0
@@ -36,6 +38,8 @@ priv struct Run {
     cause: bots.Cause = .Message
     fresh: bool = false
     files: Vec<str> = []
+    /// The bot started something that could have had an effect.
+    acted: bool = false
     queued: Vec<str> = []
     outcome: Option<Outcome> = .None
 }
@@ -81,12 +85,36 @@ priv fn show_files(mut t: bots.Thread, mut run: Run) {
     t.history.push(bots.Message { mine: false, text: move names, files: move files })
 }
 
+/// Everything the bot had written when its turn was cut off. A new part of a reply starts an empty draft.
+/// Claude streams a refusal as if it were a reply.
+priv fn written(t: bots.Thread, run: Run, reason: str) -> str {
+    if t.draft.trim() == reason.trim() { return "" }
+    if run.reply.is_empty() || t.draft.starts_with(run.reply) { return t.draft.clone() }
+    "${run.reply}\n\n${t.draft}"
+}
+
+/// The same work runs again, by itself or once the user allows a fresh session.
+priv fn continues(t: bots.Thread, run: Run) -> bool {
+    match run.cause {
+        .Message => t.retry_pending,
+        .Outcome => t.wake,
+        .Schedule => false,
+    }
+}
+
 priv fn finish(mut t: bots.Thread, mut run: Run, state: str, reason: str) {
     show_files(mut t,mut run)
     clear_approval(mut t,mut run,"dismissed")
+    let partial = written(t,run,reason)
+    let stopped = t.stopping
     bots.interrupt(mut t,reason)
     t.state = state.clone()
     t.draft = ""
+    if state != "completed" && !continues(t,run) {
+        let outcome = if stopped { "stopped" } else { state.clone() }
+        let why = if !stopped { reason.clone() } else if run.acted { check_first } else { "" }
+        bots.leave_ending(mut t,run.cause,outcome,why,partial)
+    }
     run = Run {}
 }
 
@@ -100,7 +128,7 @@ priv fn cut_off(mut w: bots.Workspace, mut runtime: Runtime, provider: bots.Prov
             }
             // The user still has no answer about work that ended. A stop gives up the report.
             if w.threads[i].reporting { bots.owe_again(mut w.threads[i]) }
-            finish(mut w.threads[i],mut runtime.runs[i],"interrupted","Interrupted. Check the last action before trying again.")
+            finish(mut w.threads[i],mut runtime.runs[i],"interrupted",check_first)
         }
     }
 }
@@ -353,7 +381,7 @@ priv fn stop(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
     w.threads[i].status = "Stopping…"
     if runtime.runs[i].bind_id != 0 {
         if w.threads[i].provider == .Claude { order(mut runtime,i,"kill","") }
-        finish(mut w.threads[i],mut runtime.runs[i],"interrupted","Interrupted before work started.")
+        finish(mut w.threads[i],mut runtime.runs[i],"interrupted","")
         return ""
     }
     if w.threads[i].provider == .Claude {
@@ -395,7 +423,7 @@ priv fn apply_settings(mut w: bots.Workspace) {
                 w.threads[j].session = ""
                 w.threads[j].fresh_required = true
                 let reason = w.threads[j].status.clone()
-                w.threads[j].status = if w.threads[j].state == "interrupted" && !reason.is_empty() {
+                w.threads[j].status = if w.threads[j].state == "interrupted" && !reason.is_empty() && !bots.shows_ending(w.threads[j]) {
                     "$reason Confirm a fresh session to use the new settings."
                 } else { "Confirm a fresh session to use the new settings." }
             }
@@ -468,7 +496,7 @@ priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) 
     } else if op == "report" && w.threads[i].parent > 0 && w.threads[i].owner == 0 && !w.threads[i].busy && !w.threads[i].history.is_empty() {
         let parent = w.threads[i].parent - 1
         let last = w.threads[i].history.len() - 1
-        if !w.threads[i].history[last].mine && !w.threads[parent].busy && w.threads[i].status.is_empty() {
+        if bots.is_reply(w.threads[i].history[last]) && !w.threads[parent].busy && w.threads[i].status.is_empty() {
             let result = "${w.threads[i].name}\n${w.threads[i].history[last].text}"
             w.threads[parent].shared.push("\n$result")
             w.threads[parent].history.push(bots.Message { mine: false, text: move result })

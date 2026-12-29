@@ -179,7 +179,7 @@ priv fn complete_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64, turn:
     let reason = error_status(error,fallback)
     let stopped = status == "interrupted" || w.threads[i].stopping || kind == "interrupted"
     if stopped {
-        let message = if kind == "interrupted" { reason.clone() } else { "Interrupted. Check the last action before trying again." }
+        let message = if kind == "interrupted" { reason.clone() } else { check_first }
         finish(mut w.threads[i],mut runtime.runs[i],"interrupted",message)
     } else {
         let state = if kind.is_empty() { "failed" } else { "waiting" }
@@ -203,6 +203,7 @@ priv fn changed_files(mut run: Run, item: std.json.Cursor) fails { std.json.Bad 
 priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, started: bool) {
     let kind = val(item,"type")
     let id = val(item,"id")
+    if kind == "commandExecution" || kind == "fileChange" || kind == "mcpToolCall" { run.acted = true }
     if kind == "agentMessage" {
         let commentary = val(item,"phase") == "commentary"
         if started {

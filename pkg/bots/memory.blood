@@ -166,12 +166,23 @@ priv struct Said {
     priv text: str
 }
 
-/// The latest messages a new session has not seen, up to 16 KiB.
-priv fn earlier(w: Workspace, index: u64, end: u64) -> Vec<Said> {
+/// Where the conversation continues after the bot's latest reply, if a turn has ended without one since.
+priv fn unanswered_from(t: Thread, end: u64) -> u64 {
+    let first = end
+    let ended = false
+    while first > t.context_from && !is_reply(t.history[first - 1]) {
+        first -= 1
+        if !t.history[first].ended.is_empty() { ended = true }
+    }
+    if ended { first } else { end }
+}
+
+/// The latest messages a session has not seen, up to 16 KiB.
+priv fn earlier(w: Workspace, index: u64, start: u64, end: u64) -> Vec<Said> {
     let t = w.threads[index]
     let first = end
     let size: u64 = 0
-    while first > t.context_from {
+    while first > start {
         size += t.history[first - 1].text.len()
         if size > 16384 { break }
         first -= 1
@@ -180,7 +191,7 @@ priv fn earlier(w: Workspace, index: u64, end: u64) -> Vec<Said> {
     for i in first..end {
         let m = t.history[i]
         if m.thread > 0 || m.schedule > 0 || !m.files.is_empty() { continue }
-        let from = if m.mine { "user" } else if m.from > 0 { w.threads[m.from - 1].name.clone() } else { "you" }
+        let from = if m.mine { "user" } else if !m.ended.is_empty() { "status" } else if m.unfinished { "you, unfinished" } else if m.from > 0 { w.threads[m.from - 1].name.clone() } else { "you" }
         said.push(Said { from: from, text: m.text.clone() })
     }
     said
@@ -209,7 +220,9 @@ pub fn turn_input(w: Workspace, index: u64, cause: Cause, fresh: bool) -> str {
     let text = if wake || request { "" } else if on_task(t) && !t.history[last - 1].mine { t.history[0].text.clone() } else { t.history[last - 1].text.clone() }
     let due: Option<u64> = if cause == .Schedule { current(t) } else { .None }
     let selected = if due is .Some(at) { recall(w,index,t.schedules[at].task) } else { recall(w,index,text) }
-    let unseen = if !fresh { [] } else if wake { earlier(w,index,last) } else if request || on_task(t) && !t.history[last - 1].mine { [] } else { earlier(w,index,last - 1) }
+    let end = if wake { last } else { last - 1 }
+    let start = if fresh { t.context_from } else { unanswered_from(t,end) }
+    let unseen = if request || !wake && on_task(t) && !t.history[last - 1].mine { [] } else { earlier(w,index,start,end) }
     if !wake && !request && selected.is_empty() && t.shared.is_empty() && unseen.is_empty() { return text }
     let out = ""
     if t.owner == 0 { field(mut out,"privateMemory",std.json.encode(selected)) }

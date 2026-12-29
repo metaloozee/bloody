@@ -57,6 +57,16 @@ Draw a fill or an outline only around a message or something the user can act on
 - **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. It opens and closes without animation. Escape or a click outside cancels.
 - **Usage.** Has a section for each installed provider, with one line for each limit it reports, plus any credit balance.
 - **Icons.** Three places have them. In a header or the composer, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. Rows, sheets and buttons with a name have none, and nothing has an arrow to say it opens. Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`.
+- **Ended work.** A turn that ends without a reply leaves one line in `muted` text at the left of the column, without a bubble, after the request it belongs to. Its text can be selected. It gives the outcome, then the reason. A partial reply keeps its bubble above the line. The same reason isn’t repeated below the conversation. A failed or interrupted turn counts as unread once, partial reply included. A stopped one doesn’t. [ADR 0005](../adr/0005-ended-work-leaves-a-line.md)
+| The turn | Its line |
+| --- | --- |
+| Failed | “Failed. Codex finished without a confirmed reply. Review activity before trying again.” |
+| Was cut off partway through its reply | “Interrupted. Check the last action before trying again. The reply above is unfinished.” |
+| Was refused by the provider | “Codex hit an account or usage limit. Check your allowance and try again when it resets.” |
+| Was stopped by the user | “Stopped.” |
+| Was stopped by the user after an action had started | “Stopped. Check the last action before trying again.” |
+| Ran a schedule | The schedule’s title comes first: “Morning review failed.” |
+
 
 ## Keyboard
 

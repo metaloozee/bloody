@@ -44,6 +44,6 @@ If upgrading from the original Linux preview, stop the old background service be
 This milestone covers one Codex account and one Claude account, with specialists the user creates and side threads that bots start, including work they hand to each other. Live browser views and other providers remain future work.
 
 - Product scope, vocabulary and target contracts. [PRD](PRD.md), [glossary](GLOSSARY.md), [domain model](docs/specs/01-domain.md)
-- Layout and visual scale. [Interface](docs/specs/08-interface.md), [ADR 0001](docs/adr/0001-conversation-first-interface.md), [ADR 0002](docs/adr/0002-bots-report-back.md), [ADR 0003](docs/adr/0003-bots-ask-each-other.md), [ADR 0004](docs/adr/0004-claude-code.md)
+- Layout and visual scale. [Interface](docs/specs/08-interface.md), [ADR 0001](docs/adr/0001-conversation-first-interface.md), [ADR 0002](docs/adr/0002-bots-report-back.md), [ADR 0003](docs/adr/0003-bots-ask-each-other.md), [ADR 0004](docs/adr/0004-claude-code.md), [ADR 0005](docs/adr/0005-ended-work-leaves-a-line.md)
 - Conversation and model behavior. [Response guide](docs/specs/02-responses.md), [providers](docs/specs/03-providers.md), [notifications](docs/specs/05-notifications.md), [schedules](docs/specs/06-schedules.md), [views](docs/specs/09-views.md)
 - Local data and context. [Workspace persistence](docs/specs/04-persistence.md), [saved memory](docs/specs/07-memory.md)
