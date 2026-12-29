@@ -1,5 +1,8 @@
+#define _GNU_SOURCE
 #include "desktop.h"
 #include <errno.h>
+#include <dlfcn.h>
+#include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <json-c/json.h>
 #include <signal.h>
@@ -18,20 +21,23 @@ typedef struct {
 } Conversation;
 typedef struct {
   Widget *box, *title, *list, *scroll, *entry, *entry_scroll, *placeholder,
-      *send, *status_row, *working, *status, *activity, *detail, *tool,
-      *approval, *action, *dock, *avatar, *recover, *choose, *share;
+      *send, *status_row, *status, *activity, *approval, *action, *dock, *recover,
+      *choose, *share, *leave, *latest;
   GPtrArray *bubbles;
   Conversation *chat;
-  guint index, rendered, align_id;
+  guint index, rendered, align_id, back, author, bot;
+  enum { CLEAR, CHOOSE_MODEL, RECONNECT_PROVIDER } way;
   int width;
-  gboolean mine, busy, enabled, stopping, retry, adjusting, answered;
-  char *token;
+  gboolean mine, spoke, busy, enabled, stopping, retry, adjusting, answered, worked;
+  char *token, *provider;
 } Panel;
 typedef struct {
   Widget *button, *name, *busy, *unread;
+  Widget *face;
+  guint look;
 } Row;
 typedef struct {
-  Widget *layer, *shade, *card, *body, *actions, *cancel, *ok;
+  Widget *layer, *card, *body, *actions, *cancel, *ok;
   GMainLoop *loop;
   int response;
 } Sheet;
@@ -46,23 +52,42 @@ typedef struct {
   gboolean always;
 } Memory;
 
+typedef struct {
+  guint64 id;
+  char *title, *task, *cadence, *next;
+  gboolean paused, stopped, running;
+  GPtrArray *runs;
+} Schedule;
+
 static Panel panels[2], *current;
-static Widget *window, *stage, *sidebar, *views, *bots,
+static Widget *window, *stage, *sidebar, *show_sidebar, *views, *bots,
     *service_notice;
 static guint selected, side, rendered_selected, bot_count,
     memory_count, memory_reserved;
-static GPtrArray *models, *bot_rows, *memories;
+static GPtrArray *models, *bot_rows, *bot_ids, *memories;
 static GHashTable *conversations;
 static GList *sheets;
-static GPtrArray *limits;
-static char *usage_state, *usage_reason, *usage_credits;
+/* The programs that run bots, each with the account signed in to it. */
+typedef struct {
+  const char *name;
+  char *account, *connection, *usage, *reason, *credits;
+  GPtrArray *limits;
+  gboolean connected, installed;
+} Provider;
+static Provider providers[] = {{.name = "Codex"}, {.name = "Claude"}};
+typedef struct {
+  guint provider;
+  char *id, *name;
+} Model;
 static Widget *usage_list;
 static gboolean usage_asked;
 static Widget *memory_list, *memory_add;
-static char *model, *account, *connection, *state, *pending_model;
-static guint mode, pending_mode;
-static gboolean ready, owner_active, workspace_active, has_session,
-    pending_settings, memory_changed, has_side, reconnect_available, connected;
+static GPtrArray *schedules;
+static void (*schedules_changed)(void);
+static char *model, *state;
+static guint provider, mode;
+static gboolean ready, owner_active, stops_work, has_session,
+    pending_settings, memory_changed, has_side, reconnect_available;
 static enum { SIDEBAR_AUTO, SIDEBAR_OPEN, SIDEBAR_CLOSED } sidebar_choice;
 static const char *permission_names[] = {"Ask me", "Approve for me", "Full access"};
 static int fd;
@@ -90,16 +115,48 @@ static Widget *label(const char *text, const char *css) {
   style(w, css);
   return w;
 }
-static Widget *dots(void) {
-  Widget *w = box(GTK_ORIENTATION_HORIZONTAL, 4);
-  style(w, "dots");
-  gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
-  for (int i = 0; i < 3; i++) {
-    Widget *dot = box(GTK_ORIENTATION_HORIZONTAL, 0);
-    style(dot, "dot");
-    add(w, dot, 0);
-  }
-  gtk_widget_show_all(w);
+/* Tells keyboard users where they are. The frame is what looks like the control when the control has no edge of its own. */
+static gboolean frame_focus(Widget *w, GdkEventFocus *event, Widget *frame) {
+  set_class(frame, "focused", event->in);
+  return FALSE;
+}
+static void ring(Widget *control, Widget *frame) {
+  g_signal_connect(control, "focus-in-event", G_CALLBACK(frame_focus), frame);
+  g_signal_connect(control, "focus-out-event", G_CALLBACK(frame_focus), frame);
+}
+/* Tab goes from control to control. Words are not one, so it passes them by.
+   Arrow keys still reach them to select and copy. */
+static gboolean pass_words(Widget *w, GtkDirectionType direction, gpointer unused) {
+  gboolean tab = direction == GTK_DIR_TAB_FORWARD || direction == GTK_DIR_TAB_BACKWARD;
+  if (tab && w != panels[0].latest && w != panels[1].latest)
+    g_signal_stop_emission_by_name(w, "focus");
+  return FALSE;
+}
+static Widget *selectable(Widget *text) {
+  gtk_label_set_selectable(GTK_LABEL(text), TRUE);
+  g_signal_connect(text, "focus", G_CALLBACK(pass_words), NULL);
+  return text;
+}
+/* A region that has more than it shows is a stop, and the arrow keys scroll it. */
+static void scroll_stop(GtkAdjustment *a, Widget *scroll) {
+  gtk_widget_set_can_focus(scroll, gtk_adjustment_get_upper(a) - gtk_adjustment_get_page_size(a) >= 1);
+}
+static gboolean scroll_key(Widget *w, GdkEventKey *key, gpointer unused) {
+  gboolean handled = FALSE;
+  if (!gtk_widget_is_focus(w) || (key->keyval != GDK_KEY_Up && key->keyval != GDK_KEY_Down))
+    return FALSE;
+  g_signal_emit_by_name(w, "scroll-child",
+                        key->keyval == GDK_KEY_Up ? GTK_SCROLL_STEP_UP : GTK_SCROLL_STEP_DOWN, FALSE, &handled);
+  return TRUE;
+}
+static Widget *scroller(const char *name) {
+  Widget *w = gtk_scrolled_window_new(NULL, NULL);
+  GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w));
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(w), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  g_object_set(gtk_widget_get_accessible(w), "accessible-name", name, NULL);
+  gtk_widget_set_can_focus(w, FALSE);
+  g_signal_connect(a, "changed", G_CALLBACK(scroll_stop), w);
+  g_signal_connect(w, "key-press-event", G_CALLBACK(scroll_key), NULL);
   return w;
 }
 static Widget *button(const char *text, GCallback cb, void *data) {
@@ -116,16 +173,33 @@ static Widget *icon_button(const char *icon, const char *name, GCallback cb,
   g_signal_connect(w, "clicked", cb, data);
   return w;
 }
-static void set_face(Widget *w, guint bot, int size) {
+static void accessible_name(Widget *w, const char *s) {
+  g_object_set(gtk_widget_get_accessible(w), "accessible-name", s, NULL);
+}
+/* Portraits in faces.png, left to right. A look is a position there plus one. */
+static const char *const portraits[] = {
+    "Blue helmet", "Winter hat", "Leaves", "Cap", "Wings", "Fins",
+    "Cat ears", "Wizard hat", "Bear ears", "Antlers", "Horns", "Halo"};
+static guint automatic_look(guint bot) {
+  static const guint looks[] = {11, 3, 4, 8, 6, 7, 1, 9, 10, 5, 2, 12};
+  return looks[bot ? 1 + (bot - 1) % (G_N_ELEMENTS(looks) - 1) : 0];
+}
+static guint look_of(guint bot) {
+  Row *row = bot < bot_ids->len ? g_ptr_array_index(bot_ids, bot) : NULL;
+  return row && row->look ? row->look : automatic_look(bot);
+}
+static void set_look(Widget *w, guint look, int size) {
   static GdkPixbuf *sheet;
-  static const int looks[] = {10, 2, 3, 7, 5, 6, 0, 8, 9, 4, 1, 11};
+  /* The widget remembers its look, so redrawing it costs nothing. */
+  if (g_object_get_data(G_OBJECT(w), "look") == GUINT_TO_POINTER(look))
+    return;
   if (!sheet)
     sheet = gdk_pixbuf_new_from_resource("/bloody/faces.png", NULL);
   if (!sheet)
     return;
-  int look = looks[bot ? 1 + (bot - 1) % (G_N_ELEMENTS(looks) - 1) : 0];
+  g_object_set_data(G_OBJECT(w), "look", GUINT_TO_POINTER(look));
   int scale = gtk_widget_get_scale_factor(window);
-  g_autoptr(GdkPixbuf) art = gdk_pixbuf_new_subpixbuf(sheet, look * 48, 0, 48, 48);
+  g_autoptr(GdkPixbuf) art = gdk_pixbuf_new_subpixbuf(sheet, (look - 1) * 48, 0, 48, 48);
   g_autoptr(GdkPixbuf) sized =
       gdk_pixbuf_scale_simple(art, size * scale, size * scale,
                               size * scale % 48 ? GDK_INTERP_HYPER : GDK_INTERP_NEAREST);
@@ -153,9 +227,6 @@ static void set(Widget *w, const char *s, size_t len) {
     return;
   g_autofree char *copy = len ? g_strndup(s, len) : g_strdup("");
   gtk_label_set_text(GTK_LABEL(w), copy);
-}
-static void accessible_name(Widget *w, const char *s) {
-  g_object_set(gtk_widget_get_accessible(w), "accessible-name", s, NULL);
 }
 static char *buffer_text(GtkTextBuffer *buffer) {
   GtkTextIter first, last;
@@ -247,8 +318,6 @@ static gboolean submit(const char *op, guint i, const char *text,
   struct json_object *o = request(op, i, text);
   if (key)
     json_object_object_add(o, key, json_object_new_string(value));
-  if (!strcmp(op, "settings"))
-    json_object_object_add(o, "model", json_object_new_string(text));
   return send_request(o);
 }
 static void set_column(Panel *p, int margin) {
@@ -258,22 +327,134 @@ static void set_column(Panel *p, int margin) {
     gtk_widget_set_margin_end(column[i], margin);
   }
 }
+/* Window buttons sit in whichever header is at the window's edge, on the side the desktop puts them. */
+static Widget *controls[4][2];
+/* The right pane shows either a side thread or one of these views over it. */
+static Widget *hide_sidebar;
+static struct {
+  enum { NOTHING, PREVIEW, ACTIVITY } kind;
+  Widget *box, *title, *close, *scroll, *text, *image, *note, *opener;
+  guint owner;
+  char *path, *shown;
+  gint64 changed, size;
+  GString *output;
+} viewer;
+static void window_control(Widget *w, void *name) {
+  if (!strcmp(name, "close"))
+    gtk_window_close(GTK_WINDOW(window));
+  else if (!strcmp(name, "minimize"))
+    gtk_window_iconify(GTK_WINDOW(window));
+  else if (gtk_window_is_maximized(GTK_WINDOW(window)))
+    gtk_window_unmaximize(GTK_WINDOW(window));
+  else
+    gtk_window_maximize(GTK_WINDOW(window));
+}
+static gboolean maximized;
+static void fill_controls(void) {
+  static const char *const known[][2] = {
+      {"minimize", "Minimize"}, {"maximize", "Maximize"}, {"close", "Close"}};
+  g_autofree char *layout = NULL;
+  g_object_get(gtk_settings_get_default(), "gtk-decoration-layout", &layout, NULL);
+  g_auto(GStrv) sides = g_strsplit(layout ? layout : ":close", ":", 2);
+  gboolean large = maximized;
+  for (guint region = 0; region < G_N_ELEMENTS(controls); region++)
+    for (guint right = 0; right < 2 && sides[0]; right++) {
+      Widget *holder = controls[region][right], *had = gtk_container_get_focus_child(GTK_CONTAINER(holder));
+      const char *name = had && gtk_widget_is_focus(had) ? g_object_get_data(G_OBJECT(had), "name") : NULL;
+      clear(holder);
+      g_auto(GStrv) names = g_strsplit(right && sides[1] ? sides[1] : right ? "" : sides[0], ",", -1);
+      for (guint i = 0; names[i]; i++)
+        for (guint k = 0; k < G_N_ELEMENTS(known); k++)
+          if (!strcmp(g_strstrip(names[i]), known[k][0])) {
+            gboolean restore = large && k == 1;
+            g_autofree char *icon = g_strdup_printf("bloody-%s-symbolic", restore ? "restore" : known[k][0]);
+            Widget *w = icon_button(icon, restore ? "Restore" : known[k][1],
+                                    G_CALLBACK(window_control), (void *)known[k][0]);
+            g_object_set_data(G_OBJECT(w), "name", (void *)known[k][0]);
+            add(holder, w, 0);
+            gtk_widget_show_all(w);
+            /* Maximizing swaps this button for Restore. */
+            if (name == known[k][0])
+              gtk_widget_grab_focus(w);
+          }
+    }
+}
+static gboolean window_state(Widget *w, GdkEventWindowState *event, gpointer unused) {
+  /* GtkWindow itself learns this only after the handlers have run. */
+  if (event->changed_mask & GDK_WINDOW_STATE_MAXIMIZED) {
+    maximized = (event->new_window_state & GDK_WINDOW_STATE_MAXIMIZED) != 0;
+    fill_controls();
+  }
+  return FALSE;
+}
+static gboolean header_event(Widget *w, GdkEvent *event, gpointer unused) {
+  static double x, y;
+  static gboolean held;
+  if (event->type == GDK_2BUTTON_PRESS && event->button.button == 1) {
+    held = FALSE;
+    window_control(NULL, "maximize");
+  } else if (event->type == GDK_BUTTON_PRESS && event->button.button == 1) {
+    held = TRUE;
+    x = event->button.x_root;
+    y = event->button.y_root;
+  } else if (event->type == GDK_BUTTON_PRESS && event->button.button == 3) {
+    gdk_window_show_window_menu(gtk_widget_get_window(window), event);
+  } else if (event->type == GDK_BUTTON_RELEASE) {
+    held = FALSE;
+  } else if (event->type == GDK_MOTION_NOTIFY && held &&
+             gtk_drag_check_threshold(w, x, y, event->motion.x_root, event->motion.y_root)) {
+    held = FALSE;
+    gtk_window_begin_move_drag(GTK_WINDOW(window), 1, x, y, event->motion.time);
+  } else {
+    return FALSE;
+  }
+  return TRUE;
+}
+/* A header is also the window's title bar. */
+static Widget *header(Widget *parent, guint region) {
+  Widget *handle = gtk_event_box_new(), *bar = box(GTK_ORIENTATION_HORIZONTAL, 8);
+  style(bar, "header");
+  gtk_widget_add_events(handle, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_BUTTON1_MOTION_MASK);
+  g_signal_connect(handle, "event", G_CALLBACK(header_event), NULL);
+  for (guint right = 0; right < 2; right++) {
+    Widget *holder = controls[region][right] = box(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_no_show_all(holder, TRUE);
+    if (right)
+      gtk_box_pack_end(GTK_BOX(bar), holder, FALSE, FALSE, 0);
+    else
+      add(bar, holder, 0);
+  }
+  gtk_container_add(GTK_CONTAINER(handle), bar);
+  add(parent, handle, 0);
+  return bar;
+}
+static void place_controls(gboolean narrow, gboolean open) {
+  guint last = viewer.kind ? 3 : has_side ? 2 : 1;
+  guint left = open ? 0 : narrow ? last : 1;
+  guint right = narrow && open ? 0 : last;
+  for (guint i = 0; i < G_N_ELEMENTS(controls); i++) {
+    gtk_widget_set_visible(controls[i][0], i == left);
+    gtk_widget_set_visible(controls[i][1], i == right);
+  }
+}
 static void update_layout(void) {
   int width = gtk_widget_get_allocated_width(window);
-  gboolean narrow = width < NARROW;
+  gboolean narrow = width < NARROW, two = has_side || viewer.kind;
   gboolean open = sidebar_choice == SIDEBAR_OPEN ||
                   (sidebar_choice == SIDEBAR_AUTO && !narrow &&
-                   (!has_side || width > 1180));
+                   (!two || width > 1180));
   gtk_widget_set_hexpand(sidebar, narrow);
   gtk_widget_set_visible(sidebar, open);
   gtk_widget_set_visible(views, !(narrow && open));
-  gtk_widget_set_visible(panels[0].box, !(narrow && has_side));
-  if (has_side != gtk_widget_get_visible(panels[1].box))
+  gtk_widget_set_visible(panels[0].box, !(narrow && two));
+  if (two != (gtk_widget_get_visible(panels[1].box) || gtk_widget_get_visible(viewer.box)))
     /* Centring margins measured for one pane would push the window wider with two. */
     for (guint i = 0; i < G_N_ELEMENTS(panels); i++)
       set_column(&panels[i], 16);
-  gtk_widget_set_visible(panels[1].box, has_side);
-  gtk_widget_set_visible(panels[0].avatar, !open);
+  gtk_widget_set_visible(panels[1].box, has_side && !viewer.kind);
+  gtk_widget_set_visible(viewer.box, viewer.kind != NOTHING);
+  gtk_widget_set_visible(show_sidebar, !open);
+  place_controls(narrow, open);
 }
 static gboolean layout_later(gpointer unused) {
   update_layout();
@@ -296,6 +477,7 @@ static void switch_bot(Widget *w, void *id) {
   if (selected != next || gtk_widget_get_allocated_width(window) < NARROW) {
     selected = next;
     side = 0;
+    viewer.kind = NOTHING;
     redraw();
   }
   update_layout();
@@ -303,14 +485,155 @@ static void switch_bot(Widget *w, void *id) {
 }
 static void switch_side(Widget *w, void *id) {
   side = GPOINTER_TO_UINT(id);
+  viewer.kind = NOTHING;
   leave_sidebar();
   redraw();
   update_layout();
   gtk_widget_grab_focus(panels[side != 0].entry);
 }
+/* A thread inside another returns to it. */
+static void leave_side(Widget *w, void *unused) {
+  switch_side(w, GUINT_TO_POINTER(panels[1].back));
+}
+/* Commands print for a terminal. Drop colours and cursor moves, and keep the last of each rewritten line. */
+static void add_plain(GString *out, const char *text, size_t n) {
+  size_t line = out->len;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = text[i];
+    if (c == 27 && i + 1 < n && text[i + 1] == '[') {
+      for (i += 2; i < n && !(text[i] >= '@' && text[i] <= '~'); i++) {}
+    } else if (c == 27 && i + 1 < n && text[i + 1] == ']') {
+      for (i += 2; i < n && text[i] != 7 && !(text[i] == 27 && i + 1 < n && text[i + 1] == '\\'); i++) {}
+      i += i < n && text[i] == 27;
+    } else if (c == 27) {
+      i++;
+    } else if (c == '\r') {
+      if (i + 1 < n && text[i + 1] != '\n')
+        g_string_truncate(out, line);
+    } else if (c == '\n' || c == '\t' || c >= 32) {
+      g_string_append_c(out, c);
+      if (c == '\n')
+        line = out->len;
+    }
+  }
+}
+static void view_text(const char *text) {
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(viewer.text));
+  gtk_text_buffer_set_text(buffer, text, -1);
+}
+static void view_only(Widget *shown) {
+  gboolean inside = gtk_container_get_focus_child(GTK_CONTAINER(viewer.box)) != NULL;
+  Widget *all[] = {viewer.text, viewer.image, viewer.note};
+  for (guint i = 0; i < G_N_ELEMENTS(all); i++)
+    gtk_widget_set_visible(all[i], all[i] == shown);
+  if (inside && !gtk_window_get_focus(GTK_WINDOW(window)))
+    gtk_widget_grab_focus(viewer.close);
+}
+static void view_note(const char *text) {
+  gtk_label_set_text(GTK_LABEL(viewer.note), text);
+  view_only(viewer.note);
+}
+/* Reads the file as it is now. It can change while it is open, so this runs again on every update. */
+static void load_preview(void) {
+  GStatBuf there;
+  gboolean exists = !g_stat(viewer.path, &there);
+  gint64 changed = exists ? (gint64)there.st_mtime : -1, size = exists ? (gint64)there.st_size : -1;
+  if (viewer.shown && !strcmp(viewer.shown, viewer.path) && viewer.changed == changed && viewer.size == size)
+    return;
+  replace(&viewer.shown, viewer.path, strlen(viewer.path));
+  viewer.changed = changed;
+  viewer.size = size;
+  if (!exists) {
+    view_note("This file is no longer there.");
+    return;
+  }
+  if (!S_ISREG(there.st_mode)) {
+    view_note("This file can’t be shown.");
+    return;
+  }
+  g_autofree char *type = g_content_type_guess(viewer.path, NULL, 0, NULL);
+  if (g_str_has_prefix(type, "image/") && size <= 32 * 1024 * 1024) {
+    int width, height;
+    int room = MAX(200, gtk_widget_get_allocated_width(views) / 2 - 32);
+    if (gtk_widget_get_allocated_width(window) < NARROW)
+      room = gtk_widget_get_allocated_width(window) - 32;
+    if (gdk_pixbuf_get_file_info(viewer.path, &width, &height) && width > 0 && height > 0) {
+      int scale = gtk_widget_get_scale_factor(window);
+      g_autoptr(GdkPixbuf) art = gdk_pixbuf_new_from_file_at_size(
+          viewer.path, MIN(width, room * scale), MIN(height, 4096), NULL);
+      if (art) {
+        cairo_surface_t *surface = gdk_cairo_surface_create_from_pixbuf(art, scale, NULL);
+        gtk_image_set_from_surface(GTK_IMAGE(viewer.image), surface);
+        cairo_surface_destroy(surface);
+        view_only(viewer.image);
+        return;
+      }
+    }
+  }
+  g_autofree char *text = NULL;
+  gsize length;
+  if (size > 1024 * 1024)
+    view_note("This file is too large to show.");
+  else if (!g_file_get_contents(viewer.path, &text, &length, NULL) || !g_utf8_validate(text, length, NULL))
+    view_note("This file can’t be shown.");
+  else {
+    view_text(text);
+    view_only(viewer.text);
+  }
+}
+static void view_commands(void) {
+  replace(&viewer.shown, "", 0);
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(viewer.text));
+  g_autofree char *text = g_utf8_make_valid(viewer.output->str, viewer.output->len);
+  g_autofree char *before = buffer_text(buffer);
+  view_only(viewer.text);
+  if (!strcmp(before, text))
+    return;
+  GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(viewer.scroll));
+  gboolean follow = gtk_adjustment_get_value(a) + gtk_adjustment_get_page_size(a) >=
+                    gtk_adjustment_get_upper(a) - 24;
+  view_text(text);
+  if (follow) {
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(buffer, &end);
+    gtk_text_buffer_place_cursor(buffer, &end);
+    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(viewer.text), gtk_text_buffer_get_insert(buffer), 0, TRUE, 0, 1);
+  }
+}
+static void open_view(Widget *opener, guint owner, const char *path) {
+  viewer.kind = path ? PREVIEW : ACTIVITY;
+  viewer.owner = owner;
+  g_set_weak_pointer(&viewer.opener, opener);
+  view_text("");
+  if (path) {
+    g_autofree char *name = g_path_get_basename(path);
+    replace(&viewer.shown, "", 0);
+    replace(&viewer.path, path, strlen(path));
+    gtk_label_set_text(GTK_LABEL(viewer.title), name);
+  } else {
+    gtk_label_set_text(GTK_LABEL(viewer.title), "Activity");
+  }
+  accessible_name(viewer.text, gtk_label_get_text(GTK_LABEL(viewer.title)));
+  leave_sidebar();
+  update_layout();
+  redraw();
+  gtk_widget_grab_focus(gtk_widget_get_mapped(viewer.text) ? viewer.text : viewer.close);
+}
+static void open_activity(Widget *w, Panel *p) {
+  open_view(w, p->index, NULL);
+}
+static void leave_view(Widget *w, void *unused) {
+  viewer.kind = NOTHING;
+  update_layout();
+  gboolean back = viewer.opener && gtk_widget_get_mapped(viewer.opener);
+  gtk_widget_grab_focus(back ? viewer.opener : panels[has_side].entry);
+  g_clear_weak_pointer(&viewer.opener);
+}
 static void toggle(Widget *w, void *data) {
   sidebar_choice = gtk_widget_get_visible(sidebar) ? SIDEBAR_CLOSED : SIDEBAR_OPEN;
   update_layout();
+  /* The button that did this went with the sidebar, or came with it. */
+  gtk_widget_grab_focus(gtk_widget_get_visible(sidebar) ? hide_sidebar : show_sidebar);
 }
 static void on_decision(Widget *w, Panel *p) {
   if (!p->token || !*p->token)
@@ -407,10 +730,23 @@ static gboolean sheet_key(Widget *w, GdkEventKey *key, gpointer unused) {
     respond(sheet, GTK_RESPONSE_CANCEL);
     return TRUE;
   }
-  if (key->keyval != GDK_KEY_Tab && key->keyval != GDK_KEY_ISO_Left_Tab)
-    return FALSE;
-  GtkDirectionType direction = key->keyval == GDK_KEY_Tab && !(key->state & GDK_SHIFT_MASK)
-      ? GTK_DIR_TAB_FORWARD : GTK_DIR_TAB_BACKWARD;
+  GtkDirectionType direction;
+  switch (key->keyval) {
+  case GDK_KEY_Tab: case GDK_KEY_ISO_Left_Tab:
+    direction = key->state & GDK_SHIFT_MASK ? GTK_DIR_TAB_BACKWARD : GTK_DIR_TAB_FORWARD;
+    break;
+  case GDK_KEY_Up: direction = GTK_DIR_UP; break;
+  case GDK_KEY_Down: direction = GTK_DIR_DOWN; break;
+  case GDK_KEY_Left: direction = GTK_DIR_LEFT; break;
+  case GDK_KEY_Right: direction = GTK_DIR_RIGHT; break;
+  default: return FALSE;
+  }
+  if (direction > GTK_DIR_TAB_BACKWARD) {
+    /* Text and radio buttons use arrows themselves. Otherwise they move inside the sheet, never behind it. */
+    if (!gtk_window_propagate_key_event(GTK_WINDOW(window), key))
+      gtk_widget_child_focus(sheet->card, direction);
+    return TRUE;
+  }
   if (!gtk_widget_child_focus(sheet->card, direction)) {
     gtk_window_set_focus(GTK_WINDOW(window), NULL);
     gtk_widget_child_focus(sheet->card, direction);
@@ -421,21 +757,18 @@ static Widget *sheet_button(Sheet *sheet, Widget *parent, const char *text,
                             const char *css, int response) {
   Widget *w = button(text, G_CALLBACK(sheet_clicked), sheet);
   g_object_set_data(G_OBJECT(w), "response", GINT_TO_POINTER(response));
-  style(w, css);
+  if (css)
+    style(w, css);
   add(parent, w, 0);
   return w;
 }
 static Sheet *new_sheet(const char *name, const char *cancel, const char *ok) {
   Sheet *sheet = g_new0(Sheet, 1);
   sheet->loop = g_main_loop_new(NULL, FALSE);
-  sheet->layer = gtk_revealer_new();
-  gtk_revealer_set_transition_type(GTK_REVEALER(sheet->layer),
-                                   GTK_REVEALER_TRANSITION_TYPE_CROSSFADE);
-  gtk_revealer_set_transition_duration(GTK_REVEALER(sheet->layer), 150);
-  sheet->shade = gtk_event_box_new();
-  style(sheet->shade, sheets ? "clear" : "shade");
-  g_signal_connect(sheet->shade, "button-press-event", G_CALLBACK(shade_pressed), sheet);
-  sheet->card = box(GTK_ORIENTATION_VERTICAL, 24);
+  sheet->layer = gtk_event_box_new();
+  style(sheet->layer, sheets ? "clear" : "shade");
+  g_signal_connect(sheet->layer, "button-press-event", G_CALLBACK(shade_pressed), sheet);
+  sheet->card = box(GTK_ORIENTATION_VERTICAL, 16);
   style(sheet->card, "card");
   gtk_widget_set_halign(sheet->card, GTK_ALIGN_CENTER);
   gtk_widget_set_valign(sheet->card, GTK_ALIGN_CENTER);
@@ -446,14 +779,13 @@ static Sheet *new_sheet(const char *name, const char *cancel, const char *ok) {
   sheet->actions = box(GTK_ORIENTATION_HORIZONTAL, 8);
   Widget *end = box(GTK_ORIENTATION_HORIZONTAL, 8);
   if (cancel)
-    sheet->cancel = sheet_button(sheet, end, cancel, "plain", GTK_RESPONSE_CANCEL);
+    sheet->cancel = sheet_button(sheet, end, cancel, NULL, GTK_RESPONSE_CANCEL);
   if (ok)
     sheet->ok = sheet_button(sheet, end, ok, "primary", GTK_RESPONSE_OK);
   gtk_box_pack_end(GTK_BOX(sheet->actions), end, FALSE, FALSE, 0);
   add(sheet->card, sheet->body, 0);
   add(sheet->card, sheet->actions, 0);
-  gtk_container_add(GTK_CONTAINER(sheet->shade), sheet->card);
-  gtk_container_add(GTK_CONTAINER(sheet->layer), sheet->shade);
+  gtk_container_add(GTK_CONTAINER(sheet->layer), sheet->card);
   gtk_overlay_add_overlay(GTK_OVERLAY(stage), sheet->layer);
   return sheet;
 }
@@ -468,8 +800,9 @@ static int run_sheet(Sheet *sheet, Widget *focus) {
     gtk_widget_hide(below->card);
   sheets = g_list_prepend(sheets, sheet);
   gtk_widget_show_all(sheet->layer);
-  gtk_revealer_set_reveal_child(GTK_REVEALER(sheet->layer), TRUE);
   gtk_grab_add(sheet->layer);
+  if (!focus || !gtk_widget_get_visible(focus) || !gtk_widget_is_sensitive(focus))
+    focus = sheet->cancel ? sheet->cancel : sheet->ok;
   gtk_widget_grab_focus(focus);
   g_main_loop_run(sheet->loop);
   gtk_grab_remove(sheet->layer);
@@ -478,7 +811,7 @@ static int run_sheet(Sheet *sheet, Widget *focus) {
   if (below)
     gtk_widget_show(below->card);
   if (before) {
-    if (gtk_widget_get_mapped(before))
+    if (gtk_widget_get_mapped(before) && gtk_widget_is_sensitive(before))
       gtk_widget_grab_focus(before);
     g_object_unref(before);
   }
@@ -489,18 +822,49 @@ static void free_sheet(Sheet *sheet) {
   g_main_loop_unref(sheet->loop);
   g_free(sheet);
 }
+/* A control can go away while it has focus. The nearest one that is still there takes over, so focus is never nowhere. */
+static Widget *last_region;
+static gboolean keep_focus(gpointer unused) {
+  if (gtk_window_get_focus(GTK_WINDOW(window)) || !gtk_widget_get_mapped(window))
+    return G_SOURCE_REMOVE;
+  if (sheets) {
+    gtk_widget_child_focus(((Sheet *)sheets->data)->card, GTK_DIR_TAB_FORWARD);
+    return G_SOURCE_REMOVE;
+  }
+  Widget *next[] = {last_region == viewer.box ? viewer.close : last_region == panels[1].box ? panels[1].entry :
+                    last_region == sidebar ? hide_sidebar : panels[0].entry,
+                    panels[0].entry, panels[1].entry, viewer.close, hide_sidebar};
+  for (guint i = 0; i < G_N_ELEMENTS(next); i++)
+    if (gtk_widget_get_mapped(next[i])) {
+      gtk_widget_grab_focus(next[i]);
+      break;
+    }
+  return G_SOURCE_REMOVE;
+}
+static void focus_moved(GtkWindow *w, Widget *now, gpointer unused) {
+  Widget *regions[] = {sidebar, panels[0].box, panels[1].box, viewer.box};
+  if (!now)
+    g_idle_add(keep_focus, NULL);
+  for (guint i = 0; now && i < G_N_ELEMENTS(regions); i++)
+    if (gtk_widget_is_ancestor(now, regions[i]))
+      last_region = regions[i];
+}
+static void remember_size(void);
 /* Sheets run nested loops, so each has to finish before the window can go. */
 static gboolean close_window(gpointer unused) {
   for (GList *l = sheets; l; l = l->next)
     respond(l->data, GTK_RESPONSE_CANCEL);
   if (sheets)
     return G_SOURCE_CONTINUE;
+  remember_size();
   gtk_widget_destroy(window);
   return G_SOURCE_REMOVE;
 }
 static gboolean closing(Widget *w, GdkEvent *event, gpointer unused) {
-  if (!sheets)
+  if (!sheets) {
+    remember_size();
     return FALSE;
+  }
   g_idle_add(close_window, NULL);
   return TRUE;
 }
@@ -508,14 +872,14 @@ static gboolean confirm(const char *question, const char *detail, const char *ve
   Sheet *sheet = new_sheet(question, "Cancel", verb);
   gtk_box_set_spacing(GTK_BOX(sheet->body), 4);
   add(sheet->body, wrapped(question, "heading", 32), 0);
-  add(sheet->body, wrapped(detail, "muted", 32), 0);
+  add(sheet->body, wrapped(detail, "note", 32), 0);
   gboolean ok = run_sheet(sheet, sheet->cancel) == GTK_RESPONSE_OK;
   free_sheet(sheet);
   return ok;
 }
 static Widget *field(Widget *parent, const char *text, Widget *control) {
   Widget *column = box(GTK_ORIENTATION_VERTICAL, 4);
-  Widget *name = label(text, "label");
+  Widget *name = label(text, "words");
   gtk_label_set_xalign(GTK_LABEL(name), 0);
   gtk_label_set_mnemonic_widget(GTK_LABEL(name), control);
   add(column, name, 0);
@@ -529,8 +893,10 @@ static Widget *text_area(const char *name, int height, Widget **scroll) {
   gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(text), FALSE);
   accessible_name(text, name);
   *scroll = gtk_scrolled_window_new(NULL, NULL);
+  gtk_widget_set_can_focus(*scroll, FALSE);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(*scroll), GTK_POLICY_NEVER,
                                  GTK_POLICY_AUTOMATIC);
+  ring(text, *scroll);
   gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(*scroll), height);
   gtk_container_add(GTK_CONTAINER(*scroll), text);
   style(*scroll, "field");
@@ -539,30 +905,82 @@ static Widget *text_area(const char *name, int height, Widget **scroll) {
 static void name_changed(GtkEntry *entry, Sheet *sheet) {
   gtk_widget_set_sensitive(sheet->ok, has_text(gtk_entry_get_text(entry)));
 }
+typedef struct {
+  Widget *button, *face;
+  guint look;
+  int size;
+} Portrait;
+static void show_portrait(Portrait *p, guint look) {
+  p->look = look;
+  set_look(p->face, look, p->size);
+  g_autofree char *spoken = g_strdup_printf("Portrait, %s", portraits[look - 1]);
+  accessible_name(p->button, spoken);
+}
+static void pick_portrait(Portrait *p) {
+  Sheet *sheet = new_sheet("Portrait", "Cancel", NULL);
+  Widget *grid = gtk_grid_new(), *focus = NULL;
+  gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
+  add(sheet->body, wrapped("Portrait", "heading", 40), 0);
+  for (guint i = 0; i < G_N_ELEMENTS(portraits); i++) {
+    Widget *face = gtk_image_new(), *holder = box(GTK_ORIENTATION_HORIZONTAL, 0);
+    Widget *w = sheet_button(sheet, holder, "", "portrait", i + 1);
+    gtk_container_remove(GTK_CONTAINER(w), gtk_bin_get_child(GTK_BIN(w)));
+    set_look(face, i + 1, 48);
+    gtk_container_add(GTK_CONTAINER(w), face);
+    accessible_name(w, portraits[i]);
+    set_class(w, "selected", p->look == i + 1);
+    if (p->look == i + 1)
+      focus = w;
+    gtk_box_set_child_packing(GTK_BOX(holder), w, TRUE, TRUE, 0, GTK_PACK_START);
+    gtk_grid_attach(GTK_GRID(grid), holder, i % 4, i / 4, 1, 1);
+  }
+  add(sheet->body, grid, 0);
+  int picked = run_sheet(sheet, focus);
+  if (picked > 0)
+    show_portrait(p, picked);
+  free_sheet(sheet);
+}
+static void portrait_button(Portrait *p, Sheet *sheet, Widget *parent, int size, int response) {
+  p->size = size;
+  p->button = sheet_button(sheet, parent, "", "portrait", response);
+  p->face = gtk_image_new();
+  gtk_container_remove(GTK_CONTAINER(p->button), gtk_bin_get_child(GTK_BIN(p->button)));
+  gtk_container_add(GTK_CONTAINER(p->button), p->face);
+}
 static void new_bot(Widget *w, void *unused) {
   if (!ready)
     return;
   Sheet *sheet = new_sheet("New bot", "Cancel", "Create");
-  Widget *name = gtk_entry_new(), *face = gtk_image_new(), *scroll;
+  Widget *name = gtk_entry_new(), *scroll;
+  enum { PICK_PORTRAIT = 1 };
+  Portrait portrait;
+  guint assigned = automatic_look(g_hash_table_size(conversations));
   Widget *role = text_area("Instructions", 72, &scroll);
-  set_face(face, g_hash_table_size(conversations), 96);
-  add(sheet->body, face, 0);
+  portrait_button(&portrait, sheet, sheet->body, 48, PICK_PORTRAIT);
+  gtk_widget_set_halign(portrait.button, GTK_ALIGN_START);
+  show_portrait(&portrait, assigned);
   gtk_entry_set_max_length(GTK_ENTRY(name), 48);
   field(sheet->body, "Name", name);
   field(sheet->body, "Instructions", scroll);
   g_signal_connect(name, "changed", G_CALLBACK(name_changed), sheet);
   g_signal_connect(name, "activate", G_CALLBACK(sheet_activated), sheet);
   name_changed(GTK_ENTRY(name), sheet);
-  if (run_sheet(sheet, name) == GTK_RESPONSE_OK) {
+  int response = run_sheet(sheet, name);
+  while (response == PICK_PORTRAIT && ready) {
+    pick_portrait(&portrait);
+    response = run_sheet(sheet, portrait.button);
+  }
+  if (response == GTK_RESPONSE_OK) {
     g_autofree char *instructions = buffer_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(role)));
-    submit("new", selected, gtk_entry_get_text(GTK_ENTRY(name)), "role", instructions);
+    struct json_object *o = request("new", selected, gtk_entry_get_text(GTK_ENTRY(name)));
+    json_object_object_add(o, "role", json_object_new_string(instructions));
+    json_object_object_add(o, "face", json_object_new_int(portrait.look));
+    send_request(o);
   }
   free_sheet(sheet);
 }
-static Widget *detail_scroll(Widget *child, int height) {
-  Widget *w = gtk_scrolled_window_new(NULL, NULL);
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(w), GTK_POLICY_NEVER,
-                                 GTK_POLICY_AUTOMATIC);
+static Widget *detail_scroll(const char *name, Widget *child, int height) {
+  Widget *w = scroller(name);
   gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(w), TRUE);
   gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(w), height);
   gtk_container_add(GTK_CONTAINER(w), child);
@@ -599,25 +1017,37 @@ static void forget(Widget *w, gpointer unused) {
   json_object_object_add(o, "id", json_object_new_uint64(id));
   send_request(o);
 }
+static gboolean show_focus(gpointer unused) {
+  Widget *focus = gtk_window_get_focus(GTK_WINDOW(window));
+  Widget *view = focus ? gtk_widget_get_ancestor(focus, GTK_TYPE_VIEWPORT) : NULL;
+  if (view)
+    gtk_container_set_focus_child(GTK_CONTAINER(view), gtk_bin_get_child(GTK_BIN(view)));
+  return G_SOURCE_REMOVE;
+}
+/* A rebuilt list has no layout yet when focus moves into it, so scroll to it once it has. */
+static void memory_laid_out(Widget *list, GtkAllocation *area, gpointer unused) {
+  g_signal_handlers_disconnect_by_func(list, memory_laid_out, NULL);
+  g_idle_add(show_focus, NULL);
+}
 static void fill_memory(void) {
+  /* Forgetting one rebuilds the list, so the next one takes its place. */
+  Widget *had = gtk_window_get_focus(GTK_WINDOW(window)), *next = NULL;
+  guint at = G_MAXUINT;
+  if (had && gtk_widget_is_ancestor(had, memory_list))
+    at = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(had), "place"));
   clear(memory_list);
   gboolean idle = !owner_active && !pending_settings;
   for (guint i = 0; i < memories->len; i++) {
     Memory *m = g_ptr_array_index(memories, i);
     Widget *row = box(GTK_ORIENTATION_HORIZONTAL, 8);
-    Widget *text = wrapped(m->text, "label", 40);
-    gtk_label_set_selectable(GTK_LABEL(text), TRUE);
-    gtk_widget_set_can_focus(text, FALSE);
-    add(row, text, 1);
-    if (m->always) {
-      Widget *pin = gtk_image_new_from_icon_name("bloody-pin-symbolic", GTK_ICON_SIZE_BUTTON);
-      gtk_widget_set_tooltip_text(pin, "Used in every conversation");
-      accessible_name(pin, "Used in every conversation");
-      add(row, pin, 0);
-    }
-    Widget *remove = icon_button("bloody-close-symbolic",
-                                 idle ? "Forget" : "Finish active work before forgetting",
-                                 G_CALLBACK(forget), NULL);
+    g_autofree char *words = m->always ? g_strdup_printf("%s (every conversation)", m->text) : g_strdup(m->text);
+    add(row, selectable(wrapped(words, "words", 40)), 1);
+    Widget *remove = button("Forget", G_CALLBACK(forget), NULL);
+      g_autofree char *spoken = g_strdup_printf("Forget %s", m->text);
+    accessible_name(remove, spoken);
+    g_object_set_data(G_OBJECT(remove), "place", GUINT_TO_POINTER(i));
+    if (!next || i <= at)
+      next = remove;
     uint64_t *id = g_new(uint64_t, 1);
     *id = m->id;
     g_object_set_data_full(G_OBJECT(remove), "memory-id", id, g_free);
@@ -627,8 +1057,13 @@ static void fill_memory(void) {
     add(memory_list, row, 0);
   }
   gtk_widget_show_all(memory_list);
-  fit_height(memory_list, sheet_width() - 32, 320);
+  fit_height(memory_list, sheet_width() - 16, 320);
   gtk_widget_set_sensitive(memory_add, memories->len < 64 - memory_reserved);
+  if (at != G_MAXUINT) {
+    gtk_widget_grab_focus(next && idle ? next : memory_add);
+    g_signal_handlers_disconnect_by_func(memory_list, memory_laid_out, NULL);
+    g_signal_connect_after(memory_list, "size-allocate", G_CALLBACK(memory_laid_out), NULL);
+  }
 }
 static void limit_memory(GtkTextBuffer *buffer, GtkTextIter *at, gchar *text,
                          gint length, gpointer unused) {
@@ -658,14 +1093,8 @@ static void remember(void) {
       pinned++;
   }
   if (pinned < 4 - memory_reserved) {
-    always = gtk_toggle_button_new_with_label("Every conversation");
-    gtk_button_set_image(GTK_BUTTON(always), gtk_image_new_from_icon_name(
-                                                 "bloody-pin-symbolic", GTK_ICON_SIZE_BUTTON));
-    gtk_button_set_always_show_image(GTK_BUTTON(always), TRUE);
-    accessible_name(always, "Use in every conversation");
-    style(always, "filled");
-    style(always, "pin");
-    add(sheet->actions, always, 0);
+    always = gtk_check_button_new_with_label("Use in every conversation");
+    add(sheet->body, always, 0);
   }
   GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text));
   g_signal_connect(buffer, "insert-text", G_CALLBACK(limit_memory), NULL);
@@ -684,13 +1113,115 @@ static void show_memory(void) {
   Sheet *sheet = new_sheet("Memory", NULL, "Done");
   add(sheet->body, wrapped("Memory", "heading", 40), 0);
   memory_list = box(GTK_ORIENTATION_VERTICAL, 8);
-  add(sheet->body, detail_scroll(memory_list, 320), 0);
-  memory_add = sheet_button(sheet, sheet->actions, "Add memory", "filled", GTK_RESPONSE_APPLY);
+  add(sheet->body, detail_scroll("Memory", memory_list, 320), 0);
+  memory_add = sheet_button(sheet, sheet->actions, "Add memory", NULL, GTK_RESPONSE_APPLY);
   fill_memory();
   while (run_sheet(sheet, sheet->ok) == GTK_RESPONSE_APPLY)
     remember();
   free_sheet(sheet);
   memory_list = memory_add = NULL;
+}
+static void free_schedule(gpointer data) {
+  Schedule *s = data;
+  g_free(s->title);
+  g_free(s->task);
+  g_free(s->cadence);
+  g_free(s->next);
+  g_ptr_array_unref(s->runs);
+  g_free(s);
+}
+/* The open schedule sheet. It follows the schedule while it is up. */
+static struct {
+  guint64 id;
+  guint owner;
+  Widget *runs, *pause, *run, *stop;
+  char *shown;
+} watched;
+static Schedule *watched_schedule(void) {
+  if (selected != watched.owner || !watched.id || watched.id > schedules->len)
+    return NULL;
+  return g_ptr_array_index(schedules, watched.id - 1);
+}
+static void sheet_line(Widget *parent, const char *left, const char *right, gboolean title) {
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
+  Widget *name = label(left, title ? "title" : "label"), *value = label(right, "muted");
+  gtk_label_set_xalign(GTK_LABEL(name), 0);
+  gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+  add(line, name, 1);
+  add(line, value, 0);
+  style(line, "line");
+  add(parent, line, 0);
+}
+static void fill_schedule(void) {
+  Schedule *s = watched_schedule();
+  if (!s)
+    return;
+  GString *look = g_string_new(NULL);
+  g_string_printf(look, "%s|%d%d", s->next, s->paused, s->stopped);
+  for (guint i = 0; i < s->runs->len; i++)
+    g_string_append_printf(look, "|%s", (char *)g_ptr_array_index(s->runs, i));
+  if (!watched.shown || strcmp(watched.shown, look->str)) {
+    replace(&watched.shown, look->str, look->len);
+    clear(watched.runs);
+    sheet_line(watched.runs, s->cadence, s->stopped ? "Stopped" : s->paused ? "Paused" : "", FALSE);
+    if (!s->stopped && !s->paused)
+      sheet_line(watched.runs, s->next, "Next", FALSE);
+    for (guint i = s->runs->len; i >= 2; i -= 2)
+      sheet_line(watched.runs, g_ptr_array_index(s->runs, i - 2), g_ptr_array_index(s->runs, i - 1), FALSE);
+    gtk_widget_show_all(watched.runs);
+    fit_height(watched.runs, sheet_width() - 16, 240);
+  }
+  g_string_free(look, TRUE);
+  gtk_button_set_label(GTK_BUTTON(watched.pause), s->paused ? "Resume" : "Pause");
+  gtk_widget_set_visible(watched.pause, !s->stopped);
+  gtk_widget_set_visible(watched.stop, !s->stopped);
+  gtk_widget_set_sensitive(watched.run, panels[0].enabled && !panels[0].busy && !s->running);
+}
+static void schedule_action(const char *action) {
+  struct json_object *o = request("schedule", watched.owner, action);
+  json_object_object_add(o, "id", json_object_new_uint64(watched.id));
+  send_request(o);
+}
+static void show_schedule(guint64 id) {
+  enum { PAUSE = 1, STOP, RUN };
+  if (!ready || !id || id > schedules->len || watched.id)
+    return;
+  watched.id = id;
+  watched.owner = selected;
+  Schedule *s = watched_schedule();
+  Sheet *sheet = new_sheet(s->title, NULL, "Done");
+  add(sheet->body, wrapped(s->title, "heading", 40), 0);
+  Widget *task = selectable(wrapped(s->task, "words", 40));
+  add(sheet->body, detail_scroll("Task", task, 160), 0);
+  gtk_widget_show(task);
+  fit_height(task, sheet_width() - 16, 160);
+  watched.runs = box(GTK_ORIENTATION_VERTICAL, 0);
+  add(sheet->body, detail_scroll("Runs", watched.runs, 240), 0);
+  watched.pause = sheet_button(sheet, sheet->actions, "Pause", NULL, PAUSE);
+  watched.stop = sheet_button(sheet, sheet->actions, "Stop", NULL, STOP);
+  watched.run = sheet_button(sheet, sheet->actions, "Run now", NULL, RUN);
+  gtk_widget_set_no_show_all(watched.pause, TRUE);
+  gtk_widget_set_no_show_all(watched.stop, TRUE);
+  fill_schedule();
+  schedules_changed = fill_schedule;
+  int response;
+  Widget *at = sheet->ok;
+  while ((response = run_sheet(sheet, at)) >= PAUSE && ready) {
+    at = response == PAUSE ? watched.pause : response == STOP ? watched.stop : watched.run;
+    s = watched_schedule();
+    if (!s)
+      break;
+    if (response == PAUSE)
+      schedule_action(s->paused ? "resume" : "pause");
+    else if (response == RUN)
+      schedule_action("run");
+    else if (confirm("Stop this schedule?", "It won’t run again.", "Stop"))
+      schedule_action("stop");
+  }
+  schedules_changed = NULL;
+  free_sheet(sheet);
+  g_clear_pointer(&watched.shown, g_free);
+  memset(&watched, 0, sizeof watched);
 }
 static void free_limit(gpointer data) {
   Limit *l = data;
@@ -717,60 +1248,37 @@ static char *reset_time(gint64 at) {
   gboolean today = g_date_time_get_year(now) == g_date_time_get_year(then) &&
                    g_date_time_get_day_of_year(now) == g_date_time_get_day_of_year(then);
   gboolean week = g_date_time_difference(then, now) < 6 * G_TIME_SPAN_DAY;
-  return g_date_time_format(then, today ? "Resets at %H:%M"
-                                        : week ? "Resets %A at %H:%M" : "Resets %-d %B");
+  return g_date_time_format(then, today ? "resets at %H:%M"
+                                        : week ? "resets %A at %H:%M" : "resets %-d %B");
 }
-static Widget *usage_row(const char *name, const char *value) {
-  Widget *row = box(GTK_ORIENTATION_VERTICAL, 8), *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
-  Widget *left = label(name, "title"), *right = label(value, "label");
-  gtk_label_set_xalign(GTK_LABEL(left), 0);
-  gtk_label_set_ellipsize(GTK_LABEL(left), PANGO_ELLIPSIZE_END);
-  add(line, left, 1);
-  add(line, right, 0);
-  add(row, line, 0);
-  style(row, "limit");
-  add(usage_list, row, 0);
-  return row;
+static void fill_provider(Provider *p) {
+  Widget *section = box(GTK_ORIENTATION_VERTICAL, 0);
+  add(usage_list, section, 0);
+  sheet_line(section, p->name, "", TRUE);
+  const char *note = !p->connected ? p->connection : !*p->usage ? "Loading…" : p->reason;
+  if (p->connected && !strcmp(p->usage, "ready") && !p->limits->len && !*p->credits && !*p->reason)
+    note = "No limits reported for this account.";
+  if (*note)
+    add(section, wrapped(note, "note", 40), 0);
+  for (guint i = 0; p->connected && i < p->limits->len; i++) {
+    Limit *l = g_ptr_array_index(p->limits, i);
+    g_autofree char *name = limit_name(l), *when = reset_time(l->resets_at);
+    g_autofree char *left = g_strdup_printf("%u%% left%s%s", l->left, when ? ", " : "", when ? when : "");
+    sheet_line(section, name, left, FALSE);
+  }
+  if (p->connected && *p->credits)
+    sheet_line(section, "Credits", p->credits, FALSE);
 }
 static void fill_usage(void) {
   clear(usage_list);
-  const char *note = !connected ? connection : usage_reason;
-  if (connected && !*usage_state) {
-    Widget *busy = dots();
-    gtk_widget_set_halign(busy, GTK_ALIGN_CENTER);
-    /* Two windows is the usual report, so hold their space. */
-    Widget *space = box(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_size_request(space, -1, 176);
-    add(space, busy, 1);
-    add(usage_list, space, 0);
-  } else if (connected && !strcmp(usage_state, "ready") && !limits->len &&
-             !*usage_credits && !*usage_reason) {
-    note = "Codex didn’t report any limits for this account.";
-  }
-  if (*note)
-    add(usage_list, wrapped(note, "muted", 40), 0);
-  for (guint i = 0; connected && i < limits->len; i++) {
-    Limit *l = g_ptr_array_index(limits, i);
-    g_autofree char *name = limit_name(l), *when = reset_time(l->resets_at);
-    g_autofree char *left = g_strdup_printf("%u%% left", l->left);
-    Widget *row = usage_row(name, left), *bar = gtk_level_bar_new_for_interval(0, 100);
-    gtk_level_bar_set_value(GTK_LEVEL_BAR(bar), l->left);
-    accessible_name(bar, left);
-    add(row, bar, 0);
-    if (when) {
-      Widget *reset = label(when, "muted");
-      gtk_label_set_xalign(GTK_LABEL(reset), 0);
-      add(row, reset, 0);
-    }
-    set_class(row, "low", l->left <= 10);
-  }
-  if (connected && *usage_credits)
-    usage_row("Credits", usage_credits);
+  for (guint i = 0; i < G_N_ELEMENTS(providers); i++)
+    if (providers[i].installed)
+      fill_provider(&providers[i]);
   gtk_widget_show_all(usage_list);
-  fit_height(usage_list, sheet_width() - 32, 400);
+  fit_height(usage_list, sheet_width() - 16, 400);
 }
 static void ask_usage(void) {
-  if (connected && !usage_asked)
+  if ((providers[0].connected || providers[1].connected) && !usage_asked)
     usage_asked = submit("usage", 0, "", NULL, NULL);
 }
 static gboolean refresh_usage(gpointer unused) {
@@ -781,10 +1289,10 @@ static gboolean refresh_usage(gpointer unused) {
 static void show_usage(Widget *w, void *unused) {
   if (!ready)
     return;
-  Sheet *sheet = new_sheet("Codex usage", NULL, "Done");
-  add(sheet->body, wrapped("Codex usage", "heading", 40), 0);
-  usage_list = box(GTK_ORIENTATION_VERTICAL, 8);
-  add(sheet->body, detail_scroll(usage_list, 400), 0);
+  Sheet *sheet = new_sheet("Usage", NULL, "Done");
+  add(sheet->body, wrapped("Usage", "heading", 40), 0);
+  usage_list = box(GTK_ORIENTATION_VERTICAL, 16);
+  add(sheet->body, detail_scroll("Usage", usage_list, 400), 0);
   fill_usage();
   refresh_usage(NULL);
   guint timer = g_timeout_add_seconds(60, refresh_usage, NULL);
@@ -793,26 +1301,41 @@ static void show_usage(Widget *w, void *unused) {
   usage_list = NULL;
   free_sheet(sheet);
 }
-static void reconnect(void) {
-  gboolean ok = !workspace_active || confirm(
+/* Reaching Claude again leaves its work alone. Codex runs all of its work in one process. */
+static void reconnect(const char *name) {
+  if (!strcmp(name, "Claude")) {
+    submit("reconnect", 0, name, NULL, NULL);
+    return;
+  }
+  gboolean ok = !stops_work || confirm(
       "Stop all active work and reconnect?",
       "Check what each bot last did before you retry.", "Stop and reconnect");
   if (ok && reconnect_available)
-    submit("reconnect", 0, "", NULL, NULL);
+    submit("reconnect", 0, name, NULL, NULL);
 }
 typedef struct {
   Sheet *sheet;
   char *model;
-  guint mode;
+  guint provider, mode;
   gboolean editable;
+  Portrait portrait;
+  guint owner;
 } Settings;
-static gboolean model_available(const char *name) {
-  return g_ptr_array_find_with_equal_func(models, name, g_str_equal, NULL);
+static Model *find_model(guint from, const char *id) {
+  for (guint i = 0; i < models->len; i++) {
+    Model *m = g_ptr_array_index(models, i);
+    if (m->provider == from && !strcmp(m->id, id))
+      return m;
+  }
+  return NULL;
+}
+static gboolean execution_changed(Settings *s) {
+  return !pending_settings && find_model(s->provider, s->model) &&
+         (strcmp(model, s->model) || provider != s->provider || mode != s->mode);
 }
 static void settings_changed(Settings *s) {
-  gtk_widget_set_sensitive(
-      s->sheet->ok, !pending_settings && model_available(s->model) &&
-                        (strcmp(model, s->model) || mode != s->mode));
+  gtk_widget_set_sensitive(s->sheet->ok, execution_changed(s) ||
+                                             s->portrait.look != look_of(s->owner));
 }
 static void pick_mode(GtkToggleButton *w, Settings *s) {
   if (!gtk_toggle_button_get_active(w))
@@ -820,9 +1343,9 @@ static void pick_mode(GtkToggleButton *w, Settings *s) {
   s->mode = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(w), "mode"));
   settings_changed(s);
 }
-/* A full-width row: a name, then its value or an icon. */
+/* A full-width button: a name, then its value. The one in use has a check mark. */
 static Widget *option(Sheet *sheet, Widget *group, const char *name, const char *value,
-                      const char *icon, int response) {
+                      gboolean chosen, int response) {
   Widget *w = sheet_button(sheet, group, "", "option", response);
   Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
   Widget *text = label(name, "label"), *detail = label(value, "muted");
@@ -834,35 +1357,76 @@ static Widget *option(Sheet *sheet, Widget *group, const char *name, const char 
   gtk_container_add(GTK_CONTAINER(w), line);
   add(line, text, !*value);
   add(line, detail, *value != '\0');
-  if (icon)
-    add(line, gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON), 0);
+  if (chosen)
+    add(line, gtk_image_new_from_icon_name("bloody-check-symbolic", GTK_ICON_SIZE_BUTTON), 0);
   g_object_set_data(G_OBJECT(w), "value", detail);
-  g_autofree char *spoken = g_strdup_printf("%s%s%s", name, *value ? ", " : "", value);
+  g_autofree char *spoken = g_strdup_printf("%s%s%s%s", name, *value ? ", " : "", value, chosen ? ", in use" : "");
   accessible_name(w, spoken);
   return w;
 }
+static guint live_schedules(void) {
+  guint live = 0;
+  for (guint i = 0; i < schedules->len; i++)
+    live += !((Schedule *)g_ptr_array_index(schedules, i))->stopped;
+  return live;
+}
+static void show_schedules(void) {
+  int picked;
+  do {
+    Sheet *sheet = new_sheet("Schedules", NULL, "Done");
+    Widget *group = box(GTK_ORIENTATION_VERTICAL, 0);
+    add(sheet->body, wrapped("Schedules", "heading", 40), 0);
+    for (guint i = 0; i < schedules->len; i++) {
+      Schedule *s = g_ptr_array_index(schedules, i);
+      option(sheet, group, s->title, s->stopped ? "Stopped" : s->paused ? "Paused" : s->next, FALSE, i + 1);
+    }
+    add(sheet->body, detail_scroll("Schedules", group, 320), 0);
+    picked = run_sheet(sheet, sheet->ok);
+    free_sheet(sheet);
+    if (picked > 0)
+      show_schedule(picked);
+  } while (picked > 0 && ready);
+}
+static void free_model(gpointer data) {
+  Model *m = data;
+  g_free(m->id);
+  g_free(m->name);
+  g_free(m);
+}
 static void pick_model(Settings *s) {
   Sheet *sheet = new_sheet("Model", "Cancel", NULL);
-  Widget *group = box(GTK_ORIENTATION_VERTICAL, 0), *focus = NULL;
-  style(group, "group");
+  Widget *list = box(GTK_ORIENTATION_VERTICAL, 16), *focus = NULL;
   add(sheet->body, wrapped("Model", "heading", 40), 0);
-  for (guint i = 0; i < models->len; i++) {
-    const char *name = g_ptr_array_index(models, i);
-    gboolean current_model = !strcmp(name, s->model);
-    Widget *w = option(sheet, group, name, "",
-                       current_model ? "bloody-check-symbolic" : NULL, i + 1);
-    if (current_model || !focus)
-      focus = w;
+  /* The list can change while the sheet is open, so keep what it showed. */
+  g_autoptr(GPtrArray) shown = g_ptr_array_new_with_free_func(free_model);
+  for (guint from = 0; from < G_N_ELEMENTS(providers); from++) {
+    if (!providers[from].connected)
+      continue;
+    Widget *group = box(GTK_ORIENTATION_VERTICAL, 0);
+    for (guint i = 0; i < models->len; i++) {
+      Model *m = g_ptr_array_index(models, i);
+      if (m->provider != from)
+        continue;
+      Model *copy = g_new0(Model, 1);
+      *copy = (Model){from, g_strdup(m->id), g_strdup(m->name)};
+      g_ptr_array_add(shown, copy);
+      gboolean current_model = from == s->provider && !strcmp(m->id, s->model);
+      Widget *w = option(sheet, group, m->name, "", current_model, shown->len);
+      if (current_model || !focus)
+        focus = w;
+    }
+    Widget *section = box(GTK_ORIENTATION_VERTICAL, 0);
+    sheet_line(section, providers[from].name, "", TRUE);
+    add(section, group, 0);
+    add(list, section, 0);
   }
-  add(sheet->body, detail_scroll(group, 320), 0);
-  /* The list can change while the sheet is open, so keep the names it showed. */
-  g_autoptr(GPtrArray) shown = g_ptr_array_new_with_free_func(g_free);
-  for (guint i = 0; i < models->len; i++)
-    g_ptr_array_add(shown, g_strdup(g_ptr_array_index(models, i)));
+  add(sheet->body, detail_scroll("Models", list, 400), 0);
   int picked = run_sheet(sheet, focus);
-  if (picked > 0)
-    replace(&s->model, g_ptr_array_index(shown, picked - 1),
-            strlen(g_ptr_array_index(shown, picked - 1)));
+  if (picked > 0) {
+    Model *m = g_ptr_array_index(shown, picked - 1);
+    s->provider = m->provider;
+    replace(&s->model, m->id, strlen(m->id));
+  }
   free_sheet(sheet);
 }
 static void set_option(Widget *w, const char *name, const char *value) {
@@ -873,66 +1437,85 @@ static void set_option(Widget *w, const char *name, const char *value) {
 static void settings(Widget *w, void *data) {
   if (!ready)
     return;
-  enum { PICK_MODEL = 1, OPEN_MEMORY, RECONNECT };
+  enum { PICK_MODEL = 1, OPEN_MEMORY, OPEN_SCHEDULES, PICK_PORTRAIT, RECONNECT,
+         LAST = RECONNECT + G_N_ELEMENTS(providers) };
   Sheet *sheet = new_sheet("Settings", "Cancel", "Save");
-  Settings s = {sheet, g_strdup(model), mode, models->len && !pending_settings};
   guint owner = selected;
-  Widget *who = box(GTK_ORIENTATION_HORIZONTAL, 12), *face = gtk_image_new();
+  Settings s = {.sheet = sheet, .model = g_strdup(model),
+                .provider = provider, .mode = mode,
+                .editable = models->len && !pending_settings, .owner = owner};
+  Widget *who = box(GTK_ORIENTATION_HORIZONTAL, 12);
   Widget *name = label(gtk_label_get_text(GTK_LABEL(panels[0].title)), "heading");
   gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
-  set_face(face, owner, 48);
-  add(who, face, 0);
+  portrait_button(&s.portrait, sheet, who, 48, PICK_PORTRAIT);
+  show_portrait(&s.portrait, look_of(owner));
   add(who, name, 0);
   add(sheet->body, who, 0);
 
   const char *modes[] = {"AskMe", "ApproveForMe", "FullAccess"};
-  Widget *access = box(GTK_ORIENTATION_HORIZONTAL, 0), *first = NULL;
-  style(access, "segments");
+  Widget *access = box(GTK_ORIENTATION_VERTICAL, 0), *first = NULL;
   gtk_widget_set_sensitive(access, s.editable);
   for (guint i = 0; i < G_N_ELEMENTS(modes); i++) {
-    Widget *segment = gtk_radio_button_new_with_label_from_widget(
+    Widget *choice = gtk_radio_button_new_with_label_from_widget(
         first ? GTK_RADIO_BUTTON(first) : NULL, permission_names[i]);
-    first = first ? first : segment;
-    gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(segment), FALSE);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(segment), mode == i);
-    g_object_set_data(G_OBJECT(segment), "mode", GUINT_TO_POINTER(i));
-    g_signal_connect(segment, "toggled", G_CALLBACK(pick_mode), &s);
-    add(access, segment, 1);
+    first = first ? first : choice;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(choice), mode == i);
+    g_object_set_data(G_OBJECT(choice), "mode", GUINT_TO_POINTER(i));
+    g_signal_connect(choice, "toggled", G_CALLBACK(pick_mode), &s);
+    add(access, choice, 1);
   }
   field(sheet->body, "Permissions", access);
 
   Widget *group = box(GTK_ORIENTATION_VERTICAL, 0);
-  style(group, "group");
-  Widget *models_row = option(sheet, group, "Model", "–", "bloody-next-symbolic", PICK_MODEL);
-  Widget *memory = option(sheet, group, "Memory", "–", "bloody-next-symbolic", OPEN_MEMORY);
-  Widget *renew = option(sheet, group, connected && *account ? account : "Codex",
-                         "Reconnect", NULL, RECONNECT);
+  Widget *models_row = option(sheet, group, "Model", "–", FALSE, PICK_MODEL);
+  Widget *memory = option(sheet, group, "Memory", "–", FALSE, OPEN_MEMORY);
+  Widget *planned = option(sheet, group, "Schedules", "–", FALSE, OPEN_SCHEDULES);
   gtk_widget_set_sensitive(models_row, s.editable);
-  gtk_widget_set_sensitive(renew, reconnect_available);
   add(sheet->body, group, 0);
-  if (!connected)
-    add(sheet->body, wrapped(connection, "muted", 40), 0);
+  for (guint i = 0; i < G_N_ELEMENTS(providers); i++) {
+    Provider *p = &providers[i];
+    if (!p->installed)
+      continue;
+    g_autofree char *who = *p->account ? g_strdup_printf("%s · %s", p->name, p->account)
+                                       : g_strdup(p->name);
+    Widget *renew = option(sheet, group, who, "Reconnect", FALSE, RECONNECT + i);
+    gtk_widget_set_sensitive(renew, i || reconnect_available);
+    if (!p->connected && *p->connection)
+      add(sheet->body, wrapped(p->connection, "note", 40), 0);
+  }
 
+  Widget *at = w == panels[0].choose || w == panels[1].choose ? models_row : s.portrait.button;
   int response;
   do {
     g_autofree char *count = g_strdup_printf("%u", memories->len);
-    set_option(models_row, "Model", *s.model ? s.model : "None");
+    Model *chosen = find_model(s.provider, s.model);
+    set_option(models_row, "Model", chosen ? chosen->name : *s.model ? s.model : "None");
     set_option(memory, "Memory", count);
+    g_autofree char *plans = g_strdup_printf("%u", live_schedules());
+    set_option(planned, "Schedules", plans);
+    gtk_widget_set_no_show_all(planned, !schedules->len);
+    gtk_widget_set_visible(planned, schedules->len > 0);
     settings_changed(&s);
-    response = run_sheet(sheet, s.editable ? models_row : memory);
+    response = run_sheet(sheet, at);
+    at = response == PICK_MODEL ? models_row : response == OPEN_MEMORY ? memory :
+         response == OPEN_SCHEDULES ? planned : s.portrait.button;
     if (response == PICK_MODEL)
       pick_model(&s);
     if (response == OPEN_MEMORY)
       show_memory();
-  } while ((response == PICK_MODEL || response == OPEN_MEMORY) && ready);
+    if (response == OPEN_SCHEDULES)
+      show_schedules();
+    if (response == PICK_PORTRAIT)
+      pick_portrait(&s.portrait);
+  } while (response >= PICK_MODEL && response < RECONNECT && ready);
 
-  if (response == RECONNECT && reconnect_available)
-    reconnect();
-  if (response == GTK_RESPONSE_OK && !pending_settings && model_available(s.model)) {
-    gboolean ok = strcmp(model, s.model) || mode != s.mode;
+  if (response >= RECONNECT && response < LAST)
+    reconnect(providers[response - RECONNECT].name);
+  if (response == GTK_RESPONSE_OK) {
+    gboolean execution = execution_changed(&s), ok = execution;
     if (ok && mode != s.mode && s.mode == 2)
       ok = confirm("Enable Full access?",
-                   "Codex can run commands outside the workspace, without a sandbox.",
+                   "This bot can run commands outside the workspace, without a sandbox.",
                    "Enable");
     if (ok && owner_active)
       ok = confirm("Stop this bot’s work and change settings?",
@@ -942,17 +1525,33 @@ static void settings(Widget *w, void *data) {
       ok = confirm("Change settings?",
                    "This bot’s conversations will need a fresh session. Messages stay.",
                    "Change");
-    if (ok && !pending_settings)
-      submit("settings", owner, s.model, "mode", modes[s.mode]);
+    if ((ok || !execution) && s.portrait.look != look_of(owner)) {
+      struct json_object *o = request("portrait", owner, "");
+      json_object_object_add(o, "face", json_object_new_int(s.portrait.look));
+      send_request(o);
+    }
+    if (ok && !pending_settings) {
+      struct json_object *o = request("settings", owner, s.model);
+      json_object_object_add(o, "model", json_object_new_string(s.model));
+      json_object_object_add(o, "provider", json_object_new_string(providers[s.provider].name));
+      json_object_object_add(o, "mode", json_object_new_string(modes[s.mode]));
+      send_request(o);
+    }
   }
   free_sheet(sheet);
   g_free(s.model);
 }
-static void unblock(Widget *w, void *unused) {
-  if (connected)
+static void unblock(Widget *w, Panel *p) {
+  if (!ready)
+    return;
+  if (p->way == RECONNECT_PROVIDER) {
+    reconnect(p->provider);
+  } else if (p->way == CHOOSE_MODEL) {
+    /* A thread another bot works in uses that bot's model. */
+    if (p->bot != selected)
+      switch_bot(NULL, GUINT_TO_POINTER(p->bot));
     settings(w, NULL);
-  else if (ready)
-    reconnect();
+  }
 }
 static void recover(Widget *w, Panel *p) {
   const char *title = p->retry ? "Retry your last message in a fresh session?"
@@ -987,7 +1586,6 @@ static void fit(Panel *p, Widget *text, int limit) {
   fit_height(text, gtk_widget_get_allocated_width(p->box) - 2 * margin - 24, limit);
 }
 static void fit_details(Panel *p) {
-  fit(p, p->tool, 120);
   fit(p, p->action, 240);
 }
 static gboolean align_column(gpointer data) {
@@ -1005,46 +1603,70 @@ static void pane_resize(Widget *w, GtkAllocation *area, Panel *p) {
   if (!p->align_id)
     p->align_id = g_idle_add(align_column, p);
 }
-static void toggle_activity(GtkToggleButton *w, Panel *p) {
-  gboolean open = gtk_toggle_button_get_active(w);
-  const char *name = open ? "Hide activity" : "Show activity";
-  gtk_widget_set_visible(p->detail, open);
-  gtk_image_set_from_icon_name(GTK_IMAGE(gtk_bin_get_child(GTK_BIN(w))),
-                               open ? "bloody-up-symbolic" : "bloody-down-symbolic",
-                               GTK_ICON_SIZE_BUTTON);
-  accessible_name(p->activity, name);
-  gtk_widget_set_tooltip_text(p->activity, name);
+static void build_viewer(void) {
+  viewer.output = g_string_new(NULL);
+  viewer.box = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(viewer.box, "pane");
+  Widget *bar = header(viewer.box, 3);
+  viewer.title = label("", "title");
+  gtk_label_set_ellipsize(GTK_LABEL(viewer.title), PANGO_ELLIPSIZE_MIDDLE);
+  gtk_box_set_center_widget(GTK_BOX(bar), viewer.title);
+  viewer.close = icon_button("bloody-back-symbolic", "Close view", G_CALLBACK(leave_view), NULL);
+  add(bar, viewer.close, 0);
+  Widget *body = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(body, "viewer");
+  viewer.text = gtk_text_view_new();
+  gtk_text_view_set_editable(GTK_TEXT_VIEW(viewer.text), FALSE);
+  gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(viewer.text), FALSE);
+  gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(viewer.text), FALSE);
+  gtk_text_view_set_left_margin(GTK_TEXT_VIEW(viewer.text), 8);
+  gtk_text_view_set_right_margin(GTK_TEXT_VIEW(viewer.text), 8);
+  gtk_text_view_set_top_margin(GTK_TEXT_VIEW(viewer.text), 8);
+  gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(viewer.text), 8);
+  gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(viewer.text), GTK_WRAP_WORD_CHAR);
+  viewer.image = gtk_image_new();
+  gtk_widget_set_valign(viewer.image, GTK_ALIGN_START);
+  viewer.note = selectable(wrapped("", "muted", 40));
+  viewer.scroll = gtk_scrolled_window_new(NULL, NULL);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(viewer.scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_container_add(GTK_CONTAINER(viewer.scroll), viewer.text);
+  gtk_widget_set_can_focus(viewer.scroll, FALSE);
+  ring(viewer.text, viewer.scroll);
+  Widget *pictures = scroller("Picture");
+  gtk_container_add(GTK_CONTAINER(pictures), viewer.image);
+  add(body, viewer.scroll, 1);
+  add(body, pictures, 1);
+  add(body, viewer.note, 0);
+  g_object_bind_property(viewer.text, "visible", viewer.scroll, "visible", G_BINDING_SYNC_CREATE);
+  g_object_bind_property(viewer.image, "visible", pictures, "visible", G_BINDING_SYNC_CREATE);
+  add(viewer.box, body, 1);
 }
 static void panel(Panel *p, gboolean second) {
   p->bubbles = g_ptr_array_new();
   p->box = box(GTK_ORIENTATION_VERTICAL, 0);
   style(p->box, "pane");
 
-  Widget *bar = box(GTK_ORIENTATION_HORIZONTAL, 8);
-  style(bar, "header");
-  Widget *name = box(GTK_ORIENTATION_HORIZONTAL, 8);
-  p->avatar = gtk_image_new();
-  gtk_widget_set_no_show_all(p->avatar, second);
+  Widget *bar = header(p->box, 1 + second);
   p->title = label("Bloody", "title");
   gtk_label_set_ellipsize(GTK_LABEL(p->title), PANGO_ELLIPSIZE_END);
-  add(name, p->avatar, 0);
-  add(name, p->title, 0);
-  gtk_box_set_center_widget(GTK_BOX(bar), name);
+  gtk_box_set_center_widget(GTK_BOX(bar), p->title);
   if (second) {
-    add(bar, icon_button("bloody-close-symbolic", "Close thread", G_CALLBACK(switch_side), NULL), 0);
+    p->leave = icon_button("bloody-back-symbolic", "Close thread", G_CALLBACK(leave_side), NULL);
+    add(bar, p->leave, 0);
     p->share = button("Share result", G_CALLBACK(report), NULL);
     gtk_box_pack_end(GTK_BOX(bar), p->share, FALSE, FALSE, 0);
   } else {
-    add(bar, icon_button("bloody-sidebar-symbolic", "Show or hide bots", G_CALLBACK(toggle), NULL), 0);
+    show_sidebar = icon_button("bloody-sidebar-symbolic", "Show bots", G_CALLBACK(toggle), NULL);
+    gtk_widget_set_no_show_all(show_sidebar, TRUE);
+    add(bar, show_sidebar, 0);
     gtk_box_pack_end(GTK_BOX(bar),
                      icon_button("bloody-settings-symbolic", "Settings", G_CALLBACK(settings), NULL),
                      FALSE, FALSE, 0);
   }
-  add(p->box, bar, 0);
+  p->activity = icon_button("bloody-terminal-symbolic", "Activity", G_CALLBACK(open_activity), p);
+  gtk_box_pack_end(GTK_BOX(bar), p->activity, FALSE, FALSE, 0);
 
-  p->scroll = gtk_scrolled_window_new(NULL, NULL);
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(p->scroll),
-                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  p->scroll = scroller("Messages");
   p->list = box(GTK_ORIENTATION_VERTICAL, 4);
   style(p->list, "messages");
   gtk_widget_set_valign(p->list, GTK_ALIGN_END);
@@ -1060,31 +1682,12 @@ static void panel(Panel *p, gboolean second) {
   add(p->box, p->dock, 0);
 
   p->status_row = box(GTK_ORIENTATION_HORIZONTAL, 8);
-  p->working = dots();
-  p->status = wrapped("", "muted", 60);
-  gtk_label_set_selectable(GTK_LABEL(p->status), TRUE);
-  p->activity = gtk_toggle_button_new();
-  gtk_container_add(GTK_CONTAINER(p->activity),
-                    gtk_image_new_from_icon_name("bloody-down-symbolic", GTK_ICON_SIZE_BUTTON));
-  style(p->activity, "icon");
-  accessible_name(p->activity, "Show activity");
-  gtk_widget_set_tooltip_text(p->activity, "Show activity");
-  g_signal_connect(p->activity, "toggled", G_CALLBACK(toggle_activity), p);
-  gtk_widget_set_valign(p->activity, GTK_ALIGN_CENTER);
-  add(p->status_row, p->working, 0);
-  add(p->status_row, p->status, 0);
-  add(p->status_row, p->activity, 0);
+  p->status = selectable(wrapped("", "muted", 60));
+  add(p->status_row, p->status, 1);
   add(p->dock, p->status_row, 0);
 
-  p->tool = wrapped("", "command", 60);
-  gtk_label_set_selectable(GTK_LABEL(p->tool), TRUE);
-  p->detail = box(GTK_ORIENTATION_VERTICAL, 0);
-  style(p->detail, "block");
-  add(p->detail, detail_scroll(p->tool, 120), 0);
-  add(p->dock, p->detail, 0);
-
   p->recover = button("Continue with a fresh session", G_CALLBACK(recover), p);
-  p->choose = button("Choose model", G_CALLBACK(unblock), NULL);
+  p->choose = button("Choose model", G_CALLBACK(unblock), p);
   style(p->recover, "primary");
   style(p->choose, "primary");
   gtk_widget_set_halign(p->recover, GTK_ALIGN_START);
@@ -1093,16 +1696,14 @@ static void panel(Panel *p, gboolean second) {
   add(p->dock, p->choose, 0);
 
   p->approval = box(GTK_ORIENTATION_VERTICAL, 12);
-  style(p->approval, "block");
+  style(p->approval, "approval");
   accessible_name(p->approval, "Approval requested");
-  p->action = wrapped("", "command", 60);
-  gtk_label_set_selectable(GTK_LABEL(p->action), TRUE);
-  add(p->approval, detail_scroll(p->action, 240), 0);
+  p->action = selectable(wrapped("", "command", 60));
+  add(p->approval, detail_scroll("Requested action", p->action, 240), 0);
   Widget *buttons = box(GTK_ORIENTATION_HORIZONTAL, 8);
   Widget *decline = button("Decline", G_CALLBACK(on_decision), p);
   Widget *allow = button("Allow once", G_CALLBACK(on_decision), p);
   style(allow, "primary");
-  style(decline, "filled");
   g_object_set_data(G_OBJECT(decline), "answer", "decline");
   g_object_set_data(G_OBJECT(allow), "answer", "accept");
   add(buttons, allow, 0);
@@ -1118,16 +1719,20 @@ static void panel(Panel *p, gboolean second) {
   gtk_text_view_set_left_margin(GTK_TEXT_VIEW(p->entry), 8);
   gtk_text_view_set_right_margin(GTK_TEXT_VIEW(p->entry), 8);
   g_signal_connect(p->entry, "key-press-event", G_CALLBACK(composer_key), p);
-  p->entry_scroll = detail_scroll(p->entry, 136);
+  ring(p->entry, composer);
+  p->entry_scroll = detail_scroll("Message", p->entry, 136);
+  g_signal_handlers_disconnect_by_func(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->entry_scroll)),
+                                       scroll_stop, p->entry_scroll);
   gtk_widget_set_valign(p->entry_scroll, GTK_ALIGN_CENTER);
-  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(p->entry_scroll), 16);
+  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(p->entry_scroll), 24);
+  gtk_text_view_set_top_margin(GTK_TEXT_VIEW(p->entry), 2);
   Widget *overlay = gtk_overlay_new();
   gtk_widget_set_valign(overlay, GTK_ALIGN_CENTER);
   gtk_container_add(GTK_CONTAINER(overlay), p->entry_scroll);
   p->placeholder = label("Message Bloody", "placeholder");
   gtk_label_set_ellipsize(GTK_LABEL(p->placeholder), PANGO_ELLIPSIZE_END);
   gtk_widget_set_halign(p->placeholder, GTK_ALIGN_START);
-  gtk_widget_set_valign(p->placeholder, GTK_ALIGN_START);
+  gtk_widget_set_valign(p->placeholder, GTK_ALIGN_CENTER);
   gtk_widget_set_margin_start(p->placeholder, 8);
   gtk_overlay_add_overlay(GTK_OVERLAY(overlay), p->placeholder);
   gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay), p->placeholder, TRUE);
@@ -1152,14 +1757,9 @@ static Conversation *conversation(guint i) {
   }
   return chat;
 }
-void window_begin(const char *user, size_t n, const char *status, size_t sn,
-                  const char *email, size_t en, uint64_t reserved,
-                  bool is_connected) {
+void window_begin(const char *user, size_t n, uint64_t reserved) {
   ready = TRUE;
   set_notice("");
-  replace(&account, email, en);
-  replace(&connection, status, sn);
-  connected = is_connected;
   if (memory_reserved != reserved)
     memory_changed = TRUE;
   memory_reserved = reserved;
@@ -1169,38 +1769,50 @@ void window_begin(const char *user, size_t n, const char *status, size_t sn,
   }
   bot_count = 0;
   memory_count = 0;
-  workspace_active = FALSE;
+  g_ptr_array_set_size(schedules, 0);
+  g_string_truncate(viewer.output, 0);
   GHashTableIter it;
   gpointer value;
   g_hash_table_iter_init(&it, conversations);
   while (g_hash_table_iter_next(&it, NULL, &value))
     ((Conversation *)value)->unread_in_sides = 0;
   g_ptr_array_set_size(models, 0);
-  g_ptr_array_set_size(limits, 0);
 }
-void window_limit(const char *name, size_t n, uint64_t left, uint64_t minutes,
+void window_provider(uint64_t which, const char *account, size_t an, const char *status,
+                     size_t sn, bool is_connected, bool installed, const char *usage,
+                     size_t un, const char *reason, size_t rn, const char *credits, size_t cn) {
+  Provider *p = &providers[which];
+  replace(&p->account, account, an);
+  replace(&p->connection, status, sn);
+  replace(&p->usage, usage, un);
+  replace(&p->reason, reason, rn);
+  replace(&p->credits, credits, cn);
+  if (p->connected != is_connected)
+    usage_asked = FALSE;
+  p->connected = is_connected;
+  p->installed = installed;
+  g_ptr_array_set_size(p->limits, 0);
+}
+void window_limit(uint64_t which, const char *name, size_t n, uint64_t left, uint64_t minutes,
                   uint64_t resets_at) {
   Limit *l = g_new0(Limit, 1);
   l->name = g_strndup(name, n);
   l->left = MIN(left, 100);
   l->minutes = MIN(minutes, G_MAXUINT);
   l->resets_at = MIN(resets_at, G_MAXINT64);
-  g_ptr_array_add(limits, l);
+  g_ptr_array_add(providers[which].limits, l);
 }
-void window_usage(const char *status, size_t n, const char *reason, size_t rn,
-                  const char *credits, size_t cn) {
-  replace(&usage_state, status, n);
-  replace(&usage_reason, reason, rn);
-  replace(&usage_credits, credits, cn);
-  if (!connected)
-    usage_asked = FALSE;
+void window_providers_end(void) {
   g_autoptr(GString) now = g_string_new(NULL);
-  g_string_printf(now, "%d\n%s\n%s\n%s\n%s", connected, connection, usage_state,
-                  usage_reason, usage_credits);
-  for (guint i = 0; i < limits->len; i++) {
-    Limit *l = g_ptr_array_index(limits, i);
-    g_string_append_printf(now, "\n%s %u %u %" G_GINT64_FORMAT, l->name, l->left,
-                           l->minutes, l->resets_at);
+  for (guint i = 0; i < G_N_ELEMENTS(providers); i++) {
+    Provider *p = &providers[i];
+    g_string_append_printf(now, "%d %d\n%s\n%s\n%s\n%s", p->installed, p->connected,
+                           p->connection, p->usage, p->reason, p->credits);
+    for (guint j = 0; j < p->limits->len; j++) {
+      Limit *l = g_ptr_array_index(p->limits, j);
+      g_string_append_printf(now, "\n%s %u %u %" G_GINT64_FORMAT, l->name, l->left,
+                             l->minutes, l->resets_at);
+    }
   }
   static char *shown;
   gboolean changed = g_strcmp0(shown, now->str) != 0;
@@ -1214,7 +1826,7 @@ void window_usage(const char *status, size_t n, const char *reason, size_t rn,
 }
 void window_observe(uint64_t index, uint64_t parent, uint64_t replies,
                     uint64_t messages, const char *last_sent, size_t length,
-                    bool visible, bool busy) {
+                    bool visible) {
   Conversation *chat = conversation(index);
   if (chat->seen && replies > chat->replies)
     chat->unread += replies - chat->replies;
@@ -1224,8 +1836,6 @@ void window_observe(uint64_t index, uint64_t parent, uint64_t replies,
   chat->replies = replies;
   if (parent)
     conversation(parent - 1)->unread_in_sides += chat->unread;
-  if (busy)
-    workspace_active = TRUE;
   if (chat->pending && messages > chat->messages) {
     g_autofree char *expected = g_strdup(chat->pending);
     if (same(g_strstrip(expected), last_sent, length)) {
@@ -1243,13 +1853,12 @@ static Row *new_row(Widget *parent, GCallback cb, guint i) {
   Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
   row->button = gtk_button_new();
   style(row->button, "row");
-  Widget *face = gtk_image_new();
-  set_face(face, i, 32);
-  add(line, face, 0);
+  row->face = gtk_image_new();
+  add(line, row->face, 0);
   row->name = label("", "label");
   gtk_label_set_xalign(GTK_LABEL(row->name), 0);
   gtk_label_set_ellipsize(GTK_LABEL(row->name), PANGO_ELLIPSIZE_END);
-  row->busy = dots();
+  row->busy = label("…", "muted");
   row->unread = label("", "count");
   gtk_widget_set_valign(row->unread, GTK_ALIGN_CENTER);
   add(line, row->name, 1);
@@ -1283,21 +1892,28 @@ static void set_row(Row *row, const char *name, size_t n, gboolean busy,
   gtk_widget_set_tooltip_text(row->button, n > 20 ? title : NULL);
   g_string_free(hint, TRUE);
 }
-void window_bot(uint64_t i, const char *name, size_t n, bool busy,
+void window_bot(uint64_t i, const char *name, size_t n, uint64_t look, bool busy,
                 bool active) {
   guint slot = bot_count++;
   if (slot == bot_rows->len)
     g_ptr_array_add(bot_rows, new_row(bots, G_CALLBACK(switch_bot), i));
+  if (i >= bot_ids->len)
+    g_ptr_array_set_size(bot_ids, i + 1);
+  Row *row = g_ptr_array_index(bot_ids, i) = g_ptr_array_index(bot_rows, slot);
+  row->look = look <= G_N_ELEMENTS(portraits) ? look : 0;
+  set_look(row->face, look_of(i), 32);
   Conversation *chat = conversation(i);
-  set_row(g_ptr_array_index(bot_rows, slot), name, n, busy,
+  set_row(row, name, n, busy,
           chat->unread + (active ? 0 : chat->unread_in_sides), active);
 }
-void window_model(const char *name, size_t n) {
-  g_ptr_array_add(models, g_strndup(name, n));
+void window_model(uint64_t which, const char *id, size_t n, const char *name, size_t nn) {
+  Model *m = g_new0(Model, 1);
+  *m = (Model){which, g_strndup(id, n), g_strndup(name, nn)};
+  g_ptr_array_add(models, m);
 }
-void window_settings(const char *name, size_t n, uint64_t value, bool busy,
-                     bool needs_session, bool pending, const char *next,
-                     size_t next_size, uint64_t next_mode) {
+void window_settings(uint64_t which, const char *name, size_t n, uint64_t value, bool busy,
+                     bool needs_session, bool pending) {
+  provider = which;
   replace(&model, name, n);
   mode = value;
   if (owner_active != busy || pending_settings != pending)
@@ -1305,8 +1921,6 @@ void window_settings(const char *name, size_t n, uint64_t value, bool busy,
   owner_active = busy;
   has_session = needs_session;
   pending_settings = pending;
-  replace(&pending_model, next, next_size);
-  pending_mode = next_mode;
 }
 void window_memory(uint64_t id, const char *text, size_t n, bool always) {
   guint slot = memory_count++;
@@ -1324,25 +1938,46 @@ void window_memory(uint64_t id, const char *text, size_t n, bool always) {
     memory_changed = TRUE;
   }
 }
+void window_schedule(uint64_t id, const char *title, size_t tn, const char *task, size_t kn,
+                     const char *cadence, size_t cn, const char *next, size_t nn, bool paused,
+                     bool stopped, bool running) {
+  Schedule *s = g_new0(Schedule, 1);
+  *s = (Schedule){id, g_strndup(title, tn), g_strndup(task, kn), g_strndup(cadence, cn),
+                  g_strndup(next, nn), paused, stopped, running,
+                  g_ptr_array_new_with_free_func(g_free)};
+  g_ptr_array_add(schedules, s);
+}
+void window_occurrence(const char *at, size_t n, const char *outcome, size_t on) {
+  Schedule *s = g_ptr_array_index(schedules, schedules->len - 1);
+  g_ptr_array_add(s->runs, g_strndup(at, n));
+  g_ptr_array_add(s->runs, g_strndup(outcome, on));
+}
 void window_panel(bool second, uint64_t i, const char *name, size_t n,
                   const char *role, size_t r, bool enabled, bool busy,
-                  bool stopping, bool can_share) {
+                  bool stopping, bool can_share, uint64_t back) {
   Panel *p = current = &panels[second];
   if (!p->chat || p->index != i) {
     p->chat = conversation(i);
     p->index = i;
     gtk_text_view_set_buffer(GTK_TEXT_VIEW(p->entry), p->chat->draft);
+    p->latest = NULL;
     clear(p->list);
     g_ptr_array_set_size(p->bubbles, 0);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(p->activity), FALSE);
-    if (!second)
-      set_face(p->avatar, i, 32);
     scroll_bounds(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->scroll)), p);
   }
+  p->worked = FALSE;
   p->rendered = 0;
+  p->author = 0;
+  p->spoke = FALSE;
   p->enabled = enabled;
   p->busy = busy;
   p->stopping = stopping;
+  if (p->leave && p->back != back) {
+    const char *does = back ? "Back" : "Close thread";
+    gtk_widget_set_tooltip_text(p->leave, does);
+    accessible_name(p->leave, does);
+  }
+  p->back = back;
   if (p->share) {
     gtk_widget_set_sensitive(p->share, can_share);
     gtk_widget_set_visible(p->share, can_share);
@@ -1355,19 +1990,24 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
   const char *action = stopping ? "Stopping" : busy ? "Stop work" : "Send message";
   accessible_name(p->send, action);
   gtk_widget_set_tooltip_text(p->send, action);
-  gtk_image_set_from_icon_name(
-      GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(p->send))),
-      busy ? "bloody-stop-symbolic" : "bloody-send-symbolic", GTK_ICON_SIZE_BUTTON);
+  gtk_image_set_from_icon_name(GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(p->send))),
+                               busy ? "bloody-stop-symbolic" : "bloody-send-symbolic", GTK_ICON_SIZE_BUTTON);
+}
+void window_unblock(uint64_t way, uint64_t bot, const char *provider_name, size_t n) {
+  current->way = way;
+  current->bot = bot;
+  replace(&current->provider, provider_name, n);
 }
 /* Messages and cards share the column. A slot is rebuilt only when its kind changes. */
-static Widget *slot(Panel *p, gboolean card, Widget *(*build)(void)) {
+static Widget *slot(Panel *p, Widget *(*build)(void)) {
   guint at = p->rendered++;
   Widget *w = at < p->bubbles->len ? g_ptr_array_index(p->bubbles, at) : NULL;
-  if (w && GTK_IS_BUTTON(w) == card)
+  if (w && g_object_get_data(G_OBJECT(w), "build") == build)
     return w;
   if (w)
     gtk_widget_destroy(w);
   w = build();
+  g_object_set_data(G_OBJECT(w), "build", build);
   add(p->list, w, 0);
   gtk_box_reorder_child(GTK_BOX(p->list), w, at);
   if (at < p->bubbles->len)
@@ -1376,13 +2016,16 @@ static Widget *slot(Panel *p, gboolean card, Widget *(*build)(void)) {
     g_ptr_array_add(p->bubbles, w);
   return w;
 }
-static void place(Panel *p, Widget *w, gboolean mine) {
-  gtk_widget_set_margin_top(w, p->rendered > 1 && p->mine != mine ? 12 : 0);
+static void place(Panel *p, Widget *w, gboolean mine, guint author) {
+  gboolean turned = p->mine != mine || p->author != author;
+  gtk_widget_set_margin_top(w, p->rendered > 1 && turned ? 12 : 0);
+  p->spoke = p->spoke && !turned;
   p->mine = mine;
+  p->author = author;
 }
 static Widget *new_bubble(void) {
   Widget *l = label("", "bubble");
-  gtk_label_set_selectable(GTK_LABEL(l), TRUE);
+  selectable(l);
   gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
   gtk_label_set_line_wrap_mode(GTK_LABEL(l), PANGO_WRAP_WORD_CHAR);
   gtk_label_set_max_width_chars(GTK_LABEL(l), 64);
@@ -1390,71 +2033,195 @@ static Widget *new_bubble(void) {
   gtk_widget_show(l);
   return l;
 }
+/* Bots talking to each other: the portrait says who wrote it. */
+static Widget *new_attributed(void) {
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8), *face = gtk_image_new(), *text = new_bubble();
+  gtk_widget_set_valign(face, GTK_ALIGN_START);
+  add(line, face, 0);
+  add(line, text, 0);
+  g_object_set_data(G_OBJECT(line), "face", face);
+  g_object_set_data(G_OBJECT(line), "text", text);
+  gtk_widget_show_all(line);
+  return line;
+}
+static void put_face(Widget *w, guint64 bot) {
+  Widget *face = g_object_get_data(G_OBJECT(w), "face");
+  gtk_widget_set_visible(face, bot > 0);
+  if (bot)
+    set_look(face, look_of(bot - 1), 32);
+}
+static const char *bot_name(guint64 bot) {
+  Row *row = bot && bot - 1 < bot_ids->len ? g_ptr_array_index(bot_ids, bot - 1) : NULL;
+  return row ? gtk_label_get_text(GTK_LABEL(row->name)) : "";
+}
 static void open_card(Widget *w, void *unused) {
   switch_side(w, g_object_get_data(G_OBJECT(w), "thread"));
 }
+static void open_schedule(Widget *w, void *unused) {
+  show_schedule(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(w), "schedule")));
+}
 static Widget *new_card(void) {
   Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 12);
-  Widget *text = box(GTK_ORIENTATION_VERTICAL, 4), *state = box(GTK_ORIENTATION_HORIZONTAL, 8);
+  Widget *text = box(GTK_ORIENTATION_VERTICAL, 4);
   Widget *title = label("", "title"), *detail = label("", "muted");
-  Widget *busy = dots(), *unread = label("", "count");
+  Widget *unread = label("", "count"), *face = gtk_image_new();
   Widget *labels[] = {title, detail};
   for (guint i = 0; i < G_N_ELEMENTS(labels); i++) {
     gtk_label_set_xalign(GTK_LABEL(labels[i]), 0);
     gtk_label_set_ellipsize(GTK_LABEL(labels[i]), PANGO_ELLIPSIZE_END);
     gtk_label_set_max_width_chars(GTK_LABEL(labels[i]), 1);
+    add(text, labels[i], 0);
   }
   gtk_label_set_single_line_mode(GTK_LABEL(detail), TRUE);
   gtk_widget_set_valign(unread, GTK_ALIGN_CENTER);
-  add(state, busy, 0);
-  add(state, detail, 1);
-  add(text, title, 0);
-  add(text, state, 0);
   gtk_widget_set_valign(text, GTK_ALIGN_CENTER);
+  add(line, face, 0);
   add(line, text, 1);
   add(line, unread, 0);
-  add(line, gtk_image_new_from_icon_name("bloody-next-symbolic", GTK_ICON_SIZE_BUTTON), 0);
   gtk_container_add(GTK_CONTAINER(w), line);
   style(w, "thread");
   gtk_widget_set_halign(w, GTK_ALIGN_START);
   gtk_widget_set_size_request(w, 320, -1);
+  g_object_set_data(G_OBJECT(w), "face", face);
   g_object_set_data(G_OBJECT(w), "title", title);
   g_object_set_data(G_OBJECT(w), "detail", detail);
-  g_object_set_data(G_OBJECT(w), "state", state);
-  g_object_set_data(G_OBJECT(w), "busy", busy);
   g_object_set_data(G_OBJECT(w), "unread", unread);
   g_signal_connect(w, "clicked", G_CALLBACK(open_card), NULL);
   gtk_widget_show_all(w);
   return w;
 }
-void window_card(uint64_t i, const char *title, size_t tn, const char *detail,
-                 size_t dn, bool busy, bool waiting, bool open) {
-  Panel *p = current;
-  Widget *w = slot(p, TRUE, new_card);
-  g_object_set_data(G_OBJECT(w), "thread", GUINT_TO_POINTER((guint)i));
+static void fill_card(Widget *w, const char *title, size_t tn, const char *detail, size_t dn,
+                      bool urgent) {
   g_autofree char *line = g_strndup(detail, dn);
   g_strdelimit(line, "\r\n\t", ' ');
   set(g_object_get_data(G_OBJECT(w), "title"), title, tn);
   set(g_object_get_data(G_OBJECT(w), "detail"), line, strlen(line));
-  gtk_widget_set_visible(g_object_get_data(G_OBJECT(w), "busy"), busy);
-  gtk_widget_set_visible(g_object_get_data(G_OBJECT(w), "state"), busy || *line);
+  gtk_widget_set_visible(g_object_get_data(G_OBJECT(w), "detail"), *line != '\0');
+  set_class(g_object_get_data(G_OBJECT(w), "detail"), "muted", !urgent);
+}
+static void open_files(Widget *w, void *unused) {
+  g_auto(GStrv) paths = g_strsplit(g_object_get_data(G_OBJECT(w), "paths"), "\n", -1);
+  guint owner = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(w), "owner"));
+  int picked = 1;
+  if (g_strv_length(paths) > 1) {
+    Sheet *sheet = new_sheet("Files", "Cancel", NULL);
+    Widget *group = box(GTK_ORIENTATION_VERTICAL, 0), *first = NULL;
+    add(sheet->body, wrapped("Files", "heading", 40), 0);
+    for (guint i = 0; paths[i]; i++) {
+      g_autofree char *name = g_path_get_basename(paths[i]), *folder = g_path_get_dirname(paths[i]);
+      g_autofree char *place = g_path_get_basename(folder);
+      Widget *row = option(sheet, group, name, place, FALSE, i + 1);
+      first = first ? first : row;
+    }
+    add(sheet->body, detail_scroll("Files", group, 320), 0);
+    picked = run_sheet(sheet, first);
+    free_sheet(sheet);
+  }
+  if (picked > 0 && ready)
+    open_view(w, owner, paths[picked - 1]);
+}
+static Widget *new_files_card(void) {
+  Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
+  gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-file-symbolic", GTK_ICON_SIZE_BUTTON);
+  gtk_widget_set_size_request(face, 32, 32);
+  gtk_widget_hide(g_object_get_data(G_OBJECT(w), "unread"));
+  g_signal_handlers_disconnect_by_func(w, open_card, NULL);
+  g_signal_connect(w, "clicked", G_CALLBACK(open_files), NULL);
+  return w;
+}
+void window_files(const char *paths, size_t n, uint64_t count) {
+  Panel *p = current;
+  Widget *w = slot(p, new_files_card);
+  g_autofree char *all = g_strndup(paths, n);
+  g_auto(GStrv) each = g_strsplit(all, "\n", -1);
+  g_autoptr(GString) names = g_string_new(NULL);
+  for (guint i = 0; each[i]; i++) {
+    g_autofree char *name = g_path_get_basename(each[i]);
+    g_string_append_printf(names, "%s%s", i ? ", " : "", name);
+  }
+  g_autofree char *title = count > 1 ? g_strdup_printf("%u files", (guint)count) : g_strdup(names->str);
+  fill_card(w, title, strlen(title), names->str, count > 1 ? names->len : 0, FALSE);
+  g_object_set_data_full(G_OBJECT(w), "paths", g_steal_pointer(&all), g_free);
+  g_object_set_data(G_OBJECT(w), "owner", GUINT_TO_POINTER(p->index));
+  accessible_name(w, names->str);
+  place(p, w, FALSE, 0);
+}
+void window_command(const char *line, size_t n, const char *output, size_t on, const char *work_state,
+                    size_t sn, const char *code, size_t cn) {
+  current->worked = TRUE;
+  if (viewer.kind != ACTIVITY || viewer.owner != current->index)
+    return;
+  GString *out = viewer.output;
+  if (out->len)
+    g_string_append_c(out, '\n');
+  g_string_append(out, "$ ");
+  add_plain(out, line, n);
+  g_string_append_c(out, '\n');
+  add_plain(out, output, on);
+  if (out->str[out->len - 1] != '\n')
+    g_string_append_c(out, '\n');
+  if (cn && !same("0", code, cn))
+    g_string_append_printf(out, "Exit code %.*s\n", (int)cn, code);
+  else if (same("declined", work_state, sn) || same("interrupted", work_state, sn))
+    g_string_append_printf(out, "%s\n", *work_state == 'd' ? "Declined" : "Interrupted");
+}
+static Widget *new_schedule_card(void) {
+  Widget *w = new_card(), *face = g_object_get_data(G_OBJECT(w), "face");
+  gtk_image_set_from_icon_name(GTK_IMAGE(face), "bloody-clock-symbolic", GTK_ICON_SIZE_BUTTON);
+  gtk_widget_set_size_request(face, 32, 32);
+  gtk_widget_hide(g_object_get_data(G_OBJECT(w), "unread"));
+  g_signal_handlers_disconnect_by_func(w, open_card, NULL);
+  g_signal_connect(w, "clicked", G_CALLBACK(open_schedule), NULL);
+  return w;
+}
+void window_schedule_card(uint64_t id, const char *title, size_t tn, const char *detail, size_t dn,
+                          bool problem) {
+  Panel *p = current;
+  Widget *w = slot(p, new_schedule_card);
+  g_object_set_data(G_OBJECT(w), "schedule", GUINT_TO_POINTER((guint)id));
+  fill_card(w, title, tn, detail, dn, problem);
+  g_autofree char *spoken = g_strdup_printf("Schedule, %.*s, %.*s", (int)tn, title, (int)dn, detail);
+  accessible_name(w, spoken);
+  place(p, w, FALSE, 0);
+}
+void window_card(uint64_t i, uint64_t bot, uint64_t author, const char *title, size_t tn, const char *detail,
+                 size_t dn, bool waiting, bool open) {
+  Panel *p = current;
+  Widget *w = slot(p, new_card);
+  g_object_set_data(G_OBJECT(w), "thread", GUINT_TO_POINTER((guint)i));
+  put_face(w, bot);
+  fill_card(w, title, tn, detail, dn, waiting);
   set_count(g_object_get_data(G_OBJECT(w), "unread"), conversation(i)->unread);
   set_class(w, "selected", open);
-  set_class(g_object_get_data(G_OBJECT(w), "detail"), "muted", !waiting);
-  g_autofree char *spoken = g_strdup_printf("Thread, %.*s, %s", (int)tn, title, line);
+  g_autofree char *spoken = g_strdup_printf("%s, %.*s, %.*s", bot ? bot_name(bot) : "Thread",
+                                           (int)tn, title, (int)dn, detail);
   accessible_name(w, spoken);
-  place(p, w, FALSE);
+  /* Lines up with the words of the bot that asked. */
+  gtk_widget_set_margin_start(w, author ? 40 : 0);
+  gtk_widget_set_size_request(w, author ? 280 : 320, -1);
+  place(p, w, FALSE, author);
 }
-void window_message(bool mine, const char *s, size_t n) {
+void window_message(bool mine, uint64_t bot, const char *s, size_t n) {
   Panel *p = current;
-  Widget *l = slot(p, FALSE, new_bubble);
+  Widget *row = slot(p, bot ? new_attributed : new_bubble), *l = row;
+  if (bot) {
+    l = g_object_get_data(G_OBJECT(row), "text");
+    put_face(row, bot);
+    g_autofree char *spoken = g_strdup_printf("%s: %.*s", bot_name(bot), (int)n, s);
+    accessible_name(l, spoken);
+  }
+  p->latest = l;
   set(l, s, n);
   set_class(l, "mine", mine);
   set_class(l, "theirs", !mine);
   gtk_widget_set_halign(l, mine ? GTK_ALIGN_END : GTK_ALIGN_START);
   gtk_widget_set_margin_start(l, mine ? 48 : 0);
   gtk_widget_set_margin_end(l, mine ? 0 : 48);
-  place(p, l, mine);
+  place(p, row, mine, bot);
+  /* One portrait for a run of messages. */
+  if (bot)
+    gtk_widget_set_opacity(g_object_get_data(G_OBJECT(row), "face"), p->spoke ? 0 : 1);
+  p->spoke = TRUE;
 }
 void window_activity(const char *activity, size_t n, const char *status,
                      size_t sn, const char *work_state, size_t wn,
@@ -1463,10 +2230,9 @@ void window_activity(const char *activity, size_t n, const char *status,
   Panel *p = current;
   while (p->bubbles->len > p->rendered)
     gtk_widget_destroy(g_ptr_array_remove_index(p->bubbles, p->bubbles->len - 1));
-  set(p->tool, activity, n);
-  gtk_widget_set_visible(p->activity, n > 0);
-  gtk_widget_set_visible(p->detail, n > 0 && gtk_toggle_button_get_active(
-                                                 GTK_TOGGLE_BUTTON(p->activity)));
+  gtk_widget_set_visible(p->activity, n || p->worked);
+  if (n && viewer.kind == ACTIVITY && viewer.owner == p->index)
+    g_string_append_printf(viewer.output, "%s%.*s\n", p->worked ? "\n" : "", (int)n, activity);
   /* The approval block and a finished reply already say what happened. */
   g_autofree char *text = NULL;
   if (tn || (!sn && same("completed", work_state, wn))) {
@@ -1478,17 +2244,9 @@ void window_activity(const char *activity, size_t n, const char *status,
   } else {
     text = g_strndup(status, sn);
   }
-  /* The dots already say it is still going. */
-  if (p->busy && !tn && g_str_has_suffix(text, "…"))
-    text[strlen(text) - strlen("…")] = '\0';
-  if (!*text && n) {
-    g_free(text);
-    text = g_strdup("Activity");
-  }
   set(p->status, text, strlen(text));
   gtk_widget_set_visible(p->status, *text != '\0');
-  gtk_widget_set_visible(p->working, p->busy && !tn);
-  gtk_widget_set_visible(p->status_row, *text || n || (p->busy && !tn));
+  gtk_widget_set_visible(p->status_row, *text != '\0');
   if (!same(p->token, token, tn))
     p->answered = FALSE;
   gtk_widget_set_sensitive(p->approval, can_answer && !p->answered);
@@ -1500,13 +2258,10 @@ void window_activity(const char *activity, size_t n, const char *status,
   gtk_widget_set_sensitive(p->recover, can_recover);
   gtk_widget_set_visible(p->recover, fresh);
   gtk_widget_set_sensitive(p->choose, TRUE);
-  gboolean blocked = !p->enabled && !p->busy && !fresh && !pending_settings;
-  gboolean no_model = !model_available(model);
-  gtk_button_set_label(GTK_BUTTON(p->choose), connected ? "Choose model" : "Reconnect");
-  gtk_widget_set_visible(p->choose, blocked && (connected ? no_model
-                                                : !g_str_has_suffix(connection, "…")));
+  gtk_button_set_label(GTK_BUTTON(p->choose), p->way == RECONNECT_PROVIDER ? "Reconnect" : "Choose model");
+  gtk_widget_set_visible(p->choose, p->way != CLEAR);
 }
-void window_end(bool second_visible, bool can_reconnect) {
+void window_end(bool second_visible, bool can_reconnect, bool would_stop) {
   while (memories->len > memory_count) {
     g_ptr_array_remove_index(memories, memories->len - 1);
     memory_changed = TRUE;
@@ -1514,10 +2269,59 @@ void window_end(bool second_visible, bool can_reconnect) {
   if (memory_list && memory_changed)
     fill_memory();
   memory_changed = FALSE;
-  reconnect_available = !workspace_active || can_reconnect;
+  if (schedules_changed)
+    schedules_changed();
+  reconnect_available = can_reconnect;
+  stops_work = would_stop;
   has_side = second_visible;
+  if (viewer.kind == PREVIEW)
+    load_preview();
+  else if (viewer.kind == ACTIVITY)
+    view_commands();
   update_layout();
 }
+/* Sheets belong to the conversation they were opened from, so they go first. */
+static gboolean open_wanted(gpointer data) {
+  guint *wanted = data;
+  for (GList *l = sheets; l; l = l->next)
+    respond(l->data, GTK_RESPONSE_CANCEL);
+  if (sheets)
+    return G_SOURCE_CONTINUE;
+  selected = wanted[0];
+  switch_side(NULL, GUINT_TO_POINTER(wanted[1]));
+  return G_SOURCE_REMOVE;
+}
+/* The service passes on a click on a notification. */
+static gboolean open_request(const char *line, size_t n) {
+  if (n < 8 || memcmp(line, "{\"open\":", 8))
+    return FALSE;
+  g_autofree char *text = g_strndup(line, n);
+  struct json_object *o = json_tokener_parse(text);
+  if (!o)
+    return TRUE;
+  guint *wanted = g_new(guint, 2);
+  wanted[0] = json_object_get_int(json_object_object_get(o, "open"));
+  wanted[1] = json_object_get_int(json_object_object_get(o, "side"));
+  g_autofree char *token =
+      g_uri_unescape_string(json_object_get_string(json_object_object_get(o, "token")), NULL);
+  if (token && *token)
+    gtk_window_set_startup_id(GTK_WINDOW(window), token);
+  gtk_window_present(GTK_WINDOW(window));
+  g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, open_wanted, wanted, g_free);
+  json_object_put(o);
+  return TRUE;
+}
+/* The service stays quiet while the user is looking, and clears what they have seen. */
+static void report_focus(void) {
+  static guint told = G_MAXUINT;
+  guint shown = has_side ? side : selected;
+  guint now = gtk_window_is_active(GTK_WINDOW(window)) ? shown + 1 : 0;
+  if (!ready || now == told)
+    return;
+  if (submit("focus", shown, now ? "active" : "", NULL, NULL))
+    told = now;
+}
+static gboolean appear(gpointer waited);
 static gboolean poll_state(gpointer unused) {
   char buf[65536];
   ssize_t n;
@@ -1528,7 +2332,8 @@ static gboolean poll_state(gpointer unused) {
   gboolean changed = FALSE;
   while ((e = memchr(incoming->str, '\n', incoming->len))) {
     size_t len = e - incoming->str;
-    if (!state || strlen(state) != len || memcmp(state, incoming->str, len)) {
+    if (!open_request(incoming->str, len) &&
+        (!state || strlen(state) != len || memcmp(state, incoming->str, len))) {
       replace(&state, incoming->str, len);
       changed = TRUE;
     }
@@ -1536,6 +2341,8 @@ static gboolean poll_state(gpointer unused) {
   }
   if (changed)
     redraw();
+  appear(NULL);
+  report_focus();
   if (disconnected) {
     close(fd);
     fd = -1;
@@ -1571,20 +2378,38 @@ static int connect_service(void) {
   }
   return -1;
 }
-static void sidebar_link(Widget *parent, const char *icon, const char *text, GCallback cb) {
-  Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
+/* The icon takes the place a portrait has in the rows above, so every name in the sidebar lines up. */
+static void sidebar_row(Widget *w, const char *icon, const char *text) {
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
   Widget *image = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON);
-  gtk_widget_set_size_request(image, 32, 32);
+  gtk_widget_set_size_request(image, 32, 24);
   add(line, image, 0);
   add(line, label(text, "label"), 0);
   gtk_container_add(GTK_CONTAINER(w), line);
-  g_signal_connect(w, "clicked", cb, NULL);
   style(w, "row");
+}
+static void sidebar_link(Widget *parent, const char *icon, const char *text, GCallback cb) {
+  Widget *w = gtk_button_new();
+  sidebar_row(w, icon, text);
+  accessible_name(w, text);
+  g_signal_connect(w, "clicked", cb, NULL);
   add(parent, w, 0);
+}
+static enum { SYSTEM, LIGHT, DARK } appearance;
+static const char *const appearances[] = {"system", "light", "dark"};
+/* What the desktop asks for: 1 is dark, 2 is light, 0 leaves it to the theme. */
+static guint desktop_scheme;
+static gboolean scheme_known;
+static gboolean desktop_is_dark(void) {
+  GdkRGBA text;
+  if (desktop_scheme)
+    return desktop_scheme == 1;
+  return gtk_style_context_lookup_color(gtk_widget_get_style_context(window),
+                                        "theme_text_color", &text) &&
+         text.red + text.green + text.blue > 1.5;
 }
 static void load_style(void) {
   static GtkCssProvider *css;
-  GdkRGBA text;
   g_autoptr(GBytes) sheet =
       g_resources_lookup_data("/bloody/style.css", G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
   if (css) {
@@ -1593,9 +2418,7 @@ static void load_style(void) {
     g_object_unref(css);
   }
   css = gtk_css_provider_new();
-  gboolean found = gtk_style_context_lookup_color(gtk_widget_get_style_context(window),
-                                                  "theme_text_color", &text);
-  gboolean dark = found && text.red + text.green + text.blue > 1.5;
+  gboolean dark = appearance == DARK || (appearance == SYSTEM && desktop_is_dark());
   g_autofree char *rules = g_strconcat(
       dark ? "@define-color ground #19191a; @define-color surface #2a2a2b;"
              "@define-color ink #f3f3f4; @define-color muted #a9a9ab;"
@@ -1609,88 +2432,290 @@ static void load_style(void) {
                                             GTK_STYLE_PROVIDER(css),
                                             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
+static void take_scheme(GVariant *value) {
+  while (g_variant_is_of_type(value, G_VARIANT_TYPE_VARIANT)) {
+    g_autoptr(GVariant) outer = value;
+    value = g_variant_get_variant(outer);
+  }
+  if (g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32))
+    desktop_scheme = MIN(g_variant_get_uint32(value), 2);
+  g_variant_unref(value);
+  load_style();
+}
+static void scheme_read(GObject *bus, GAsyncResult *result, gpointer unused) {
+  g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, NULL);
+  scheme_known = TRUE;
+  if (reply)
+    take_scheme(g_variant_get_child_value(reply, 0));
+}
+static void scheme_changed(GDBusConnection *bus, const char *sender, const char *path,
+                           const char *interface, const char *signal, GVariant *args, gpointer unused) {
+  const char *space, *key;
+  GVariant *value;
+  if (!g_variant_is_of_type(args, G_VARIANT_TYPE("(ssv)")))
+    return;
+  g_variant_get(args, "(&s&s@v)", &space, &key, &value);
+  if (!strcmp(space, "org.freedesktop.appearance") && !strcmp(key, "color-scheme"))
+    take_scheme(value);
+  else
+    g_variant_unref(value);
+}
+static void follow_desktop(void) {
+  g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+  if (!bus) {
+    scheme_known = TRUE;
+    return;
+  }
+  static const char *const name = "org.freedesktop.portal.Desktop",
+                    *const path = "/org/freedesktop/portal/desktop",
+                    *const interface = "org.freedesktop.portal.Settings";
+  g_dbus_connection_signal_subscribe(bus, name, interface, "SettingChanged", path, NULL,
+                                     G_DBUS_SIGNAL_FLAGS_NONE, scheme_changed, NULL, NULL);
+  g_dbus_connection_call(bus, name, path, interface, "Read",
+                         g_variant_new("(ss)", "org.freedesktop.appearance", "color-scheme"),
+                         NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, scheme_read, NULL);
+}
+/* Window preferences belong to this computer, so they stay out of the workspace. */
+static GKeyFile *preferences;
+static char *preferences_path(void) {
+  return g_build_filename(g_get_user_config_dir(), "bloody", "window.ini", NULL);
+}
+static void load_preferences(void) {
+  g_autofree char *path = preferences_path();
+  preferences = g_key_file_new();
+  g_key_file_load_from_file(preferences, path, G_KEY_FILE_KEEP_COMMENTS, NULL);
+  g_autofree char *chosen = g_key_file_get_string(preferences, "window", "appearance", NULL);
+  for (guint i = 0; chosen && i < G_N_ELEMENTS(appearances); i++)
+    if (!strcmp(chosen, appearances[i]))
+      appearance = i;
+}
+static void save_preferences(void) {
+  g_autofree char *path = preferences_path(), *folder = g_path_get_dirname(path);
+  g_mkdir_with_parents(folder, 0700);
+  g_key_file_save_to_file(preferences, path, NULL);
+}
+static void pick_appearance(GtkCheckMenuItem *w, void *choice) {
+  if (!gtk_check_menu_item_get_active(w))
+    return;
+  appearance = GPOINTER_TO_UINT(choice);
+  g_key_file_set_string(preferences, "window", "appearance", appearances[appearance]);
+  save_preferences();
+  load_style();
+}
+static void fit_menu(Widget *w, GtkAllocation *row, Widget *menu) {
+  gtk_widget_set_size_request(menu, row->width, -1);
+}
+/* Opens on the choice in use, as it does for a pointer. */
+static gboolean select_choice(gpointer menu) {
+  g_autoptr(GList) items = gtk_container_get_children(GTK_CONTAINER(menu));
+  for (GList *l = items; l; l = l->next)
+    if (gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(l->data)))
+      gtk_menu_shell_select_item(GTK_MENU_SHELL(menu), l->data);
+  return G_SOURCE_REMOVE;
+}
+static void show_choice(Widget *menu, gpointer unused) {
+  g_idle_add(select_choice, menu);
+}
+static void appearance_menu(Widget *parent) {
+  static const struct { guint value; const char *name; } choices[] = {
+      {LIGHT, "Light"}, {DARK, "Dark"}, {SYSTEM, "System"}};
+  Widget *w = gtk_menu_button_new(), *menu = gtk_menu_new(), *first = NULL;
+  gtk_container_remove(GTK_CONTAINER(w), gtk_bin_get_child(GTK_BIN(w)));
+  sidebar_row(w, "bloody-appearance-symbolic", "Appearance");
+  accessible_name(w, "Appearance");
+  gtk_menu_button_set_direction(GTK_MENU_BUTTON(w), GTK_ARROW_UP);
+  for (guint i = 0; i < G_N_ELEMENTS(choices); i++) {
+    Widget *item = gtk_radio_menu_item_new_with_label_from_widget(
+        first ? GTK_RADIO_MENU_ITEM(first) : NULL, choices[i].name);
+    first = first ? first : item;
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+    if (choices[i].value == appearance)
+      gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), TRUE);
+  }
+  g_autoptr(GList) items = gtk_container_get_children(GTK_CONTAINER(menu));
+  guint at = 0;
+  for (GList *l = items; l; l = l->next)
+    g_signal_connect(l->data, "toggled", G_CALLBACK(pick_appearance), GUINT_TO_POINTER(choices[at++].value));
+  gtk_widget_show_all(menu);
+  gtk_menu_button_set_popup(GTK_MENU_BUTTON(w), menu);
+  g_object_set(menu, "rect-anchor-dy", -4, NULL);
+  g_signal_connect(w, "size-allocate", G_CALLBACK(fit_menu), menu);
+  g_signal_connect(menu, "map", G_CALLBACK(show_choice), NULL);
+  add(parent, w, 0);
+}
+/* Geist ships with the window, so it looks the same whatever fonts are installed.
+   GTK already loads fontconfig, so look the call up instead of linking it again. */
+static void load_fonts(void) {
+  int (*add_font)(void *, const unsigned char *) = NULL;
+  *(void **)&add_font = dlsym(RTLD_DEFAULT, "FcConfigAppFontAddFile");
+  g_autofree char *folder = g_build_filename(g_get_user_cache_dir(), "bloody", NULL);
+  static const char *const names[] = {"Geist-Regular.ttf", "Geist-SemiBold.ttf",
+                                      "GeistMono-Regular.ttf"};
+  g_mkdir_with_parents(folder, 0700);
+  for (guint i = 0; add_font && i < G_N_ELEMENTS(names); i++) {
+    g_autofree char *path = g_build_filename(folder, names[i], NULL);
+    g_autofree char *source = g_strconcat("/bloody/fonts/", names[i], NULL);
+    g_autoptr(GBytes) font = g_resources_lookup_data(source, G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+    GStatBuf there;
+    if (font && (g_stat(path, &there) || (gsize)there.st_size != g_bytes_get_size(font)))
+      g_file_set_contents(path, g_bytes_get_data(font, NULL), g_bytes_get_size(font), NULL);
+    add_font(NULL, (const unsigned char *)path);
+  }
+}
+/* The window appears once it has something to show, not as an empty frame. */
+static gboolean appear(gpointer waited) {
+  if (gtk_widget_get_visible(window) || (!waited && (!ready || !scheme_known)))
+    return G_SOURCE_REMOVE;
+  if (!ready)
+    set_notice(fd >= 0 ? "Connecting to the local service…" :
+                         "Could not reach the local service. Reopen Bloody to reconnect.");
+  gtk_window_present(GTK_WINDOW(window));
+  update_layout();
+  gtk_widget_grab_focus(panels[side != 0].entry);
+  return G_SOURCE_REMOVE;
+}
+/* Opening Bloody again brings the open window forward. */
+static void raise_window(GApplication *app, gpointer unused) {
+  if (window && gtk_widget_get_visible(window))
+    gtk_window_present(GTK_WINDOW(window));
+}
+static void remember_size(void) {
+  gboolean large = gtk_window_is_maximized(GTK_WINDOW(window));
+  int width, height;
+  gtk_window_get_size(GTK_WINDOW(window), &width, &height);
+  if (!large) {
+    g_key_file_set_integer(preferences, "window", "width", width);
+    g_key_file_set_integer(preferences, "window", "height", height);
+  }
+  g_key_file_set_boolean(preferences, "window", "maximized", large);
+  save_preferences();
+}
 /* GTK 3 CSS cannot tell keyboard focus from a click, so mark the window. */
 static void track_input(GdkEvent *event, gpointer unused) {
   GtkStyleContext *context = gtk_widget_get_style_context(window);
+  Widget *focus = gtk_window_get_focus(GTK_WINDOW(window));
   if (event->type == GDK_BUTTON_PRESS || event->type == GDK_TOUCH_BEGIN)
     gtk_style_context_remove_class(context, "keys");
-  else if (event->type == GDK_KEY_PRESS && event->key.keyval != GDK_KEY_Escape &&
+  else if (event->type == GDK_KEY_PRESS && !event->key.is_modifier &&
            (event->key.keyval == GDK_KEY_Tab || event->key.keyval == GDK_KEY_ISO_Left_Tab ||
-            (event->key.keyval >= GDK_KEY_Left && event->key.keyval <= GDK_KEY_Down)))
+            !(focus && (GTK_IS_TEXT_VIEW(focus) || GTK_IS_ENTRY(focus)))))
     gtk_style_context_add_class(context, "keys");
   gtk_main_do_event(event);
 }
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
+  load_fonts();
   gtk_init(&argc, &argv);
+  g_autoptr(GApplication) app = g_application_new("io.github.metaloozee.bloody", G_APPLICATION_DEFAULT_FLAGS);
+  g_signal_connect(app, "activate", G_CALLBACK(raise_window), NULL);
+  if (g_application_register(app, NULL, NULL) && g_application_get_is_remote(app)) {
+    g_application_activate(app);
+    g_dbus_connection_flush_sync(g_application_get_dbus_connection(app), NULL, NULL);
+    gdk_notify_startup_complete();
+    return 0;
+  }
+  load_preferences();
+  if (argc == 4 && !strcmp(argv[1], "--open")) {
+    selected = strtoul(argv[2], NULL, 10);
+    side = strtoul(argv[3], NULL, 10);
+  }
   fd = connect_service();
   conversations = g_hash_table_new(g_direct_hash, g_direct_equal);
-  models = g_ptr_array_new_with_free_func(g_free);
-  limits = g_ptr_array_new_with_free_func(free_limit);
+  models = g_ptr_array_new_with_free_func(free_model);
+  for (guint i = 0; i < G_N_ELEMENTS(providers); i++) {
+    Provider *p = &providers[i];
+    p->limits = g_ptr_array_new_with_free_func(free_limit);
+    p->account = g_strdup("");
+    p->connection = g_strdup("");
+    p->usage = g_strdup("");
+    p->reason = g_strdup("");
+    p->credits = g_strdup("");
+  }
   bot_rows = g_ptr_array_new_with_free_func(g_free);
+  bot_ids = g_ptr_array_new();
   memories = g_ptr_array_new_with_free_func(free_memory);
-  connection = g_strdup("Connecting…");
-  account = g_strdup("");
+  schedules = g_ptr_array_new_with_free_func(free_schedule);
   model = g_strdup("");
   incoming = g_string_new(NULL);
   window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   gtk_icon_theme_add_resource_path(gtk_icon_theme_get_default(), "/bloody/icons");
   load_style();
+  follow_desktop();
   GtkSettings *desktop = gtk_settings_get_default();
+  /* Otherwise every message that had focus stays highlighted. */
+  g_object_set(desktop, "gtk-label-select-on-focus", FALSE, NULL);
   g_signal_connect(desktop, "notify::gtk-theme-name", G_CALLBACK(load_style), NULL);
   g_signal_connect(desktop, "notify::gtk-application-prefer-dark-theme",
                    G_CALLBACK(load_style), NULL);
   gdk_event_handler_set(track_input, NULL, NULL);
   gtk_window_set_title(GTK_WINDOW(window), "Bloody");
-  gtk_window_set_default_size(GTK_WINDOW(window), 1080, 740);
+  gtk_window_set_default_icon_name("bloody");
+  int width = g_key_file_get_integer(preferences, "window", "width", NULL);
+  int height = g_key_file_get_integer(preferences, "window", "height", NULL);
+  gtk_window_set_default_size(GTK_WINDOW(window), width > 0 ? width : 1080, height > 0 ? height : 740);
+  if (g_key_file_get_boolean(preferences, "window", "maximized", NULL))
+    gtk_window_maximize(GTK_WINDOW(window));
+  /* An empty title bar makes GTK draw the frame and leaves the headers to do the rest. */
+  Widget *none = box(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_window_set_titlebar(GTK_WINDOW(window), none);
+  gtk_widget_set_no_show_all(none, TRUE);
+  gtk_widget_hide(none);
+  g_signal_connect(window, "window-state-event", G_CALLBACK(window_state), NULL);
+  g_signal_connect(desktop, "notify::gtk-decoration-layout", G_CALLBACK(fill_controls), NULL);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
   g_signal_connect(window, "delete-event", G_CALLBACK(closing), NULL);
   g_signal_connect(window, "key-press-event", G_CALLBACK(sheet_key), NULL);
+  g_signal_connect_after(window, "set-focus", G_CALLBACK(focus_moved), NULL);
   g_signal_connect(window, "size-allocate", G_CALLBACK(window_resize), NULL);
   Widget *body = box(GTK_ORIENTATION_VERTICAL, 0);
   stage = gtk_overlay_new();
   gtk_container_add(GTK_CONTAINER(stage), body);
   gtk_container_add(GTK_CONTAINER(window), stage);
   service_notice = wrapped("", "notice", 95);
-  gtk_label_set_selectable(GTK_LABEL(service_notice), TRUE);
-  add(body, service_notice, 0);
+  selectable(service_notice);
+  gtk_widget_set_no_show_all(service_notice, TRUE);
   Widget *root = box(GTK_ORIENTATION_HORIZONTAL, 0);
   add(body, root, 1);
-  sidebar = box(GTK_ORIENTATION_VERTICAL, 8);
+  add(body, service_notice, 0);
+  sidebar = box(GTK_ORIENTATION_VERTICAL, 0);
   style(sidebar, "sidebar");
   gtk_widget_set_size_request(sidebar, 240, -1);
   gtk_box_pack_start(GTK_BOX(root), sidebar, FALSE, TRUE, 0);
+  hide_sidebar = icon_button("bloody-sidebar-symbolic", "Hide bots", G_CALLBACK(toggle), NULL);
+  add(header(sidebar, 0), hide_sidebar, 0);
+  Widget *list = box(GTK_ORIENTATION_VERTICAL, 8);
+  style(list, "bots");
+  add(sidebar, list, 1);
   bots = box(GTK_ORIENTATION_VERTICAL, 4);
-  Widget *sc = gtk_scrolled_window_new(NULL, NULL);
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sc), GTK_POLICY_NEVER,
-                                 GTK_POLICY_AUTOMATIC);
+  Widget *sc = scroller("Bots");
   gtk_container_add(GTK_CONTAINER(sc), bots);
-  add(sidebar, sc, 1);
+  add(list, sc, 1);
   Widget *links = box(GTK_ORIENTATION_VERTICAL, 4);
   sidebar_link(links, "bloody-add-symbolic", "New bot", G_CALLBACK(new_bot));
   sidebar_link(links, "bloody-usage-symbolic", "Usage", G_CALLBACK(show_usage));
-  add(sidebar, links, 0);
+  appearance_menu(links);
+  add(list, links, 0);
   views = box(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_box_set_homogeneous(GTK_BOX(views), TRUE);
+  build_viewer();
   add(root, views, 1);
   for (int i = 0; i < 2; i++) {
     panel(&panels[i], i);
     add(views, panels[i].box, 1);
   }
-  gtk_widget_show_all(window);
-  set_notice(fd >= 0 ? "Connecting to the local service…" :
-                       "Could not reach the local service. Reopen Bloody to reconnect.");
+  add(views, viewer.box, 1);
+  fill_controls();
+  gtk_widget_show_all(stage);
   for (guint i = 0; i < G_N_ELEMENTS(panels); i++) {
     Panel *p = &panels[i];
-    Widget *hidden[] = {p->status_row, p->detail, p->approval, p->recover, p->choose};
+    Widget *hidden[] = {p->activity, p->status_row, p->approval, p->recover, p->choose};
     for (guint j = 0; j < G_N_ELEMENTS(hidden); j++)
       gtk_widget_hide(hidden[j]);
     update_composer(p);
   }
-  update_layout();
-  gtk_widget_grab_focus(panels[0].entry);
   if (fd >= 0)
     g_timeout_add(60, poll_state, NULL);
+  g_timeout_add(fd >= 0 ? 1500 : 0, appear, GINT_TO_POINTER(1));
   gtk_main();
   return 0;
 }

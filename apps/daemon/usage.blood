@@ -59,3 +59,39 @@ priv fn usage_response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.
     if !(result.bool_or("ordinaryUsageAllowed",true) ?? true) { usage.reason = "Codex has paused the usage included in this plan." }
     w.usage = move usage
 }
+
+priv fn claude_window(mut usage: bots.Usage, limits: std.json.Cursor, key: str, name: str, minutes: u64) needs { Host } {
+    let window = limits.field(key) ?? { return }
+    claude_limit(mut usage,window,name,minutes)
+}
+
+priv fn claude_limit(mut usage: bots.Usage, window: std.json.Cursor, name: str, minutes: u64) needs { Host } {
+    let used = window.field("utilization") ?? { return }
+    let percent = used.as_f64() ?? { return }
+    let whole: u64 = if percent <= 0.0 { 0 } else if percent >= 100.0 { 100 } else { percent.ceil().to_u64() }
+    let resets = val(window,"resets_at")
+    usage.limits.push(bots.Limit { name: name.clone(), left: 100 - whole, minutes: minutes, resets_at: if resets.is_empty() { 0 } else { Host.epoch(resets) } })
+}
+
+priv fn claude_usage(response: std.json.Cursor, reply: std.json.Cursor) -> bots.Usage needs { Host } {
+    if val(response,"subtype") != "success" { return bots.Usage { state: "failed", reason: "Couldn’t load usage from Claude." } }
+    let usage = bots.Usage { state: "ready" }
+    if !(reply.bool_or("rate_limits_available",false) ?? false) {
+        usage.reason = "This account has no plan limits. Claude bills for what you use."
+        return usage
+    }
+    let limits = reply.field("rate_limits") ?? std.json.Cursor.new("{}")
+    claude_window(mut usage,limits,"five_hour","",300)
+    claude_window(mut usage,limits,"seven_day","",10080)
+    claude_window(mut usage,limits,"seven_day_opus","Opus",10080)
+    claude_window(mut usage,limits,"seven_day_sonnet","Sonnet",10080)
+    let models = limits.field("model_scoped") ?? std.json.Cursor.new("[]")
+    while (models.next_elem() ?? .None) is .Some(entry) { claude_limit(mut usage,entry,val(entry,"display_name"),10080) }
+    let extra = limits.field("extra_usage") ?? std.json.Cursor.new("{}")
+    if extra.bool_or("is_enabled",false) ?? false { claude_limit(mut usage,extra,"Extra usage",0) }
+    if usage.limits.is_empty() {
+        usage.state = "failed"
+        usage.reason = "Couldn’t load usage from Claude."
+    }
+    usage
+}

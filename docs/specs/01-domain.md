@@ -23,11 +23,11 @@ Recurring goal → Occurrence → Initial run and any retries
 | Relationship | Invariant |
 | --- | --- |
 | Workspace → bot | One workspace per local data set. Its chief ID identifies the sole built-in bot, named Bloody. All other bots are specialists. Display names never identify records. |
-| Bot → thread | Exactly one thread without a parent per bot. A side thread has one existing parent with the same owner. Ownership and parent links are immutable. |
-| Thread → message | Allocate sequence numbers starting at 1 within each thread. Order by sequence, including after reconnect. Only a bot-authored message carries a bot ID. A visiting bot can post through an explicit handoff. |
+| Bot → thread | Exactly one thread without a parent per bot. A side thread has one existing parent. Its owner is the parent’s bot, or the bot that was asked. Ownership and parent links are immutable. |
+| Thread → message | Allocate sequence numbers starting at 1 within each thread. Order by sequence, including after reconnect. Only a bot-authored message carries a bot ID. The bot that asked posts its request and the shared context. No other bot can post. |
 | Thread → session | At most one current session per thread. A provider connection and remote session reference together identify one local session belonging to one thread. Retired sessions remain attributable to past runs. |
 | Goal → run | The request message belongs to the originating thread. Its owner coordinates the goal. The working thread identifies the executing bot. A different bot requires an assignment. |
-| Run → assignment | The sender run identifies the delegating bot. The recipient thread belongs to a different bot. Recipient runs inherit the goal and occurrence. Retries retain the assignment. |
+| Run → assignment | An assignment is a thread whose bot differs from its parent’s bot. The parent’s bot delegated it. No bot appears twice in a chain. Recipient runs inherit the goal and occurrence. Retries retain the assignment. |
 | Run → decision | A pending decision belongs to the run that raised it and appears in the goal’s originating thread. A linked tool call must belong to the same run. |
 
 ## Record conventions
@@ -86,8 +86,8 @@ A missing selection, expired connection, unsupported mode or exhausted allowance
 | `SetScheduleState(goalId, state)` | Pause or resume future occurrences, or stop scheduling permanently. Existing runs have independent status. |
 | `RecordDue(goalId, dueAt)` | For an active schedule, record one occurrence per goal and due instant. Create its first run atomically if started, or mark it missed if it never started. |
 | `StartRun(goalId, threadId, occurrenceId?, assignmentId?, retryOf?)` | Create a running or waiting attempt. Bind the session before provider execution. A retry references a failed or interrupted attempt of the same work and requires reconciliation of prior side effects. |
-| `Delegate(senderRunId, recipientThreadId, request, sharedContext)` | Record the assignment and its request message in the recipient thread together. Expose the exact shared excerpts and participants to the user. |
-| `Reply(assignmentId, result)` | Record a single final reply in the sender’s thread linked to the assignment. Interim exchanges use linked messages. The coordinator evaluates the reply before reporting a goal outcome. |
+| `Delegate(senderRunId, recipientBotId, title, request, sharedContext)` | Open the recipient’s thread under the sender’s and record the request and shared context as its first messages, together with the card. Expose the exact shared excerpts and participants to the user. |
+| `Reply(assignmentId, result)` | Pass the recipient’s final reply to the sender’s thread once all work below it has ended. The coordinator evaluates the reply before reporting a goal outcome. |
 | `ProposeToolCall(runId, tool, action)` | Record the exact action under review. Recheck authority immediately before execution. |
 | `RecordToolOutcome(toolCallId, state, outcome)` | Apply a verified transition to the named call and retain its outcome. A missing confirmation leaves the outcome unknown. |
 | `RequestDecision(runId, question, toolCallId?)` | Create a pending decision and put the run into waiting. A linked action requires an explicit `approve` or `deny` answer bound to that exact proposal. |
@@ -97,6 +97,8 @@ A missing selection, expired connection, unsupported mode or exhausted allowance
 **Delegated authority.** Check every sender and recipient along the assignment chain, including current restrictions and any pending reductions. Permission modes are review policies, so comparing their names or ranking them cannot prove access. If the provider cannot enforce the combined limits, wait for the user. Isolate delegated work from unrelated conversation context and broader session privileges.
 
 ## Lifecycle
+
+[Schedules](06-schedules.md) implement recurring goals without a separate goal record. A schedule belongs to a bot, and its occurrences and their outcomes belong to the schedule.
 
 | Record | Allowed transitions |
 | --- | --- |

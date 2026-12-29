@@ -1,0 +1,68 @@
+namespace bots
+
+/// The program that runs a bot, with the account signed in to it.
+@derive(std.Json, Eq, Copy)
+pub enum Provider {
+    Codex
+    Claude
+}
+
+@derive(std.Json)
+pub struct Model {
+    pub id: str
+    pub name: str
+    /// The exact model behind a short name such as opus.
+    pub full: str = ""
+}
+
+/// The state of Claude Code. The workspace itself holds the same fields for Codex, which came first.
+@derive(std.Json)
+pub struct Link {
+    /// The account the user works with. A different one needs their choice.
+    pub account: str = ""
+    /// A different account that is signed in now. Reconnecting accepts it.
+    pub offered: str = ""
+    pub models: Vec<Model> = []
+    pub connection: str = ""
+    pub connected: bool = false
+    pub missing: bool = false
+    pub usage: Usage = Usage {}
+}
+
+pub fn provider_name(p: Provider) -> str {
+    match p {
+        .Codex => "Codex",
+        .Claude => "Claude",
+    }
+}
+
+pub fn offers(w: Workspace, provider: Provider, model: str) -> bool {
+    match provider {
+        .Codex => w.models.contains(model),
+        .Claude => w.claude.models.any({ m => m.id == model }),
+    }
+}
+
+pub fn linked(w: Workspace, provider: Provider) -> bool {
+    match provider {
+        .Codex => w.connected,
+        .Claude => w.claude.connected,
+    }
+}
+
+/// Whether a thread's provider and model can take work now.
+pub fn available(w: Workspace, t: Thread) -> bool {
+    linked(w,t.provider) && offers(w,t.provider,t.model)
+}
+
+/// Whether the provider this bot needs is reachable. A bot without a model can use any.
+pub fn reachable(w: Workspace, t: Thread) -> bool {
+    if t.model.is_empty() { w.connected || w.claude.connected } else { linked(w,t.provider) }
+}
+
+/// Why a bot's provider can't be reached.
+pub fn blocker(w: Workspace, t: Thread) -> str {
+    let claude = if t.model.is_empty() { w.missing } else { t.provider == .Claude }
+    if t.model.is_empty() && w.missing && w.claude.missing { return "Install Codex CLI or Claude Code, then reconnect." }
+    if claude { w.claude.connection.clone() } else { w.connection.clone() }
+}

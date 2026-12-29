@@ -1,0 +1,29 @@
+namespace bots
+
+test "commands keep the end of their output and the latest ten" {
+    let t = Thread { name: "Bloody", instructions: "Chief" }
+    record_command(mut t,Command { id: "a", line: "make" })
+    add_output(mut t,"a","one\n")
+    add_output(mut t,"b","elsewhere")
+    assert t.commands.len() == 1 && t.commands[0].output == "one\n"
+    for i in 0..2000 { add_output(mut t,"a","line é $i\n") }
+    assert t.commands[0].output.len() <= 4096 && t.commands[0].output.starts_with("line é ") && t.commands[0].output.ends_with("1999\n")
+    record_command(mut t,Command { id: "a", line: "make", state: "failed", exit: "2" })
+    assert t.commands[0].output.ends_with("1999\n") && t.commands[0].exit == "2"
+    add_output(mut t,"a","late")
+    assert !t.commands[0].output.ends_with("late")
+    for i in 0..12 { record_command(mut t,Command { id: "n$i", line: "x" }) }
+    assert t.commands.len() == 10 && t.commands[0].id == "n2"
+    interrupt(mut t,"Stopped")
+    assert t.commands[9].state == "interrupted"
+}
+
+test "a changed file is listed once and not after it is gone" {
+    let files: Vec<str> = []
+    note_file(mut files,"/a",false)
+    note_file(mut files,"/b",false)
+    note_file(mut files,"/a",false)
+    assert files == ["/b","/a"]
+    note_file(mut files,"/b",true)
+    assert files == ["/a"]
+}

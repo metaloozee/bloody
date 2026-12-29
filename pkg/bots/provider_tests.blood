@@ -1,0 +1,29 @@
+namespace bots
+
+test "bots saved before there was a choice stay on Codex" {
+    let t = std.json.Cursor.new("{\"name\":\"Atlas\",\"instructions\":\"Research\",\"model\":\"m\"}").decode<Thread>()?
+    assert t.provider == .Codex
+}
+
+test "a model counts only with the provider that offers it" {
+    let w = Workspace { threads: [], models: ["m"], connected: true }
+    let t = Thread { name: "Atlas", instructions: "Research", model: "m" }
+    assert available(w,t)
+    t.provider = .Claude
+    assert !available(w,t)
+    w.claude.models = [Model { id: "m", name: "M" }]
+    assert !available(w,t)
+    w.claude.connected = true
+    assert available(w,t)
+}
+
+test "a blocked bot names the program it needs" {
+    let w = Workspace { threads: [], connection: "codex", missing: true }
+    w.claude.connection = "claude"
+    let t = Thread { name: "Atlas", instructions: "Research" }
+    assert blocker(w,t) == "claude"
+    w.claude.missing = true
+    assert blocker(w,t).contains("Codex") && blocker(w,t).contains("Claude")
+    t.model = "m"
+    assert blocker(w,t) == "codex"
+}

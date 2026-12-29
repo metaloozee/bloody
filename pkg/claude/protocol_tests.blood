@@ -1,0 +1,32 @@
+namespace claude
+
+test "each permission asks Claude for the mode that keeps it" {
+    let t = bots.Thread { name: "Atlas", instructions: "Research", model: "opus", permission: .AskMe }
+    assert turn(t).contains("--permission-mode\ndefault\n")
+    t.permission = .ApproveForMe
+    assert turn(t).contains("--permission-mode\nauto\n")
+    t.permission = .FullAccess
+    assert turn(t).contains("--permission-mode\nbypassPermissions\n")
+}
+
+test "a turn resumes only a session it already has" {
+    let t = bots.Thread { name: "Atlas", instructions: "Research", model: "opus" }
+    assert !turn(t).contains("--resume")
+    t.session = "abc"
+    assert turn(t).ends_with("\n--model\nopus\n--resume\nabc")
+    assert !check().contains("--resume") && check().contains("--no-session-persistence")
+}
+
+test "words from people and bots stay inside their message" {
+    let said = std.json.Cursor.new(say("one\n\"two\"}"))
+    let content = said.field("message")?.field("content")?.index(0)?
+    assert content.field("text")?.as_str()? == "one\n\"two\"}"
+    let refused = std.json.Cursor.new(deny("r\"1","no \"thanks\""))
+    assert refused.field("response")?.field("request_id")?.as_str()? == "r\"1"
+    assert !allow("r1","{\"command\":\"ls\"}").contains("\n") && !say("a\nb").contains("\n")
+}
+
+test "side threads get no tools for starting threads or schedules" {
+    assert tools(true).contains("start_thread") && tools(true).contains("schedule")
+    assert !tools(false).contains("start_thread") && !tools(false).contains("schedule") && tools(false).contains("ask_bot")
+}

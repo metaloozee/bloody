@@ -1,0 +1,64 @@
+namespace daemon
+
+/// What a thread looked like before an event, to tell what the event changed.
+priv struct Before {
+    priv busy: bool = false
+    priv stopping: bool = false
+    priv owed: bool = false
+    priv stuck: bool = false
+    priv approval: str = ""
+}
+
+/// Nothing is being done to reach a provider.
+priv fn idle(runtime: Runtime, provider: bots.Provider) -> bool {
+    match provider {
+        .Codex => runtime.phase.is_empty(),
+        .Claude => !runtime.claude_busy,
+    }
+}
+
+/// Outcomes are waiting for this bot, but it can't report them by itself.
+priv fn stuck(w: bots.Workspace, runtime: Runtime, i: u64) -> bool {
+    let t = w.threads[i]
+    t.wake && !t.busy && (t.fresh_required || (!bots.linked(w,t.provider) && idle(runtime,t.provider)))
+}
+
+priv fn before(w: bots.Workspace, runtime: Runtime) -> Vec<Before> {
+    let seen: Vec<Before> = []
+    for i in 0..w.threads.len() {
+        let t = w.threads[i]
+        seen.push(Before { busy: t.busy, stopping: t.stopping, owed: t.report != .Settled, stuck: stuck(w,runtime,i), approval: t.approval.clone() })
+    }
+    seen
+}
+
+priv fn tell(w: bots.Workspace, runtime: Runtime, i: u64, title: str, text: str) needs { Host } {
+    let end = text.floor_char_boundary(std.num.min(text.len(),400))
+    Host.notify(bots.root(w,i),i,runtime.focused,title,text[0..end])
+}
+
+/// Tells an absent user about finished work, failures and decisions.
+/// Work a bot reports on stays quiet, because that report is the news. So does anything the user stopped.
+priv fn tell_news(w: bots.Workspace, runtime: Runtime, seen: Vec<Before>) needs { Host } {
+    for i in 0..w.threads.len() {
+        let t = w.threads[i]
+        let was = if i < seen.len() { seen[i].clone() } else { Before {} }
+        let bot = w.threads[bots.owner_of(w,i)].name
+        let title = if t.parent == 0 { "$bot" } else { "$bot, ${t.name}" }
+        if t.approval != was.approval {
+            if t.approval.is_empty() { Host.withdraw(i) } else {
+                tell(w,runtime,i,"$bot needs your approval",t.action)
+                continue
+            }
+        }
+        if stuck(w,runtime,i) && !was.stuck {
+            if t.fresh_required { tell(w,runtime,i,title,t.status) } else { tell(w,runtime,i,title,bots.blocker(w,t)) }
+        } else if was.busy && !t.busy && !was.owed && !was.stopping {
+            if t.state != "completed" {
+                if t.status.is_empty() { tell(w,runtime,i,title,t.state) } else { tell(w,runtime,i,title,t.status) }
+            } else if !t.wake && !bots.waiting(w,i) && !t.history.is_empty() {
+                tell(w,runtime,i,title,t.history[t.history.len() - 1].text)
+            }
+        }
+    }
+}

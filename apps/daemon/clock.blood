@@ -1,0 +1,90 @@
+namespace daemon
+
+priv fn stamp(at: u64) -> str needs { Host } {
+    let buffer = Vec.filled<u8>(64,0)
+    let n = Host.stamp(at,mut buffer.items.slice_mut(0,64))
+    if n < 1 { return "" }
+    std.text.from_utf8_slice(buffer.view_of()[0..n.to_u64()]) ?? ""
+}
+
+priv fn start_occurrence(mut w: bots.Workspace, mut runtime: Runtime, i: u64, at: u64, due: u64) -> str needs { Host } {
+    bots.record(mut w.threads[i].schedules[at],bots.Occurrence { due: due, at: stamp(due) })
+    w.threads[i].started = 0
+    begin(mut w,mut runtime,i,.Schedule)
+}
+
+/// Starts due work, records what was missed, and sets the alarm for whatever comes next.
+/// Each due time is handled once: the next one is always later than the last recorded one.
+priv fn tick(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Host } {
+    let now = Host.now()
+    let alarm: u64 = 0
+    let rpc = ""
+    for i in 0..w.threads.len() {
+        for at in 0..w.threads[i].schedules.len() {
+            let missed: u64 = 0
+            loop {
+                let s = w.threads[i].schedules[at].clone()
+                if s.state != .Active { break }
+                if s.next == 0 || s.next > now {
+                    let last = if s.runs.is_empty() { 0 } else { s.runs[s.runs.len() - 1].due }
+                    let next = Host.due(std.num.max(now,last),s.minute,s.days)
+                    if next == 0 { break }
+                    if next != s.next {
+                        w.threads[i].schedules[at].next = next
+                        w.threads[i].schedules[at].next_at = stamp(next)
+                    }
+                    if alarm == 0 || next < alarm { alarm = next }
+                    break
+                }
+                let free = bots.current(w.threads[i]) is .None && !w.threads[i].fresh_required && !w.threads[i].wake && can_dispatch(w,i)
+                if now - s.next > bots.grace {
+                    bots.record(mut w.threads[i].schedules[at],bots.Occurrence { due: s.next, at: stamp(s.next), outcome: .Missed })
+                    missed = s.next
+                    w.threads[i].schedules[at].next = Host.due(s.next,s.minute,s.days)
+                    w.threads[i].schedules[at].next_at = stamp(w.threads[i].schedules[at].next)
+                    continue
+                } else if free {
+                    append(mut rpc,start_occurrence(mut w,mut runtime,i,at,s.next))
+                } else {
+                    let end = s.next + bots.grace + 1
+                    if alarm == 0 || end < alarm { alarm = end }
+                    // The provider may have been unreachable at login or after sleep.
+                    let provider = w.threads[i].provider
+                    if !bots.linked(w,provider) && idle(runtime,provider) {
+                        if now >= runtime.retry_at {
+                            runtime.retry_at = now + 60
+                            append(mut rpc,link(mut w,mut runtime,provider))
+                        }
+                        alarm = std.num.min(alarm,runtime.retry_at)
+                    }
+                    break
+                }
+                w.threads[i].schedules[at].next = 0
+            }
+            if missed > 0 {
+                let title = "${w.threads[i].name}, ${w.threads[i].schedules[at].title}"
+                Host.notify(i,i,runtime.focused,title,"Missed ${stamp(missed)}")
+            }
+        }
+    }
+    Host.alarm(alarm)
+    rpc
+}
+
+/// Pausing, resuming, stopping and running a schedule by hand.
+priv fn schedule_command(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) -> str needs { Host } {
+    let i = c.u64_or("index",0) ?? { return "" }
+    let id = c.u64_or("id",0) ?? { return "" }
+    if i >= w.threads.len() || id == 0 || id > w.threads[i].schedules.len() { return "" }
+    match val(c,"text") {
+        "pause" => { let _ = bots.change_schedule(mut w.threads[i],id,.Paused) },
+        "resume" => { let _ = bots.change_schedule(mut w.threads[i],id,.Active) },
+        "stop" => { let _ = bots.change_schedule(mut w.threads[i],id,.Stopped) },
+        "run" => {
+            let free = bots.current(w.threads[i]) is .None && !w.threads[i].fresh_required && can_dispatch(w,i)
+            if free { return start_occurrence(mut w,mut runtime,i,id - 1,Host.now()) }
+        },
+        _ => {},
+    }
+    ""
+}

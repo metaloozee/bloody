@@ -24,7 +24,7 @@ priv fn block_provider(mut w: bots.Workspace, mut runtime: Runtime, reason: str)
     runtime.loaded = Map.new()
     let rpc = ""
     for i in 0..w.threads.len() {
-        append(mut rpc,stop(mut w,mut runtime,i))
+        if w.threads[i].provider == .Codex { append(mut rpc,stop(mut w,mut runtime,i)) }
     }
     rpc
 }
@@ -125,13 +125,24 @@ priv fn provider_blocker(mut w: bots.Workspace, mut runtime: Runtime, i: u64, ki
     ""
 }
 
+/// The provider no longer has this conversation. Only the user can start a new session for it.
+priv fn resume_failed(mut w: bots.Workspace, mut runtime: Runtime, i: u64, reason: str) {
+    w.threads[i].fresh_required = true
+    w.threads[i].retry_pending = runtime.runs[i].cause == .Message
+    let next = match runtime.runs[i].cause {
+        .Message => "continuing the pending message",
+        .Outcome => "reporting on finished threads",
+        .Schedule => "running the scheduled work",
+    }
+    let name = bots.provider_name(w.threads[i].provider)
+    finish(mut w.threads[i],mut runtime.runs[i],"interrupted","$name couldn’t resume this session. $reason Check earlier actions before $next in a fresh session.")
+}
+
 priv fn bind_failed(mut w: bots.Workspace, mut runtime: Runtime, i: u64, error: std.json.Cursor) -> str {
     let kind = error_kind(error)
     let reason = error_status(error,"Codex couldn’t open a session. Check the CLI and try again.")
     if kind.is_empty() && !w.threads[i].session.is_empty() {
-        w.threads[i].fresh_required = true
-        w.threads[i].retry_pending = true
-        finish(mut w.threads[i],mut runtime.runs[i],"interrupted","Codex couldn’t resume this session. $reason Check earlier actions before continuing the pending message in a fresh session.")
+        resume_failed(mut w,mut runtime,i,reason)
     } else {
         let state = if kind == "interrupted" { "interrupted" } else if kind.is_empty() { "failed" } else { "waiting" }
         finish(mut w.threads[i],mut runtime.runs[i],state,reason)
@@ -172,6 +183,7 @@ priv fn binding_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c:
         return ""
     }
     w.threads[i].session = session.clone()
+    if runtime.runs[i].fresh { w.threads[i].tools = bots.tool_version }
     runtime.loaded.insert(i,move session)
     start_turn(mut w,mut runtime,i)
 }
@@ -196,9 +208,7 @@ priv fn start_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: s
         return rpc
     }
     w.threads[i].turn = id.clone()
-    let sent = runtime.runs[i].shared_bytes
-    let later = w.threads[i].shared[sent..w.threads[i].shared.len()].clone()
-    w.threads[i].shared = move later
+    hand_over(mut w.threads[i],runtime.runs[i])
     let rpc = ""
     if w.threads[i].stopping { append(mut rpc,stop(mut w,mut runtime,i)) }
     let early = std.mem.take(mut runtime.runs[i].early)
@@ -220,8 +230,14 @@ priv fn response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor
     }
     if id == runtime.connection_id { return connection_response(mut w,mut runtime,c)? }
     for i in 0..w.threads.len() {
-        if !w.threads[i].busy { continue }
-        if id == runtime.runs[i].bind_id { return binding_response(mut w,mut runtime,i,c) }
+        if !w.threads[i].busy || w.threads[i].provider != .Codex { continue }
+        if id == runtime.runs[i].bind_id {
+            let scheduled = runtime.runs[i].cause == .Schedule
+            let rpc = binding_response(mut w,mut runtime,i,c)
+            // Nothing is left to wait for, so another try would only fail again.
+            if !scheduled && !w.threads[i].fresh_required && can_dispatch(w,i) { w.threads[i].wake = false }
+            return rpc
+        }
         if id == runtime.runs[i].start_id { return start_response(mut w,mut runtime,i,c)? }
         if id == runtime.runs[i].stop_id {
             if c.get_field("error")? is .Some(error) {
@@ -261,7 +277,7 @@ priv fn provider(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor
     let session = val(params,"threadId")
     if !session.is_empty() {
         for i in 0..w.threads.len() {
-            if w.threads[i].session != session || !w.threads[i].busy { continue }
+            if w.threads[i].session != session || !w.threads[i].busy || w.threads[i].provider != .Codex { continue }
             if runtime.runs[i].start_id != 0 {
                 let entry = raw(c)
                 if runtime.runs[i].early.len() < 128 && runtime.runs[i].early_bytes + entry.len() <= 262144 {

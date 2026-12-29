@@ -1,6 +1,6 @@
 /* See docs/specs/08-interface.md before adding a value.
    Colours: ground, surface, ink, muted, accent. gtk.c defines them for light and dark.
-   Spacing: 4 8 12 16 24. Type: 12 14 16. Radius: 8 for controls, 12 for blocks, 16 for sheets. */
+   Spacing: 4 8 12 16 24. Type: 12 14 16. Radius: 8 for controls, 12 for messages, the window and sheets. */
 * {
   background-image: none;
   box-shadow: none;
@@ -8,104 +8,94 @@
   -gtk-icon-shadow: none;
 }
 window { background-color: @ground; color: @ink; }
-window, menu, tooltip { font-size: 14px; }
+window, menu, tooltip { font-family: "Geist"; font-size: 14px; }
+/* The window draws its own frame. Only this frame has a shadow, and it is also where resizing starts. */
+decoration { margin: 12px; border-radius: 12px; background-color: transparent; box-shadow: 0 4px 12px alpha(black, 0.3), 0 0 0 1px alpha(black, 0.2); }
+window.csd, .csd .shade, .csd .clear { border-radius: 12px; }
+.maximized decoration, .fullscreen decoration, .tiled decoration { margin: 0; border-radius: 0; box-shadow: none; }
+window.maximized, window.fullscreen, window.tiled,
+.maximized .shade, .fullscreen .shade, .tiled .shade { border-radius: 0; }
+window.solid-csd { border-radius: 0; }
+.solid-csd decoration { margin: 0; padding: 4px; border-radius: 0; background-color: @surface; box-shadow: none; }
 scrolledwindow, viewport, textview, textview text { background-color: transparent; color: @ink; }
 textview text selection, label selection, entry selection { background-color: @ink; color: @ground; }
+
+/* Keyboard focus. It sits inside the control, so nothing around it can cut it off. */
+button:focus, entry:focus, radiobutton:focus, checkbutton:focus, label:focus, scrolledwindow:focus { outline: none; }
+.keys button:focus, .keys entry:focus, .keys radiobutton:focus, .keys checkbutton:focus,
+.keys label:focus, .keys scrolledwindow:focus, .keys .focused { box-shadow: inset 0 0 0 2px @ink; }
+/* GTK paints the last shadow on top. */
+.keys button.primary:focus { box-shadow: inset 0 0 0 4px @ground, inset 0 0 0 2px @ink; }
 
 button {
   min-height: 24px;
   padding: 4px 12px;
-  border: 1px solid transparent;
+  border: none;
   border-radius: 8px;
   background-color: transparent;
   color: @ink;
   font-weight: 400;
 }
-button:hover, button.selected, button:checked { background-color: @surface; }
-button:focus, entry:focus { outline: none; }
-.keys button:focus { border-color: @ink; }
+button:hover { background-color: @surface; }
 button:disabled { color: @muted; }
-button.filled { background-color: @surface; }
 button.primary { background-color: @ink; color: @ground; }
-button.primary:disabled { background-color: @surface; color: @muted; }
+button.primary:disabled { background-color: transparent; color: @muted; }
 button.icon { min-width: 24px; padding: 4px; }
+button.row { padding: 4px 8px; }
+button.row.selected { font-weight: 600; }
+button.portrait { padding: 8px; }
+button.thread { padding: 8px 12px; border: 1px solid @surface; }
+button.thread.selected { border-color: @ink; }
 
-.sidebar { padding: 8px 8px 16px; background-color: @ground; border-right: 1px solid @surface; }
-.row { padding: 4px 8px; }
-.dot { min-width: 4px; min-height: 4px; border-radius: 4px; background-color: @ink; animation: dot 1.2s ease-in-out infinite; }
-.dot:nth-child(2) { animation-delay: 0.15s; }
-.dot:nth-child(3) { animation-delay: 0.3s; }
-@keyframes dot { 0% { opacity: 0.3; } 30% { opacity: 1; } 60% { opacity: 0.3; } 100% { opacity: 0.3; } }
-.count {
-  min-width: 12px;
-  padding: 0 4px;
-  border-radius: 8px;
-  background-color: @accent;
-  color: @on_accent;
-  font-size: 12px;
-  font-weight: 600;
-}
-
+label { border-radius: 8px; }
+.sidebar { border: none; background-color: transparent; }
+.bots { padding: 0 8px 16px; }
 .pane + .pane { border-left: 1px solid @surface; }
 .header { min-height: 32px; padding: 8px; }
-.title { font-size: 14px; font-weight: 600; }
+.title { font-weight: 600; }
 .heading { font-size: 16px; font-weight: 600; }
-.muted { color: @muted; }
-.notice { padding: 8px 16px; background-color: @surface; }
+.muted, .note { color: @muted; }
+.count { min-width: 12px; padding: 0 4px; background-color: @accent; color: @on_accent; font-size: 12px; font-weight: 600; }
+.notice { margin: 0 8px 8px; padding: 8px 12px; background-color: @surface; }
 
 .messages { padding: 16px 0 24px; }
 .mine, .theirs { padding: 8px 12px; border-radius: 12px; font-size: 16px; }
 .mine { background-color: @accent; color: @on_accent; }
 .mine selection { background-color: @on_accent; color: @accent; }
 .theirs { background-color: @surface; }
+.approval, .composer { border-radius: 8px; background-color: @surface; }
+.approval { padding: 12px; }
+.composer { padding: 4px; }
+.composer textview, .placeholder { font-size: 16px; }
+.composer scrollbar slider { min-height: 0; }
+.placeholder { color: @muted; }
+.viewer { padding: 0 8px 8px; }
+.viewer textview, .command { font-family: "Geist Mono", monospace; }
 
-button.thread { padding: 12px; border-color: @surface; border-radius: 12px; }
-button.thread.selected { border-color: @ink; }
-
-.block { padding: 12px; border-radius: 12px; background-color: @surface; }
-.command { font-family: monospace; }
-.block button.filled { background-color: @ground; }
-
-/* Sheets */
 .shade { background-color: alpha(@ground, 0.7); }
 .clear { background-color: transparent; }
-.card { padding: 16px; border-radius: 16px; background-color: @surface; }
-.card button.filled, .card entry, .card .field, .card .pin { background-color: @ground; }
-.card button.plain:hover, .card button.icon:hover { background-color: @ground; }
-.card button.primary:disabled { background-color: @ground; }
-.pin image { margin-right: 8px; }
-.card .pin:checked { background-color: @ink; color: @ground; }
-.group { padding: 4px; border-radius: 12px; background-color: @ground; }
-.option { min-height: 32px; padding: 0 8px; }
-.card entry, .card .field { border-color: @ground; }
-.card entry:focus { border-color: @ink; }
-.card .option:hover { background-color: alpha(@ink, 0.08); }
-.limit { padding: 12px; border-radius: 12px; background-color: @ground; }
-.limit trough { padding: 0; border: none; border-radius: 4px; background-color: @surface; }
-.limit block { min-height: 8px; border: none; border-radius: 4px; background-color: transparent; }
-.limit block.filled { background-color: @ink; }
-.limit.low block.filled { background-color: @accent; }
-.segments { padding: 4px; border-radius: 12px; background-color: @ground; }
-.segments button { padding: 0 4px; }
-.segments button:hover { background-color: transparent; }
-.segments button:checked { background-color: @surface; font-weight: 600; }
-.composer { padding: 4px; border-radius: 12px; background-color: @surface; }
-.composer textview, .composer .placeholder { font-size: 16px; }
-.composer scrollbar slider { min-height: 0; }
-.composer .placeholder { color: @muted; }
+.card { padding: 16px 8px; border-radius: 12px; background-color: @surface; }
+.card button:hover, .card button.selected { background-color: @ground; }
+.card button.primary:hover { background-color: @ink; }
+.heading, .words, .note, .line { padding: 4px 8px; }
+.option { padding: 4px 8px; }
+entry, .field { min-height: 24px; padding: 4px 8px; border: none; border-radius: 8px; background-color: @ground; color: @ink; }
 
-entry, .field {
-  min-height: 24px;
-  padding: 4px 8px;
-  border: 1px solid @surface;
-  border-radius: 8px;
-  background-color: @surface;
-  color: @ink;
-}
-entry:focus { border-color: @ink; }
+radiobutton, checkbutton { padding: 4px 8px; border-radius: 8px; }
+radio, check { min-width: 14px; min-height: 14px; margin-right: 8px; border: 1px solid @muted; border-radius: 4px; background-color: transparent; color: @ground; -gtk-icon-source: none; }
+radio { border-radius: 8px; }
+radiobutton radio:checked { min-width: 8px; min-height: 8px; border: 4px solid @ink; }
+check:checked { border-color: @ink; background-color: @ink; -gtk-icon-source: -gtk-icontheme("bloody-check-symbolic"); }
+
 menu, .menu { padding: 4px; border: 1px solid @surface; background-color: @ground; color: @ink; }
-menuitem { padding: 4px 8px; border-radius: 8px; color: @ink; }
-menuitem:hover { background-color: @surface; }
+/* Round corners need a desktop that blends windows. */
+window.popup.csd { background-color: transparent; }
+.csd menu { border-radius: 8px; }
+.popup decoration { margin: 0; box-shadow: none; }
+menuitem { min-height: 24px; padding: 4px 8px; border-radius: 8px; color: @ink; }
+menuitem:hover { background-color: @ink; color: @ground; }
+menuitem radio { border: none; color: inherit; }
+menuitem radio:checked { -gtk-icon-source: -gtk-icontheme("bloody-check-symbolic"); }
 tooltip { border-radius: 8px; background-color: @ink; }
 tooltip * { background-color: transparent; color: @ground; }
 scrollbar, scrollbar trough { border: none; background-color: transparent; }

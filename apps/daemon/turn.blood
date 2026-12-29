@@ -126,7 +126,7 @@ priv fn approval(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.jso
     let item_id = val(p,"itemId")
     let item = runtime.runs[i].proposals.lookup(item_id) ?? ""
     let proposal = proposed(p,method,token,item)
-    if !w.connected || w.threads[i].stopping || w.threads[owner_of(w,i)].pending_settings || !w.threads[i].approval.is_empty() || proposal.action.is_empty() || proposal.action.len() > 16384 {
+    if !w.connected || w.threads[i].stopping || held(w,i) || !w.threads[i].approval.is_empty() || proposal.action.is_empty() || proposal.action.len() > 16384 {
         let tool = if proposal.tool.is_empty() { method.clone() } else { proposal.tool.clone() }
         w.threads[i].decisions.push(bots.ApprovalRecord { tool: move tool, outcome: "unavailable" })
         if w.threads[i].approval.is_empty() && !w.threads[i].stopping {
@@ -166,9 +166,7 @@ priv fn complete_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64, turn:
         if reply.is_empty() || !w.threads[i].approval.is_empty() {
             finish(mut w.threads[i],mut runtime.runs[i],"failed","Codex finished without a confirmed reply. Review activity before trying again.")
         } else {
-            if on_task(w.threads[i]) {
-                w.threads[owner_of(w,i)].shared.push("\n${w.threads[i].name}\n$reply")
-            }
+            show_files(mut w.threads[i],mut runtime.runs[i])
             w.threads[i].history.push(bots.Message { mine: false, text: move reply })
             finish(mut w.threads[i],mut runtime.runs[i],"completed","")
         }
@@ -188,6 +186,18 @@ priv fn complete_turn(mut w: bots.Workspace, mut runtime: Runtime, i: u64, turn:
         finish(mut w.threads[i],mut runtime.runs[i],state,reason)
     }
     provider_blocker(mut w,mut runtime,i,kind,reason)
+}
+
+priv fn changed_files(mut run: Run, item: std.json.Cursor) fails { std.json.Bad } {
+    let changes = item.field("changes")?
+    while changes.next_elem()? is .Some(change) {
+        let path = val(change,"path")
+        let kind = change.field("kind")?
+        let target = val(kind,"move_path")
+        if !path.starts_with("/") { continue }
+        bots.note_file(mut run.files,path,val(kind,"type") == "delete" || !target.is_empty())
+        if target.starts_with("/") { bots.note_file(mut run.files,target,false) }
+    }
 }
 
 priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, started: bool) {
@@ -214,6 +224,13 @@ priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, starte
     } else if kind == "commandExecution" {
         let command = val(item,"command")
         if !command.is_empty() { t.activity = command.clone() }
+        if !command.is_empty() && !id.is_empty() {
+            let code = item.field("exitCode") ?? std.json.Cursor.new("null")
+            let exit = raw(code)
+            if exit == "null" { exit = "" }
+            let state = val(item,"status")
+            bots.record_command(mut t,bots.Command { id: id, line: command, output: val(item,"aggregatedOutput"), state: move state, exit: move exit })
+        }
     } else if kind == "fileChange" {
         if started && !id.is_empty() {
             let changes = item.field("changes") ?? { return }
@@ -221,6 +238,7 @@ priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, starte
             if data != "[]" && !data.is_empty() && data.len() <= 16384 { run.proposals.insert(id.clone(),data.clone()) }
         }
         t.activity = "File changes · ${val(item,"status")}"
+        if !started && val(item,"status") == "completed" { changed_files(mut run,item) ?? {} }
     } else if kind == "mcpToolCall" {
         t.activity = "${val(item,"server")} / ${val(item,"tool")} · ${val(item,"status")}"
     }
@@ -247,7 +265,7 @@ priv fn turn_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.j
         return ""
     }
     if val(p,"turnId") != w.threads[i].turn { return if token.is_empty() { "" } else { deny_request(method,token) } }
-    if method == "item/tool/call" { return side_task(mut w,mut runtime,i,p,token) }
+    if method == "item/tool/call" { return tool_call(mut w,mut runtime,i,val(p,"tool"),p.field("arguments") ?? std.json.Cursor.new("{}"),token) }
     if !token.is_empty() {
         return approval(mut w,mut runtime,i,p,method,token)
     }
@@ -263,6 +281,8 @@ priv fn turn_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.j
     if w.threads[i].stopping { return "" }
     if method == "item/agentMessage/delta" && !w.threads[i].commentary && !runtime.runs[i].item.is_empty() && val(p,"itemId") == runtime.runs[i].item {
         w.threads[i].draft.push(val(p,"delta"))
+    } else if method == "item/commandExecution/outputDelta" {
+        bots.add_output(mut w.threads[i],val(p,"itemId"),val(p,"delta"))
     } else if method == "item/started" || method == "item/completed" {
         activity(mut w.threads[i],mut runtime.runs[i],p.field("item")?,method == "item/started")
     }

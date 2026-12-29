@@ -1,5 +1,12 @@
 namespace bots
 
+/// What a session that is already open receives when the user sends this text.
+priv fn memory_context(w: Workspace, index: u64, text: str) -> str {
+    let copy = std.json.decode<Workspace>(std.json.encode(w)) ?? fresh()
+    copy.threads[index].history.push(Message { mine: true, text: text.clone() })
+    turn_input(copy,index,.Message,false)
+}
+
 test "specialists do not inherit the chief's private onboarding answers" {
     let w = fresh()
     onboard(mut w,"Morgan")
@@ -122,4 +129,105 @@ test "a side thread leaves a card in its parent and shares the owner's settings"
     assert brief(restored,1).contains("start_thread") && !brief(restored,2).contains("start_thread")
     let older = std.json.decode<Message>("{\"mine\":true,\"text\":\"Hi\"}")?
     assert older.thread == 0
+}
+
+test "an ended side thread reaches its bot once and only wakes it for news" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Scout", instructions: "Research" })
+    let side = open_side(mut w,1,"Vendors")
+    w.threads[side].history.push(Message { mine: false, text: "Compare vendors" })
+    assert on_task(w.threads[side]) && !on_task(w.threads[1])
+    w.threads[side].report = .Due
+    w.threads[side].busy = true
+    deliver(mut w,side)
+    assert w.threads[1].shared.is_empty()
+    w.threads[side].busy = false
+    w.threads[side].state = "failed"
+    w.threads[side].status = "The source is offline"
+    let w = std.json.decode<Workspace>(std.json.encode(w))?
+    deliver(mut w,side)
+    deliver(mut w,side)
+    assert w.threads[1].shared == "\nVendors · failed\nThe source is offline"
+    assert w.threads[1].wake && !w.threads[0].wake
+    let package = std.json.Cursor.new(turn_input(w,1,.Outcome,false))
+    assert package.field("userMessage")?.as_str()? == ""
+    assert !package.field("event")?.as_str()?.is_empty()
+    assert !memory_context(w,1,"Hello").contains("\"event\"")
+    w.threads[1].wake = false
+    w.threads[side].report = .Quiet
+    w.threads[side].state = "interrupted"
+    deliver(mut w,side)
+    assert !w.threads[1].wake && w.threads[1].shared.contains("The user stopped this work")
+    w.threads[side].history.push(Message { mine: true, text: "Try again" })
+    assert on_task(w.threads[side])
+    w.threads[side].history.push(Message { mine: false, text: "Atlas is cheaper" })
+    assert !on_task(w.threads[side])
+}
+
+test "delegated work keeps the narrowest access and its bot's memory private" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Atlas", instructions: "Research", permission: .FullAccess, model: "a" })
+    w.threads.push(Thread { name: "Forge", instructions: "Engineering", permission: .FullAccess, model: "b" })
+    assert remember(mut w,1,"Atlas private code",true)
+    let atlas = open_request(mut w,0,1,"Traffic","Which pages lost traffic?","The release went out on Friday.")
+    let forge = open_request(mut w,atlas,2,"Release","Check the redirect.","")
+    assert owner_of(w,forge) == 2 && root(w,forge) == 0
+    assert chain(w,forge) == [2,1,0]
+    assert w.threads[atlas].model == "a" && w.threads[forge].model == "b"
+    assert w.threads[forge].permission == .ApproveForMe
+    w.threads[0].permission = .FullAccess
+    assert access(w,forge) == .FullAccess
+    w.threads[1].permission = .AskMe
+    assert access(w,forge) == .AskMe && access(w,2) == .FullAccess
+    let input = std.json.Cursor.new(turn_input(w,atlas,.Message,true))
+    assert input.field("requestFrom")?.as_str()? == "Bloody"
+    assert input.field("request")?.as_str()? == "Which pages lost traffic?"
+    assert input.field("sharedContext")?.as_str()? == "The release went out on Friday."
+    assert !turn_input(w,atlas,.Message,true).contains("private")
+    assert brief(w,atlas).contains("Bloody, asked you") && brief(w,atlas).contains("Role: Research")
+    assert !remember(mut w,atlas,"Kept nowhere",false)
+    let restored = std.json.decode<Workspace>(std.json.encode(w))?
+    assert restored.threads[atlas].history[0].from == 1 && on_task(restored.threads[atlas])
+}
+
+test "a bot reports only after the work it asked for has come back" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Atlas", instructions: "Research" })
+    w.threads.push(Thread { name: "Forge", instructions: "Engineering" })
+    let atlas = open_request(mut w,0,1,"Traffic","Why did it fall?","")
+    let forge = open_request(mut w,atlas,2,"Release","Check it.","")
+    w.threads[atlas].report = .Due
+    w.threads[forge].report = .Due
+    w.threads[atlas].state = "completed"
+    w.threads[atlas].history.push(Message { mine: false, text: "I asked Forge." })
+    deliver(mut w,atlas)
+    assert w.threads[0].shared.is_empty() && waiting(w,atlas)
+    w.threads[forge].state = "completed"
+    w.threads[forge].history.push(Message { mine: false, text: "The redirect broke." })
+    deliver(mut w,forge)
+    assert w.threads[atlas].wake && w.threads[atlas].shared.contains("Forge, Release · completed")
+    deliver(mut w,atlas)
+    assert w.threads[0].shared.is_empty()
+    w.threads[atlas].wake = false
+    w.threads[atlas].history.push(Message { mine: false, text: "The redirect broke mobile." })
+    deliver(mut w,atlas)
+    assert w.threads[0].wake && w.threads[0].shared == "\nAtlas, Traffic · completed\nThe redirect broke mobile."
+}
+
+test "a fresh session gets recent messages but not ones from before a forgotten memory" {
+    let w = fresh()
+    w.threads.push(Thread { name: "Scout", instructions: "Research", session: "old" })
+    w.threads[1].history.push(Message { mine: true, text: "Boreal is out" })
+    w.threads[1].history.push(Message { mine: false, text: "Noted" })
+    w.threads[1].history.push(Message { mine: true, text: "Who is left?" })
+    assert turn_input(w,1,.Message,false) == "Who is left?"
+    let input = std.json.Cursor.new(turn_input(w,1,.Message,true))
+    let said = input.field("conversation")?
+    assert said.index(0)?.field("text")?.as_str()? == "Boreal is out"
+    assert said.index(1)?.field("from")?.as_str()? == "you"
+    assert input.field("userMessage")?.as_str()? == "Who is left?"
+    assert remember(mut w,1,"Boreal",false)
+    assert forget(mut w,1,w.threads[1].memory[0].id)
+    w.threads[1].history.push(Message { mine: true, text: "And now?" })
+    assert turn_input(w,1,.Message,true) == "And now?"
 }

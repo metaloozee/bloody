@@ -1,4 +1,7 @@
 #define _GNU_SOURCE
+#include "agent.h"
+#include "child.h"
+#include "notify.h"
 #include "service.h"
 #include "workspace_store.h"
 #include <errno.h>
@@ -10,16 +13,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static sqlite3 *db;
-static int listener, shutdown_fd, shutting_down, client = -1, reader = -1, writer = -1;
+static int listener, alarm_fd, shutdown_fd, shutting_down, client = -1, reader = -1, writer = -1;
 static pid_t provider_pid = -1;
 static GString *incoming, *requests, *outgoing, *snapshot, *next_snapshot;
 static char *workdir;
@@ -53,50 +57,104 @@ void host_publish(const char *p, size_t n) {
   send_line(next_snapshot, p, n);
 }
 
+void host_notify(uint64_t root, uint64_t thread, bool focused, const char *title, size_t tn,
+                 const char *text, size_t n) {
+  if (client < 0 || !focused)
+    notify_show(root, thread, g_strndup(title, tn), g_strndup(text, n));
+}
+
+/* BLOODY_CLOCK_OFFSET lets the tests move time without touching the system clock. */
+static int64_t clock_offset(void) {
+  const char *set = getenv("BLOODY_CLOCK_OFFSET");
+  char text[32] = "";
+  int from = set ? open(set, O_RDONLY | O_CLOEXEC) : -1;
+  if (from < 0)
+    return 0;
+  if (read(from, text, sizeof text - 1) < 0)
+    text[0] = 0;
+  close(from);
+  return strtoll(text, NULL, 10);
+}
+
+uint64_t host_now(void) { return time(NULL) + clock_offset(); }
+
+uint64_t host_due(uint64_t after, uint64_t minute, uint64_t days) {
+  time_t from = after;
+  struct tm start;
+  tzset();
+  if (!localtime_r(&from, &start))
+    return 0;
+  for (int day = 0; day <= 8; day++) {
+    /* mktime moves a time that daylight saving skips to a real one. */
+    struct tm local = {.tm_year = start.tm_year, .tm_mon = start.tm_mon, .tm_mday = start.tm_mday + day,
+                       .tm_hour = minute / 60, .tm_min = minute % 60, .tm_isdst = -1};
+    time_t at = mktime(&local), earlier = at - 3600;
+    /* When a clock hour repeats, mktime can pick either. Always take the first. */
+    struct tm twin;
+    if (localtime_r(&earlier, &twin) && twin.tm_hour == local.tm_hour && twin.tm_min == local.tm_min)
+      at = earlier;
+    if (at != (time_t)-1 && at > from && days >> (local.tm_wday + 6) % 7 & 1)
+      return at;
+  }
+  return 0;
+}
+
+int32_t host_stamp(uint64_t at, char *text, size_t n) {
+  time_t when = at;
+  struct tm local;
+  return localtime_r(&when, &local) ? (int32_t)strftime(text, n, "%a %-d %b, %H:%M", &local) : 0;
+}
+
+/* A clock change also raises the alarm, so due times are worked out again. */
+void host_alarm(uint64_t at) {
+  static uint64_t set;
+  at = at ? at - clock_offset() : 0;
+  if (at == set)
+    return;
+  struct itimerspec when = {.it_value.tv_sec = (time_t)at};
+  int flags = at ? TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET : 0;
+  set = timerfd_settime(alarm_fd, flags, &when, NULL) ? 0 : at;
+}
+
+void host_withdraw(uint64_t thread) { notify_withdraw(thread); }
+
+/* Shows the conversation in the open window, or in a new one. */
+static void open_conversation(uint64_t root, uint64_t thread, const char *token) {
+  g_autofree char *first = g_strdup_printf("%" G_GUINT64_FORMAT, root);
+  g_autofree char *second = g_strdup_printf("%" G_GUINT64_FORMAT, thread == root ? 0 : thread);
+  if (client >= 0) {
+    g_autofree char *quoted = g_uri_escape_string(token, NULL, FALSE);
+    g_autofree char *line =
+        g_strdup_printf("{\"open\":%s,\"side\":%s,\"token\":\"%s\"}", first, second, quoted);
+    send_line(snapshot, line, strlen(line));
+    return;
+  }
+  g_autofree char *self = g_file_read_link("/proc/self/exe", NULL);
+  if (!self)
+    return;
+  g_autofree char *base = g_path_get_dirname(self);
+  g_autofree char *window = g_build_filename(base, "bloody", NULL);
+  g_auto(GStrv) env = g_get_environ();
+  if (*token) {
+    env = g_environ_setenv(env, "XDG_ACTIVATION_TOKEN", token, TRUE);
+    env = g_environ_setenv(env, "DESKTOP_STARTUP_ID", token, TRUE);
+  }
+  char *args[] = {window, "--open", first, second, NULL};
+  g_spawn_async(NULL, args, env, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL,
+                NULL, NULL, NULL);
+}
+
 void host_rpc(const char *p, size_t n) { send_line(outgoing, p, n); }
 
 static int launch(void) {
-  int in[2], out[2];
-  if (pipe2(in, O_CLOEXEC))
+  static char *const args[] = {"codex", "app-server", "--listen", "stdio://",
+                               "--forced-login-method", "chatgpt", NULL};
+  Child child;
+  if (!child_start(args, workdir, environ, &child))
     return 0;
-  if (pipe2(out, O_CLOEXEC)) {
-    close(in[0]);
-    close(in[1]);
-    return 0;
-  }
-  pid_t parent = getpid();
-  pid_t pid = fork();
-  if (!pid) {
-    sigset_t signals;
-    sigemptyset(&signals);
-    signal(SIGPIPE, SIG_DFL);
-    if (setpgid(0, 0) || prctl(PR_SET_PDEATHSIG, SIGTERM) ||
-        getppid() != parent || sigprocmask(SIG_SETMASK, &signals, NULL) ||
-        chdir(workdir) || dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0)
-      _exit(126);
-    execlp("codex", "codex", "app-server", "--listen", "stdio://",
-           "--forced-login-method", "chatgpt", NULL);
-    _exit(127);
-  }
-  close(in[0]);
-  close(out[1]);
-  if (pid < 0) {
-    close(in[1]);
-    close(out[0]);
-    return 0;
-  }
-  if (setpgid(pid, pid) < 0 && errno != EACCES && errno != ESRCH) {
-    kill(pid, SIGKILL);
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-    close(in[1]);
-    close(out[0]);
-    return 0;
-  }
-  provider_pid = pid;
-  reader = out[0];
-  writer = in[1];
-  fcntl(reader, F_SETFL, O_NONBLOCK);
-  fcntl(writer, F_SETFL, O_NONBLOCK);
+  provider_pid = child.pid;
+  reader = child.reader;
+  writer = child.writer;
   return 1;
 }
 
@@ -118,9 +176,17 @@ static void stop_provider(void) {
   g_string_truncate(incoming, 0);
 }
 
+/* 1 if it started, 2 if Codex isn't installed. */
 int32_t host_restart(void) {
+  g_autofree char *program = g_find_program_in_path("codex");
   stop_provider();
-  return launch();
+  return program ? launch() : 2;
+}
+
+uint64_t host_epoch(const char *text, size_t n) {
+  g_autofree char *stamp = g_strndup(text, n);
+  g_autoptr(GDateTime) at = g_date_time_new_from_iso8601(stamp, NULL);
+  return at ? MAX(0, g_date_time_to_unix(at)) : 0;
 }
 
 static int flush(int fd, GString *s) {
@@ -170,12 +236,33 @@ int32_t host_next(char *p, size_t n) {
       snapshot = next_snapshot;
       next_snapshot = tmp;
     }
-    struct pollfd fds[] = {{listener, POLLIN, 0},
+    /* GLib runs the notifications and Claude Code. Its descriptors join the poll below. */
+    GMainContext *context = g_main_context_default();
+    GPollFD extra[512];
+    int priority, wait;
+    while (g_main_context_iteration(context, FALSE)) {}
+    len = agents_next(p, n);
+    if (len)
+      return len;
+    if (snapshot->len == 0 && next_snapshot->len)
+      continue;
+    g_main_context_prepare(context, &priority);
+    int more = MIN(g_main_context_query(context, priority, &wait, extra, G_N_ELEMENTS(extra)),
+                   (int)G_N_ELEMENTS(extra));
+    struct pollfd fds[6 + G_N_ELEMENTS(extra)] = {{listener, POLLIN, 0},
                            {client, POLLIN | (snapshot->len ? POLLOUT : 0), 0},
                            {reader, POLLIN, 0},
                            {writer, outgoing->len ? POLLOUT : 0, 0},
-                           {shutdown_fd, POLLIN, 0}};
-    if (poll(fds, 5, -1) < 0) {
+                           {shutdown_fd, POLLIN, 0},
+                           {alarm_fd, POLLIN, 0}};
+    for (int i = 0; i < more; i++)
+      fds[6 + i] = (struct pollfd){extra[i].fd, extra[i].events, 0};
+    int found = poll(fds, 6 + more, wait);
+    for (int i = 0; i < more; i++)
+      extra[i].revents = fds[6 + i].revents;
+    if (g_main_context_check(context, priority, extra, more))
+      g_main_context_dispatch(context);
+    if (found < 0) {
       if (errno == EINTR)
         continue;
       return -1;
@@ -197,6 +284,15 @@ int32_t host_next(char *p, size_t n) {
         p[0] = 'C';
         return 1;
       }
+    }
+    if (fds[5].revents) {
+      uint64_t times;
+      /* Reading fails with ECANCELED after a clock change. Both mean look again. */
+      ssize_t ignored = read(alarm_fd, &times, sizeof times);
+      (void)ignored;
+      host_alarm(0);
+      p[0] = 'T';
+      return 1;
     }
     int provider_closed = fds[2].revents && !receive(reader, incoming, n);
     if (fds[2].revents && !provider_closed &&
@@ -223,6 +319,8 @@ int main(void) {
   if (sigprocmask(SIG_BLOCK, &signals, NULL) ||
       (shutdown_fd = signalfd(-1, &signals, SFD_CLOEXEC)) < 0)
     return 1;
+  if ((alarm_fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)) < 0)
+    return 1;
   char *dir = g_build_filename(g_get_user_data_dir(), "bloody", NULL);
   workdir = g_build_filename(dir, "work", NULL);
   if (g_mkdir_with_parents(workdir, 0700) || chdir(dir))
@@ -245,9 +343,13 @@ int main(void) {
   outgoing = g_string_new(NULL);
   snapshot = g_string_new(NULL);
   next_snapshot = g_string_new(NULL);
-  if (!launch())
+  /* Other threads only wake a context that has an owner. */
+  if (!g_main_context_acquire(g_main_context_default()))
     return 1;
+  notify_start(open_conversation);
+  agents_start(workdir);
   int result = bloody_service();
+  agents_stop();
   stop_provider();
   sqlite3_close(db);
   unlink(addr.sun_path);

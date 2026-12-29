@@ -8,13 +8,20 @@ pub fn initialize(id: u64) -> str {
     request(id,"initialize","{\"clientInfo\":{\"name\":\"bloody\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}")
 }
 
-priv const start_thread: str = "[{\"type\":\"function\",\"name\":\"start_thread\",\"description\":\"Start a side thread that works on one task in parallel. The user sees it as a card in this conversation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Two to five words naming the work\"},\"task\":{\"type\":\"string\",\"description\":\"The complete task, with every fact the thread needs\"}},\"required\":[\"title\",\"task\"],\"additionalProperties\":false}}]"
+priv fn tools(main: bool) -> str {
+    let out = ""
+    for t in bots.abilities(main) {
+        if !out.is_empty() { out.push(",") }
+        out.push("{\"type\":\"function\",\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.schema}}")
+    }
+    "[$out]"
+}
 
 pub fn bind(t: bots.Thread, instructions: str, id: u64) -> str {
     let method = if t.session.is_empty() { "thread/start" } else { "thread/resume" }
     let session = if t.session.is_empty() { "" } else { ",\"threadId\":${std.json.encode(t.session)},\"excludeTurns\":true" }
-    let tools = if t.session.is_empty() && t.parent == 0 { ",\"dynamicTools\":$start_thread" } else { "" }
-    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session$tools}"
+    let dynamic = if t.session.is_empty() { ",\"dynamicTools\":${tools(t.parent == 0)}" } else { "" }
+    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session$dynamic}"
     request(id,method,params)
 }
 

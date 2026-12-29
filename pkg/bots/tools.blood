@@ -1,0 +1,64 @@
+namespace bots
+
+/// One command a bot ran, with the end of its output.
+@derive(std.Json)
+pub struct Command {
+    pub id: str
+    pub line: str
+    pub output: str = ""
+    /// Codex's word for it: inProgress, completed, failed or declined. Bloody adds interrupted.
+    pub state: str = "inProgress"
+    /// Its exit code, if it ended with one.
+    pub exit: str = ""
+}
+
+const kept_commands: u64 = 10
+const kept_output: u64 = 4096
+const kept_files: u64 = 50
+
+/// The end of a text that is too long, from the start of a line where there is one.
+priv fn tail(text: str) -> str {
+    if text.len() <= kept_output { return text.clone() }
+    let start = text.floor_char_boundary(text.len() - kept_output)
+    let end = text[start..text.len()]
+    let line = end.find("\n") ?? end.len()
+    if line + 1 < end.len() { end[line + 1..end.len()].clone() } else { end.clone() }
+}
+
+/// Adds a command, or replaces what was known about it.
+pub fn record_command(mut t: Thread, command: Command) {
+    let kept: Vec<Command> = []
+    let found = false
+    let next = Command { id: command.id.clone(), line: tail(command.line), output: tail(command.output), state: command.state.clone(), exit: command.exit.clone() }
+    for old in t.commands {
+        if old.id == command.id {
+            found = true
+            if next.output.is_empty() { next.output = old.output.clone() }
+            kept.push(next.clone())
+        } else { kept.push(old.clone()) }
+    }
+    if !found { kept.push(next.clone()) }
+    if kept.len() > kept_commands { let _ = kept.remove(0) ?? Command { id: "", line: "" } }
+    t.commands = move kept
+}
+
+pub fn command_line(t: Thread, id: str) -> str {
+    for c in t.commands { if c.id == id { return c.line.clone() } }
+    ""
+}
+
+pub fn add_output(mut t: Thread, id: str, text: str) {
+    for i in 0..t.commands.len() {
+        if t.commands[i].id == id && t.commands[i].state == "inProgress" {
+            t.commands[i].output = tail("${t.commands[i].output}$text")
+        }
+    }
+}
+
+/// Lists a changed file once. A file that is gone again has nothing to show.
+pub fn note_file(mut files: Vec<str>, path: str, gone: bool) {
+    let kept: Vec<str> = []
+    for old in files { if old != path { kept.push(old.clone()) } }
+    if !gone && kept.len() < kept_files { kept.push(path.clone()) }
+    files = move kept
+}
