@@ -907,9 +907,6 @@ static Widget *text_area(const char *name, int height, Widget **scroll) {
   style(*scroll, "field");
   return text;
 }
-static void name_changed(GtkEntry *entry, Sheet *sheet) {
-  gtk_widget_set_sensitive(sheet->ok, has_text(gtk_entry_get_text(entry)));
-}
 typedef struct {
   Widget *button, *face;
   guint look;
@@ -950,38 +947,6 @@ static void portrait_button(Portrait *p, Sheet *sheet, Widget *parent, int size,
   p->face = imp_new(size);
   gtk_container_remove(GTK_CONTAINER(p->button), gtk_bin_get_child(GTK_BIN(p->button)));
   gtk_container_add(GTK_CONTAINER(p->button), p->face);
-}
-static void new_bot(Widget *w, void *unused) {
-  if (!ready)
-    return;
-  Sheet *sheet = new_sheet("New bot", "Cancel", "Create");
-  Widget *name = gtk_entry_new(), *scroll;
-  enum { PICK_PORTRAIT = 1 };
-  Portrait portrait;
-  guint assigned = automatic_look(g_hash_table_size(conversations));
-  Widget *role = text_area("Instructions", 72, &scroll);
-  portrait_button(&portrait, sheet, sheet->body, 48, PICK_PORTRAIT);
-  gtk_widget_set_halign(portrait.button, GTK_ALIGN_START);
-  show_portrait(&portrait, assigned);
-  gtk_entry_set_max_length(GTK_ENTRY(name), 48);
-  field(sheet->body, "Name", name);
-  field(sheet->body, "Instructions", scroll);
-  g_signal_connect(name, "changed", G_CALLBACK(name_changed), sheet);
-  g_signal_connect(name, "activate", G_CALLBACK(sheet_activated), sheet);
-  name_changed(GTK_ENTRY(name), sheet);
-  int response = run_sheet(sheet, name);
-  while (response == PICK_PORTRAIT && ready) {
-    pick_portrait(&portrait);
-    response = run_sheet(sheet, portrait.button);
-  }
-  if (response == GTK_RESPONSE_OK) {
-    g_autofree char *instructions = buffer_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(role)));
-    struct json_object *o = request("new", selected, gtk_entry_get_text(GTK_ENTRY(name)));
-    json_object_object_add(o, "role", json_object_new_string(instructions));
-    json_object_object_add(o, "face", json_object_new_int(portrait.look));
-    send_request(o);
-  }
-  free_sheet(sheet);
 }
 static Widget *detail_scroll(const char *name, Widget *child, int height) {
   Widget *w = scroller(name);
@@ -1324,6 +1289,7 @@ typedef struct {
   gboolean editable;
   Portrait portrait;
   guint owner;
+  Widget *new_name;
 } Settings;
 static Model *find_model(guint from, const char *id) {
   for (guint i = 0; i < models->len; i++) {
@@ -1338,6 +1304,10 @@ static gboolean execution_changed(Settings *s) {
          (strcmp(model, s->model) || provider != s->provider || mode != s->mode);
 }
 static void settings_changed(Settings *s) {
+  if (s->new_name) {
+    gtk_widget_set_sensitive(s->sheet->ok, has_text(gtk_entry_get_text(GTK_ENTRY(s->new_name))));
+    return;
+  }
   gtk_widget_set_sensitive(s->sheet->ok, execution_changed(s) ||
                                              s->portrait.look != look_of(s->owner));
 }
@@ -1397,7 +1367,7 @@ static void free_model(gpointer data) {
   g_free(m->name);
   g_free(m);
 }
-static void pick_model(Settings *s) {
+static gboolean pick_model(Settings *s) {
   Sheet *sheet = new_sheet("Model", "Cancel", NULL);
   Widget *list = box(GTK_ORIENTATION_VERTICAL, 16), *focus = NULL;
   add(sheet->body, wrapped("Model", "heading", 40), 0);
@@ -1432,11 +1402,89 @@ static void pick_model(Settings *s) {
     replace(&s->model, m->id, strlen(m->id));
   }
   free_sheet(sheet);
+  return picked > 0;
 }
 static void set_option(Widget *w, const char *name, const char *value) {
   gtk_label_set_text(GTK_LABEL(g_object_get_data(G_OBJECT(w), "value")), value);
   g_autofree char *spoken = g_strdup_printf("%s, %s", name, value);
   accessible_name(w, spoken);
+}
+static const char *const permission_modes[] = {"AskMe", "ApproveForMe", "FullAccess"};
+static void permission_choices(Settings *s) {
+  Widget *access = box(GTK_ORIENTATION_VERTICAL, 0), *first = NULL;
+  gtk_widget_set_sensitive(access, s->editable);
+  for (guint i = 0; i < G_N_ELEMENTS(permission_modes); i++) {
+    Widget *choice = gtk_radio_button_new_with_label_from_widget(
+        first ? GTK_RADIO_BUTTON(first) : NULL, permission_names[i]);
+    first = first ? first : choice;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(choice), s->mode == i);
+    g_object_set_data(G_OBJECT(choice), "mode", GUINT_TO_POINTER(i));
+    g_signal_connect(choice, "toggled", G_CALLBACK(pick_mode), s);
+    add(access, choice, 1);
+  }
+  field(s->sheet->body, "Permissions", access);
+}
+static const char *model_shown(Settings *s) {
+  Model *chosen = find_model(s->provider, s->model);
+  return chosen ? chosen->name : *s->model ? s->model : "None";
+}
+static gboolean allow_full_access(void) {
+  return confirm("Enable Full access?",
+                 "This bot can run commands outside the workspace, without a sandbox.", "Enable");
+}
+static void add_execution(struct json_object *o, Settings *s) {
+  json_object_object_add(o, "model", json_object_new_string(s->model));
+  json_object_object_add(o, "provider", json_object_new_string(providers[s->provider].name));
+  json_object_object_add(o, "mode", json_object_new_string(permission_modes[s->mode]));
+}
+static void name_typed(GtkEntry *entry, Settings *s) {
+  settings_changed(s);
+}
+static void new_bot(Widget *w, void *unused) {
+  if (!ready)
+    return;
+  enum { PICK_PORTRAIT = 1, PICK_MODEL };
+  enum { APPROVE_FOR_ME = 1, FULL_ACCESS };
+  Sheet *sheet = new_sheet("New bot", "Cancel", "Create");
+  Widget *name = gtk_entry_new(), *scroll, *role = text_area("Instructions", 72, &scroll);
+  Settings s = {.sheet = sheet, .provider = provider, .mode = APPROVE_FOR_ME, .editable = TRUE, .new_name = name};
+  s.model = g_strdup(find_model(provider, model) ? model : "");
+  Widget *who = box(GTK_ORIENTATION_HORIZONTAL, 12);
+  portrait_button(&s.portrait, sheet, who, 48, PICK_PORTRAIT);
+  show_portrait(&s.portrait, automatic_look(g_hash_table_size(conversations)));
+  gtk_entry_set_max_length(GTK_ENTRY(name), 48);
+  accessible_name(name, "Name");
+  gtk_box_set_child_packing(GTK_BOX(who), field(who, "Name", name), TRUE, TRUE, 0, GTK_PACK_START);
+  add(sheet->body, who, 0);
+  field(sheet->body, "Instructions", scroll);
+  permission_choices(&s);
+  Widget *models_row = option(sheet, sheet->body, "Model", "–", FALSE, PICK_MODEL);
+  g_signal_connect(name, "changed", G_CALLBACK(name_typed), &s);
+  g_signal_connect(name, "activate", G_CALLBACK(sheet_activated), sheet);
+  settings_changed(&s);
+  Widget *at = name;
+  int response;
+  do {
+    set_option(models_row, "Model", model_shown(&s));
+    gtk_widget_set_sensitive(models_row, models->len > 0);
+    response = run_sheet(sheet, at);
+    at = response == PICK_PORTRAIT ? s.portrait.button : response == PICK_MODEL ? models_row : sheet->ok;
+    if (response == PICK_PORTRAIT)
+      pick_portrait(&s.portrait);
+    if (response == PICK_MODEL)
+      pick_model(&s);
+  } while (ready && (response == PICK_PORTRAIT || response == PICK_MODEL ||
+                     (response == GTK_RESPONSE_OK && s.mode == FULL_ACCESS && !allow_full_access())));
+  if (response == GTK_RESPONSE_OK) {
+    g_autofree char *instructions = buffer_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(role)));
+    struct json_object *o = request("new", selected, gtk_entry_get_text(GTK_ENTRY(name)));
+    json_object_object_add(o, "role", json_object_new_string(instructions));
+    json_object_object_add(o, "face", json_object_new_int(s.portrait.look));
+    add_execution(o, &s);
+    send_request(o);
+  }
+  free_sheet(sheet);
+  g_free(s.model);
 }
 static void settings(Widget *w, void *data) {
   if (!ready)
@@ -1456,19 +1504,7 @@ static void settings(Widget *w, void *data) {
   add(who, name, 0);
   add(sheet->body, who, 0);
 
-  const char *modes[] = {"AskMe", "ApproveForMe", "FullAccess"};
-  Widget *access = box(GTK_ORIENTATION_VERTICAL, 0), *first = NULL;
-  gtk_widget_set_sensitive(access, s.editable);
-  for (guint i = 0; i < G_N_ELEMENTS(modes); i++) {
-    Widget *choice = gtk_radio_button_new_with_label_from_widget(
-        first ? GTK_RADIO_BUTTON(first) : NULL, permission_names[i]);
-    first = first ? first : choice;
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(choice), mode == i);
-    g_object_set_data(G_OBJECT(choice), "mode", GUINT_TO_POINTER(i));
-    g_signal_connect(choice, "toggled", G_CALLBACK(pick_mode), &s);
-    add(access, choice, 1);
-  }
-  field(sheet->body, "Permissions", access);
+  permission_choices(&s);
 
   Widget *group = box(GTK_ORIENTATION_VERTICAL, 0);
   Widget *models_row = option(sheet, group, "Model", "–", FALSE, PICK_MODEL);
@@ -1488,23 +1524,24 @@ static void settings(Widget *w, void *data) {
       add(sheet->body, wrapped(p->connection, "note", 40), 0);
   }
 
-  Widget *at = w == panels[0].choose || w == panels[1].choose ? models_row : s.portrait.button;
+  gboolean choosing = s.editable && (w == panels[0].choose || w == panels[1].choose);
+  Widget *at = s.portrait.button;
   int response;
   do {
     g_autofree char *count = g_strdup_printf("%u", memories->len);
-    Model *chosen = find_model(s.provider, s.model);
-    set_option(models_row, "Model", chosen ? chosen->name : *s.model ? s.model : "None");
+    set_option(models_row, "Model", model_shown(&s));
     set_option(memory, "Memory", count);
     g_autofree char *plans = g_strdup_printf("%u", live_schedules());
     set_option(planned, "Schedules", plans);
     gtk_widget_set_no_show_all(planned, !schedules->len);
     gtk_widget_set_visible(planned, schedules->len > 0);
     settings_changed(&s);
-    response = run_sheet(sheet, at);
-    at = response == PICK_MODEL ? models_row : response == OPEN_MEMORY ? memory :
+    response = choosing ? PICK_MODEL : run_sheet(sheet, at);
+    at = choosing ? sheet->ok : response == PICK_MODEL ? models_row : response == OPEN_MEMORY ? memory :
          response == OPEN_SCHEDULES ? planned : s.portrait.button;
-    if (response == PICK_MODEL)
-      pick_model(&s);
+    if (response == PICK_MODEL && !pick_model(&s) && choosing)
+      response = GTK_RESPONSE_CANCEL;
+    choosing = FALSE;
     if (response == OPEN_MEMORY)
       show_memory();
     if (response == OPEN_SCHEDULES)
@@ -1518,9 +1555,7 @@ static void settings(Widget *w, void *data) {
   if (response == GTK_RESPONSE_OK) {
     gboolean execution = execution_changed(&s), ok = execution;
     if (ok && mode != s.mode && s.mode == 2)
-      ok = confirm("Enable Full access?",
-                   "This bot can run commands outside the workspace, without a sandbox.",
-                   "Enable");
+      ok = allow_full_access();
     if (ok && owner_active)
       ok = confirm("Stop this bot’s work and change settings?",
                    "Its threads stop too. Check what they last did before you continue.",
@@ -1536,9 +1571,7 @@ static void settings(Widget *w, void *data) {
     }
     if (ok && !pending_settings) {
       struct json_object *o = request("settings", owner, s.model);
-      json_object_object_add(o, "model", json_object_new_string(s.model));
-      json_object_object_add(o, "provider", json_object_new_string(providers[s.provider].name));
-      json_object_object_add(o, "mode", json_object_new_string(modes[s.mode]));
+      add_execution(o, &s);
       send_request(o);
     }
   }

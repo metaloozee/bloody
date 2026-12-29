@@ -433,9 +433,29 @@ priv fn apply_settings(mut w: bots.Workspace) {
     }
 }
 
+priv fn chosen_provider(c: std.json.Cursor) -> bots.Provider {
+    if val(c,"provider") == "Claude" { .Claude } else { .Codex }
+}
+
+priv fn new_bot(w: bots.Workspace, name: str, c: std.json.Cursor) -> bots.Thread {
+    let t = bots.Thread { name: name.clone(), instructions: val(c,"role") }
+    let provider = chosen_provider(c)
+    let model = val(c,"model")
+    if bots.linked(w,provider) && bots.offers(w,provider,model) {
+        t.provider = provider
+        t.model = model
+    }
+    t.permission = match val(c,"mode") {
+        "AskMe" => bots.Permission.AskMe,
+        "FullAccess" => bots.Permission.FullAccess,
+        _ => bots.Permission.ApproveForMe,
+    }
+    t
+}
+
 priv fn settings(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) -> str {
     let model = val(c,"model")
-    let provider = if val(c,"provider") == "Claude" { bots.Provider.Claude } else { bots.Provider.Codex }
+    let provider = chosen_provider(c)
     if w.threads[i].pending_settings || !bots.linked(w,provider) || !bots.offers(w,provider,model) { return "" }
     let permission = match val(c,"mode") {
         "AskMe" => bots.Permission.AskMe,
@@ -467,7 +487,9 @@ priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) 
     if i >= w.threads.len() { return "" }
     let text = val(c,"text").trim()
     if op == "new" && !text.is_empty() {
-        w.threads.push(bots.Thread { name: text, instructions: val(c,"role"), face: portrait(c.u64_or("face",0)?) })
+        let bot = new_bot(w,text,c)
+        bot.face = portrait(c.u64_or("face",0)?)
+        w.threads.push(move bot)
         runtime.runs.push(Run {})
     } else if op == "portrait" && w.threads[i].parent == 0 {
         w.threads[i].face = portrait(c.u64_or("face",0)?)

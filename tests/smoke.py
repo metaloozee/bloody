@@ -1133,6 +1133,23 @@ def portraits(root, env):
         assert [t["face"] for t in client.last["threads"]] == [12, 7, 0, 0]
 
 
+def new_bot_preferences(root, env):
+    (root / "claude-account").write_text("claude@example.org")
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        claude_ready(client)
+        onboard(client)
+        client.command("new", "Chosen", role="Research", model=MODELS[1], provider="Codex", mode="AskMe")
+        client.command("new", "Trusted", role="Research", model="small", provider="Claude", mode="FullAccess")
+        client.command("new", "Unspecified", role="Research")
+        client.command("new", "Outdated", role="Research", model="retired", provider="Codex", mode="AskMe")
+        bots = client.wait("four new bots", lambda w: len(w["threads"]) == 5)["threads"][1:]
+        assert [(t["provider"], t["model"], t["permission"]) for t in bots] == [
+            ("Codex", MODELS[1], "AskMe"), ("Claude", "small", "FullAccess"),
+            ("Codex", "", "ApproveForMe"), ("Codex", "", "AskMe")]
+        reply(client, "ready at once", 1)
+
+
 def tool_views(root, env):
     with Service(root, env) as service, service.connect() as client:
         connected(client)
@@ -1651,7 +1668,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, unsent_drafts, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, unsent_drafts, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, new_bot_preferences, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:
