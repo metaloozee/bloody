@@ -1,6 +1,6 @@
 # ADR 0007 · Replies can be drawn
 
-**Status.** Proposed, December 2026.
+**Status.** Accepted, December 2026.
 
 ## Context
 
