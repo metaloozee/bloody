@@ -1629,11 +1629,29 @@ def ended_work(root, env):
                 "failed", "stopped", "stopped", "interrupted"]
 
 
+def unsent_drafts(root, env):
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        onboard(client)
+        configure(client, 0, "ApproveForMe")
+        client.command("new", "Atlas", role="Atlas role")
+        client.command("draft", "half a thought\n", index=0)
+        client.command("draft", "for Atlas", index=1)
+        client.thread(1, "a saved draft", lambda t: t["unsent"] == "for Atlas")
+        assert not turn_inputs(root), "A draft reached the provider"
+    with Service(root, env) as service, service.connect() as client:
+        state = connected(client)
+        assert [t["unsent"] for t in state["threads"]] == ["half a thought\n", "for Atlas"]
+        sent = reply(client, "half a thought")
+        assert not sent["unsent"] and client.last["threads"][1]["unsent"] == "for Atlas"
+        assert "for Atlas" not in "".join(turn_inputs(root))
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, unsent_drafts, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:

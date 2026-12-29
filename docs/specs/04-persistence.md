@@ -13,6 +13,11 @@ The background service is the sole writer. SQLite is the source of truth, and th
 
 A thread also records whether its outcome still has to reach its bot, and a main thread records the outcomes waiting for it and whether it owes the user a report. The outcomes in a report under way are kept until its reply is saved. These survive a restart. Workspaces from before they existed start with nothing owed.
 
+Two records use the `extra` column of `messages` and `threads`:
+
+- **Ended work.** The line left by a turn that ended without a reply is a bot’s message marked with its outcome: failed, interrupted, waiting or stopped. A partial reply is a bot’s message marked unfinished. The service saves both in the same commit as the thread’s new state, so a restart can’t separate them. [ADR 0005](../adr/0005-ended-work-leaves-a-line.md)
+- **Unsent drafts.** Each thread keeps the text in its composer. The desktop sends it to the service half a second after typing stops, and at once when the window closes. The service saves it without starting work, and clears it in the same commit that records the sent message. It is plain text, like the messages beside it, and is never sent to a provider, shown in a notification or included in what a bot receives.
+
 The service commits each durable update before dispatching its provider request. SQLite uses write-ahead logging and foreign keys. Streamed reply fragments are provisional and never start work. The serialized workspace view has a 16 MiB service buffer.
 
 ## Upgrades

@@ -17,6 +17,7 @@ extern service Window {
     fn unblock(way: u64, bot: u64, provider: [u8]) = "window_unblock"
     fn message(mine: bool, face: u64, text: [u8]) = "window_message"
     fn note(face: u64, text: [u8]) = "window_note"
+    fn unsent(index: u64, text: [u8]) = "window_unsent"
     fn files(paths: [u8], count: u64) = "window_files"
     fn command(line: [u8], output: [u8], state: [u8], exit: [u8]) = "window_command"
     fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], waiting: bool, open: bool) = "window_card"
@@ -160,6 +161,7 @@ pub fn present(data: [u8], selected: u64, side: u64) -> i32 needs { Window } {
             let m = item.history[j]
             if m.mine { last_sent = j } else if m.schedule == 0 && m.files.is_empty() && !m.unfinished && m.ended != "stopped" { replies += 1 }
         }
+        Window.unsent(i,item.unsent)
         let top = if item.parent > 0 { bots.root(w,i) + 1 } else { 0 }
         let visible = i == selected || (has_side && i == side)
         if last_sent < item.history.len() {

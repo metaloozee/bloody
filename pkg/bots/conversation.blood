@@ -48,6 +48,8 @@ pub struct Thread {
     pub history: Vec<Message> = []
     pub status: str = ""
     pub draft: str = ""
+    /// What the user has typed here and not sent.
+    pub unsent: str = ""
     pub activity: str = ""
     pub turn: str = ""
     pub approval: str = ""

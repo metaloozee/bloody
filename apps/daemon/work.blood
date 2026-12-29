@@ -479,11 +479,15 @@ priv fn handle(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor) 
     } else if op == "send" && !text.is_empty() {
         if i == 0 && !bots.onboarding_complete(w) {
             bots.onboard(mut w,text)
+            w.threads[i].unsent = ""
         } else if can_dispatch(w,i) && !w.threads[i].fresh_required {
             w.threads[i].history.push(bots.Message { mine: true, text: text.clone() })
+            w.threads[i].unsent = ""
             w.threads[bots.root(w,i)].started = 0
             return begin(mut w,mut runtime,i,.Message)
         }
+    } else if op == "draft" {
+        w.threads[i].unsent = val(c,"text")
     } else if op == "fresh" && w.threads[i].fresh_required && can_dispatch(w,i) {
         let retry = w.threads[i].retry_pending
         w.threads[i].session = ""

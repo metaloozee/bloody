@@ -14,8 +14,8 @@
 typedef GtkWidget Widget;
 typedef struct {
   GtkTextBuffer *draft;
-  char *pending;
-  guint pending_timeout;
+  char *pending, *saved;
+  guint index, pending_timeout, save_timeout;
   guint64 messages, replies, unread, unread_in_sides;
   double scroll;
   gboolean follows, seen;
@@ -622,10 +622,35 @@ static void on_decision(Widget *w, Panel *p) {
     gtk_widget_set_sensitive(p->approval, FALSE);
   }
 }
+enum { TYPING_PAUSE_MS = 500 };
 static void draft_changed(GtkTextBuffer *buffer, gpointer unused) {
   for (guint i = 0; i < G_N_ELEMENTS(panels); i++)
     if (gtk_text_view_get_buffer(GTK_TEXT_VIEW(panels[i].entry)) == buffer)
       update_composer(&panels[i]);
+}
+static gboolean save_draft(gpointer data) {
+  Conversation *chat = data;
+  chat->save_timeout = 0;
+  g_autofree char *text = buffer_text(chat->draft);
+  if (!chat->pending && chat->saved && strcmp(text, chat->saved))
+    submit("draft", chat->index, text, NULL, NULL);
+  return G_SOURCE_REMOVE;
+}
+static void save_draft_soon(GtkTextBuffer *buffer, Conversation *chat) {
+  if (chat->save_timeout)
+    g_source_remove(chat->save_timeout);
+  chat->save_timeout = g_timeout_add(TYPING_PAUSE_MS, save_draft, chat);
+}
+static void save_drafts(void) {
+  GHashTableIter it;
+  gpointer chat;
+  g_hash_table_iter_init(&it, conversations);
+  while (g_hash_table_iter_next(&it, NULL, &chat)) {
+    if (((Conversation *)chat)->save_timeout) {
+      g_source_remove(((Conversation *)chat)->save_timeout);
+      save_draft(chat);
+    }
+  }
 }
 static void limit_draft(GtkTextBuffer *buffer, GtkTextIter *at, gchar *text,
                         gint length, gpointer unused) {
@@ -641,6 +666,7 @@ static gboolean pending_expired(gpointer data) {
   g_clear_pointer(&chat->pending, g_free);
   chat->pending_timeout = 0;
   draft_changed(chat->draft, NULL);
+  save_draft_soon(chat->draft, chat);
   return G_SOURCE_REMOVE;
 }
 static void send_message(Panel *p) {
@@ -841,6 +867,7 @@ static gboolean close_window(gpointer unused) {
 static gboolean closing(Widget *w, GdkEvent *event, gpointer unused) {
   if (!sheets) {
     remember_size();
+    save_drafts();
     return FALSE;
   }
   g_idle_add(close_window, NULL);
@@ -1726,9 +1753,11 @@ static Conversation *conversation(guint i) {
   Conversation *chat = g_hash_table_lookup(conversations, key);
   if (!chat) {
     chat = g_new0(Conversation, 1);
+    chat->index = i;
     chat->draft = gtk_text_buffer_new(NULL);
     chat->follows = TRUE;
     g_signal_connect(chat->draft, "changed", G_CALLBACK(draft_changed), NULL);
+    g_signal_connect(chat->draft, "changed", G_CALLBACK(save_draft_soon), chat);
     g_signal_connect(chat->draft, "insert-text", G_CALLBACK(limit_draft), NULL);
     g_hash_table_insert(conversations, key, chat);
   }
@@ -1800,6 +1829,13 @@ void window_providers_end(void) {
   if (changed)
     fill_usage();
   ask_usage();
+}
+void window_unsent(uint64_t index, const char *text, size_t n) {
+  Conversation *chat = conversation(index);
+  gboolean first_seen = !chat->saved;
+  replace(&chat->saved, text, n);
+  if (first_seen && n)
+    gtk_text_buffer_set_text(chat->draft, text, n);
 }
 void window_observe(uint64_t index, uint64_t parent, uint64_t replies,
                     uint64_t messages, const char *last_sent, size_t length,
