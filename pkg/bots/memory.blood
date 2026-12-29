@@ -57,7 +57,7 @@ pub fn forget(mut w: Workspace, index: u64, id: u64) -> bool {
         w.threads[i].session = ""
         w.threads[i].fresh_required = true
         w.threads[i].retry_pending = false
-        w.threads[i].status = "Start a fresh Codex session to continue after forgetting memory."
+        w.threads[i].status = "Start a fresh session to continue after forgetting memory."
     }
     true
 }

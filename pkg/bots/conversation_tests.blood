@@ -84,6 +84,7 @@ test "forgetting invalidates only the owning bot's sessions and keeps its conver
     assert w.threads[1].fresh_required && w.threads[1].session.is_empty()
     assert w.threads[2].fresh_required && w.threads[2].session.is_empty()
     assert !w.threads[2].retry_pending
+    assert !w.threads[1].status.contains("Codex")
     assert !w.threads[3].fresh_required && w.threads[3].session == "tracker"
     assert memory_context(w,2,"Vendor preferences") == "Vendor preferences"
     assert memory_context(w,3,"Hello").contains("Weekly planning")
