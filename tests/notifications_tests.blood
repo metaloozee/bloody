@@ -5,7 +5,7 @@ test "a notification tells real news once, opens its conversation and goes when 
         let installed = "${s.root}/installed"
         std.sys.Fs.make_dir_all(installed) ?? {}
         copy_program(s.daemon, "${installed}/bloodyd")
-        install("${installed}/bloody", "echo \"$$* $$XDG_ACTIVATION_TOKEN\" > \"${s.root}/opened\"")
+        install("${installed}/bloody", "echo \"$$* $$XDG_ACTIVATION_TOKEN\" > ${shell_word("${s.root}/opened")}")
         s.daemon = "${installed}/bloodyd"
         s.running() {
             let third = ""

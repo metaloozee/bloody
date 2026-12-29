@@ -69,7 +69,7 @@ fn tell_user(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${lin
 fn with_codex(s: e2e.Stage, binary: str, plan: Plan) needs { e2e.World } {
     for name in ["codex-logs", "codex-state"] { std.sys.Fs.make_dir_all("${s.root}/${name}") ?? {} }
     let tools = if plan.check is .Text { "no-tools" } else { "tools" }
-    e2e.install("${s.root}/bin/codex", "exec '${e2e.full_path("build/stand-in")}' live-codex '${s.root}' '${binary}' ${tools} \"$$@\"")
+    e2e.install("${s.root}/bin/codex", "exec ${e2e.shell_word(e2e.full_path("build/stand-in"))} live-codex ${e2e.shell_word(s.root)} ${e2e.shell_word(binary)} ${tools} \"$$@\"")
     match plan.check {
         .Text => check_text(s, plan.model)
         .Threads => check_threads(s, plan.model)
@@ -210,7 +210,7 @@ fn claude_turn(mut c: e2e.Client, said: str) -> bots.Thread needs { e2e.World } 
 }
 
 fn with_claude(s: e2e.Stage, binary: str, requested: str) needs { e2e.World } {
-    e2e.install("${s.root}/bin/claude", "exec '${binary}' \"$$@\"")
+    e2e.install("${s.root}/bin/claude", "exec ${e2e.shell_word(binary)} \"$$@\"")
     let session = ""
     s.serve() { mut c =>
         let models = discover_claude(mut c)

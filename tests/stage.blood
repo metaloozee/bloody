@@ -25,6 +25,8 @@ fn full_path(path: str) -> str needs { World } {
     std.sys.Fs.resolve(path) ?? ""
 }
 
+fn shell_word(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
+
 fn install(path: str, script: str) needs { World } {
     let file = std.sys.AtomicFile.create(path, 0o700) ?? { return give_up("Can’t create ${path}") }
     std.sys.AtomicFile.write_all(file, "#!/bin/sh\n${script}\n") ?? { give_up("Can’t write ${path}") }
@@ -39,7 +41,7 @@ fn on_stage(play: (mut Stage) -> ()) -> bool needs { World } {
     let root = folder.path().clone()
     let stand_in = full_path("build/stand-in")
     std.sys.Fs.make_dir_all("${root}/bin") ?? {}
-    for name in ["codex", "claude"] { install("${root}/bin/${name}", "exec '${stand_in}' ${name} '${root}' \"$$PWD\" \"$$@\"") }
+    for name in ["codex", "claude"] { install("${root}/bin/${name}", "exec ${shell_word(stand_in)} ${name} ${shell_word(root)} \"$$PWD\" \"$$@\"") }
     let s = Stage {
         daemon: full_path("build/bloodyd")
         bus: "unix:path=${root}/no-bus"
