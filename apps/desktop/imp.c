@@ -75,7 +75,7 @@ static Scene scene(const Pose *pose) {
   const float *p = pose->position;
   Vec base = {pose->look == PETAL ? .31 : .41, .166, -.04};
   Scene s = {.pose = pose, .sy = sinf(p[YAW]), .cy = cosf(p[YAW]),
-             .sp = sinf(p[PITCH]), .cp = cosf(p[PITCH]), .scale = sqrtf(1 + p[STRETCH])};
+             .sp = -sinf(p[PITCH]), .cp = cosf(p[PITCH]), .scale = sqrtf(1 + p[STRETCH])};
   s.left = s.right = horn(base, (Vec){m->horn_x, m->horn_y, m->horn_z}, .30, m->tip, .20);
   if (pose->look == JINX)
     s.left = horn(base, (Vec){.78, .27, -.15}, .30, m->tip, .20);
@@ -260,21 +260,296 @@ static cairo_surface_t *render(const Pose *pose, int size) {
 typedef struct {
   Pose pose;
   int size;
+  float velocity[AXES], target[AXES];
+  gint64 last, reaction;
+  guint tick;
+  gboolean grabbed, dragging, hovering;
 } Portrait;
+
+static const float resting[AXES] = {[YAW] = .21f};
+
+static float pulse(float ms, int delay, int duration) {
+  return square(sinf(G_PI * unit((ms - delay) / duration)));
+}
+
+static void react(Pose *goal, float ms) {
+  float *p = goal->position;
+  float beat = pulse(ms, 0, 520), slow = pulse(ms, 0, 980), quick = pulse(ms, 0, 300);
+  float wave = sinf(ms * .025f) * beat;
+  goal->expression = slow + .3f * beat;
+  switch (goal->look) {
+  case IMP:
+    p[STRETCH] -= .085f * beat;
+    p[LEAN] += .09f * beat;
+    p[YAW] += .12f * beat;
+    p[PITCH] -= .17f * beat;
+    goal->wink = beat;
+    break;
+  case PIP:
+    p[STRETCH] += .13f * beat;
+    p[LIFT] += .075f * beat;
+    p[PITCH] += .21f * beat;
+    goal->wink = pulse(ms, 370, 140);
+    break;
+  case BRAMBLE:
+    p[STRETCH] -= .045f * beat;
+    p[LEAN] += .1f * wave;
+    p[YAW] += .32f * wave;
+    break;
+  case DROWSE:
+    p[STRETCH] -= .12f * slow;
+    p[LIFT] -= .055f * slow;
+    p[PITCH] -= .35f * slow;
+    goal->wink = unit(1.9f * slow);
+    break;
+  case CROWN:
+    p[STRETCH] -= .07f * beat;
+    p[LIFT] -= .045f * beat;
+    p[PITCH] -= .59f * beat;
+    goal->wink = beat;
+    break;
+  case FIZZ:
+    goal->wink = quick + pulse(ms, 325, 315);
+    p[STRETCH] += .075f * goal->wink;
+    p[LIFT] += .11f * goal->wink;
+    p[YAW] += .11f * wave;
+    break;
+  case ROOK:
+    p[YAW] += .75f * sinf(ms * .009f) * slow;
+    goal->wink = pulse(ms, 740, 140);
+    break;
+  case PETAL:
+    p[STRETCH] -= .08f * slow;
+    p[LEAN] -= .19f * slow;
+    p[YAW] -= .44f * slow;
+    p[PITCH] -= .12f * slow;
+    goal->wink = slow;
+    break;
+  case DASH:
+    p[LEAN] += .24f * wave;
+    p[YAW] -= .72f * quick;
+    goal->wink = pulse(ms, 20, 120);
+    break;
+  case ORACLE:
+    p[STRETCH] += .083f * slow;
+    p[LIFT] += .09f * slow;
+    goal->wink = pulse(ms, 740, 170);
+    break;
+  case BITE:
+    goal->wink = pulse(ms, 275, 170);
+    p[STRETCH] += .09f * quick - .17f * pulse(ms, 265, 220);
+    p[PITCH] += .26f * quick - .23f * pulse(ms, 265, 220);
+    break;
+  case JINX:
+    p[LEAN] += .27f * sinf(ms * .014f) * slow;
+    p[YAW] += .17f * slow;
+    p[PITCH] -= .09f * slow;
+    goal->wink = beat;
+    break;
+  }
+}
+
+static gboolean advance(Portrait *p, gint64 now) {
+  const Model *model = &models[p->pose.look];
+  Pose goal = {.look = p->pose.look};
+  memcpy(goal.position, p->target, sizeof(p->target));
+  float ms = (now - p->reaction) / 1000.f;
+  gboolean moving = p->reaction && ms < 1000;
+  if (moving)
+    react(&goal, MAX(0, ms));
+  p->pose.wink = goal.wink;
+  p->pose.expression = goal.expression;
+  float *x = p->pose.position, *v = p->velocity;
+  float dt = CLAMP((now - p->last) / 1000000.f, 0, .067f);
+  p->last = now;
+  while (dt > 0) {
+    float h = MIN(dt, 1.f / 144);
+    for (int i = 0; i < AXES; i++) {
+      float frequency = model->frequency, damping = model->damping;
+      if (i == SWAY) {
+        frequency *= .74f;
+        damping = 4.8f;
+        goal.position[i] = CLAMP(-.064f * v[LEAN] + .018f * v[YAW], -.2f, .2f);
+      } else if (i >= YAW) {
+        frequency = i >= DROP_X ? 24 : 21;
+        damping = i >= DROP_X ? 15 : 16;
+      }
+      v[i] += ((goal.position[i] - x[i]) * square(frequency) - 2 * damping * v[i]) * h;
+      x[i] += v[i] * h;
+    }
+    dt -= h;
+  }
+  x[STRETCH] = CLAMP(x[STRETCH], -.18f, .175f);
+  x[LEAN] = CLAMP(x[LEAN], -.275f, .275f);
+  for (int i = 0; i < AXES; i++)
+    if (fabsf(x[i] - goal.position[i]) > .001f || fabsf(v[i]) > .012f)
+      moving = TRUE;
+  return moving;
+}
+
+static gboolean animations(GtkWidget *w) {
+  gboolean enabled;
+  g_object_get(gtk_widget_get_settings(w), "gtk-enable-animations", &enabled, NULL);
+  return enabled;
+}
+
+static void reset(Portrait *p) {
+  *p = (Portrait){.size = p->size, .pose.look = p->pose.look};
+  memcpy(p->target, resting, sizeof(resting));
+  memcpy(p->pose.position, resting, sizeof(resting));
+}
+
+static gboolean tick(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
+  Portrait *p = data;
+  gtk_widget_queue_draw(w);
+  if (!animations(w))
+    reset(p);
+  else if (advance(p, gdk_frame_clock_get_frame_time(clock)))
+    return G_SOURCE_CONTINUE;
+  p->tick = 0;
+  memcpy(p->pose.position, p->target, sizeof(p->target));
+  memset(p->velocity, 0, sizeof(p->velocity));
+  return G_SOURCE_REMOVE;
+}
+
+static void animate(GtkWidget *w, Portrait *p) {
+  if (!p->tick) {
+    p->last = g_get_monotonic_time();
+    p->tick = gtk_widget_add_tick_callback(w, tick, p, NULL);
+  }
+}
+
+static void stop(GtkWidget *w, Portrait *p) {
+  if (p->tick)
+    gtk_widget_remove_tick_callback(w, p->tick);
+  reset(p);
+}
+
+static gboolean hit(GtkWidget *owner, GtkWidget *w, double x, double y, float *dx, float *dy) {
+  int left, top;
+  if (!gtk_widget_get_mapped(w) || !gtk_widget_get_opacity(w) ||
+      !gtk_widget_translate_coordinates(w, owner, 0, 0, &left, &top))
+    return FALSE;
+  *dx = (x - left) / gtk_widget_get_allocated_width(w) - .5f;
+  *dy = (y - top) / gtk_widget_get_allocated_height(w) - .5f;
+  return fabsf(*dx) <= .5f && fabsf(*dy) <= .5f;
+}
+
+static void release_pose(GtkWidget *w, Portrait *p) {
+  p->hovering = p->grabbed = p->dragging = FALSE;
+  memcpy(p->target, resting, sizeof(resting));
+  animate(w, p);
+}
+
+static gboolean follow(GtkWidget *owner, GdkEvent *event, GtkWidget *w) {
+  Portrait *p = g_object_get_data(G_OBJECT(w), "imp");
+  if (p->grabbed)
+    return FALSE;
+  if (!animations(w)) {
+    if (p->hovering) {
+      stop(w, p);
+      gtk_widget_queue_draw(w);
+    }
+    return FALSE;
+  }
+  float x, y;
+  if (event->type == GDK_MOTION_NOTIFY && hit(owner, w, event->motion.x, event->motion.y, &x, &y)) {
+    if (!p->hovering)
+      p->reaction = g_get_monotonic_time();
+    p->hovering = TRUE;
+    p->target[YAW] = 1.28f * x;
+    p->target[PITCH] = -.77f * y;
+    animate(w, p);
+  } else if (p->hovering)
+    release_pose(w, p);
+  return FALSE;
+}
+
+static void begin(GtkGestureDrag *drag, double x, double y, GtkWidget *w) {
+  Portrait *p = g_object_get_data(G_OBJECT(w), "imp");
+  GtkWidget *owner = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(drag));
+  float dx, dy;
+  if (animations(w) && hit(owner, w, x, y, &dx, &dy)) {
+    p->grabbed = TRUE;
+    p->reaction = g_get_monotonic_time();
+    p->velocity[STRETCH] -= 1.4f;
+    animate(w, p);
+  }
+}
+
+static void stretch(Portrait *p, float x, float y) {
+  float distance = hypotf(x, y), reach = distance > .02f ? MIN(.926f / distance, 3.5f) : 0;
+  p->target[DROP_X] = x * reach;
+  p->target[DROP_Y] = -y * reach;
+  p->target[DROP_SIZE] = unit(distance * 5);
+  p->target[STRETCH] = CLAMP(-y * .72f, -.15f, .15f);
+  p->target[LEAN] = CLAMP(x * 1.2f, -.23f, .23f);
+  p->target[LIFT] = CLAMP(-y * .19f, -.038f, .038f);
+  p->target[YAW] = CLAMP(x * 3, -2 * G_PI, 2 * G_PI);
+  p->target[PITCH] = CLAMP(-y * 1.8f, -.55f, .55f);
+}
+
+static void pull(GtkGestureDrag *drag, double dx, double dy, GtkWidget *w) {
+  Portrait *p = g_object_get_data(G_OBJECT(w), "imp");
+  if (!p->grabbed)
+    return;
+  if (!p->dragging) {
+    if (!gtk_drag_check_threshold(w, 0, 0, dx, dy))
+      return;
+    gtk_gesture_set_state(GTK_GESTURE(drag), GTK_EVENT_SEQUENCE_CLAIMED);
+    p->reaction = 0;
+    p->dragging = TRUE;
+  }
+  stretch(p, dx / p->size, dy / p->size);
+  animate(w, p);
+}
+
+static void end(GtkGestureDrag *drag, double dx, double dy, GtkWidget *w) {
+  Portrait *p = g_object_get_data(G_OBJECT(w), "imp");
+  if (p->grabbed)
+    release_pose(w, p);
+}
+
+static void cancel(GtkGesture *gesture, GdkEventSequence *sequence, GtkWidget *w) {
+  Portrait *p = g_object_get_data(G_OBJECT(w), "imp");
+  if (p->grabbed)
+    release_pose(w, p);
+}
+
+static void bind_input(GtkWidget *w, Portrait *p) {
+  if (g_object_get_data(G_OBJECT(w), "imp-drag"))
+    return;
+  GtkWidget *owner = gtk_widget_get_ancestor(w, GTK_TYPE_BUTTON);
+  if (!owner)
+    owner = w;
+  gtk_widget_add_events(owner, GDK_POINTER_MOTION_MASK | GDK_LEAVE_NOTIFY_MASK);
+  g_signal_connect_object(owner, "motion-notify-event", G_CALLBACK(follow), w, 0);
+  g_signal_connect_object(owner, "leave-notify-event", G_CALLBACK(follow), w, 0);
+  GtkGesture *drag = gtk_gesture_drag_new(owner);
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(drag), GTK_PHASE_CAPTURE);
+  g_signal_connect(drag, "drag-begin", G_CALLBACK(begin), w);
+  g_signal_connect(drag, "drag-update", G_CALLBACK(pull), w);
+  g_signal_connect(drag, "drag-end", G_CALLBACK(end), w);
+  g_signal_connect(drag, "cancel", G_CALLBACK(cancel), w);
+  g_object_set_data_full(G_OBJECT(w), "imp-drag", drag, g_object_unref);
+}
 
 static gboolean draw(GtkWidget *w, cairo_t *cr, Portrait *portrait) {
   static cairo_surface_t *rest[JINX + 1];
   enum Imp look = portrait->pose.look;
   if (!look)
     return FALSE;
-  if (!rest[look])
+  gboolean active = portrait->tick || portrait->hovering || portrait->dragging;
+  if (!active && !rest[look])
     rest[look] = render(&portrait->pose, 96);
-  cairo_surface_t *surface = rest[look];
+  cairo_surface_t *surface = active ? render(&portrait->pose, portrait->size * 2) : rest[look];
   float scale = (float)portrait->size / cairo_image_surface_get_width(surface);
   cairo_scale(cr, scale, scale);
   cairo_set_source_surface(cr, surface, 0, 0);
   cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
   cairo_paint(cr);
+  if (active)
+    cairo_surface_destroy(surface);
   return FALSE;
 }
 
@@ -287,6 +562,8 @@ GtkWidget *imp_new(int size) {
   gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
   gtk_widget_set_halign(w, GTK_ALIGN_CENTER);
   g_signal_connect(w, "draw", G_CALLBACK(draw), portrait);
+  g_signal_connect(w, "map", G_CALLBACK(bind_input), portrait);
+  g_signal_connect(w, "unmap", G_CALLBACK(stop), portrait);
   return w;
 }
 
@@ -294,6 +571,7 @@ void set_look(GtkWidget *w, enum Imp look) {
   Portrait *portrait = g_object_get_data(G_OBJECT(w), "imp");
   if (portrait->pose.look == look)
     return;
-  portrait->pose = (Pose){.look = look, .position = {[YAW] = .21f}};
+  stop(w, portrait);
+  portrait->pose.look = look;
   gtk_widget_queue_draw(w);
 }

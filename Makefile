@@ -35,7 +35,12 @@ build/notifications: tests/notifications.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $< $(SYS_LIBS) -ljson-c -o $@
 
-check: build build/notifications
+build/imps: tests/imps.c apps/desktop/imp.c apps/desktop/imp.h
+	mkdir -p build
+	$(CC) $(CFLAGS) $< $(GTK_LIBS) -lm -o $@
+
+check: build build/notifications build/imps
+	build/imps
 	blood test
 	blood check
 	blood lint
