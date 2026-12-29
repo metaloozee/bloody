@@ -1016,13 +1016,17 @@ static void forget(Widget *w, gpointer unused) {
   json_object_object_add(o, "id", json_object_new_uint64(id));
   send_request(o);
 }
-/* A rebuilt list has no layout yet when focus moves into it, so scroll to it once it has. */
 static gboolean show_focus(gpointer unused) {
   Widget *focus = gtk_window_get_focus(GTK_WINDOW(window));
   Widget *view = focus ? gtk_widget_get_ancestor(focus, GTK_TYPE_VIEWPORT) : NULL;
   if (view)
     gtk_container_set_focus_child(GTK_CONTAINER(view), gtk_bin_get_child(GTK_BIN(view)));
   return G_SOURCE_REMOVE;
+}
+/* A rebuilt list has no layout yet when focus moves into it, so scroll to it once it has. */
+static void memory_laid_out(Widget *list, GtkAllocation *area, gpointer unused) {
+  g_signal_handlers_disconnect_by_func(list, memory_laid_out, NULL);
+  g_idle_add(show_focus, NULL);
 }
 static void fill_memory(void) {
   /* Forgetting one rebuilds the list, so the next one takes its place. */
@@ -1056,7 +1060,8 @@ static void fill_memory(void) {
   gtk_widget_set_sensitive(memory_add, memories->len < 64 - memory_reserved);
   if (at != G_MAXUINT) {
     gtk_widget_grab_focus(next && idle ? next : memory_add);
-    g_idle_add_full(G_PRIORITY_LOW, show_focus, NULL, NULL);
+    g_signal_handlers_disconnect_by_func(memory_list, memory_laid_out, NULL);
+    g_signal_connect_after(memory_list, "size-allocate", G_CALLBACK(memory_laid_out), NULL);
   }
 }
 static void limit_memory(GtkTextBuffer *buffer, GtkTextIter *at, gchar *text,
