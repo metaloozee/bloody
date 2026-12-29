@@ -46,6 +46,9 @@ fn sheet_view(mut v: ui.View<Msg>, s: State, sheet: Sheet) {
                     .NewBot | .Settings => bot_form(mut v, s, sheet == .NewBot, width - 16.0)
                     .Model => model_list(mut v, s, width - 16.0)
                     .Portrait => portraits(mut v, s)
+                    .Servers => servers(mut v, s, width - 16.0)
+                    .Server(at) => server_detail(mut v, s, at, width - 16.0)
+                    .EditServer => server_form(mut v, s, width - 16.0)
                     .Memory => memories(mut v, s, width - 16.0)
                     .Remember => remember_form(mut v, s, width - 16.0)
                     .Schedules => schedule_list(mut v, s, width - 16.0)
@@ -162,6 +165,8 @@ fn bot_form(mut v: ui.View<Msg>, s: State, creating: bool, width: f32) {
         option(mut v, s, "option", 0, "Model", s.model_name(s.form.provider, s.form.model), width, false, editable && !s.models().is_empty(), .Show(.Model))
         if !creating {
             option(mut v, s, "option", 1, "Memory", "${t.memory.len()}", width, false, true, .Show(.Memory))
+            let count = bots.mcp_servers(s.w, s.selected).len()
+            option(mut v, s, "option", 3, "MCP servers", "$count enabled", width, false, true, .Show(.Servers))
             let live: u64 = 0
             for item in t.schedules { if item.state != .Stopped { live += 1 } }
             if !t.schedules.is_empty() { option(mut v, s, "option", 2, "Schedules", "${live}", width, false, true, .Show(.Schedules)) }
@@ -399,6 +404,10 @@ fn file_list(mut v: ui.View<Msg>, s: State, paths: Vec<str>, width: f32) {
 
 fn question(mut v: ui.View<Msg>, s: State, ask: Ask, width: f32) {
     let (title, detail, verb) = match ask {
+        .EnableServer => ("Enable this MCP server?", "The provider can run this program as you before tool approval, including on scheduled runs. Active work stops and existing sessions need a fresh start.", "Enable"),
+        .DisableServer => ("Disable for this bot?", "Active work stops and existing sessions need a fresh start. Other bots keep their settings.", "Disable"),
+        .RemoveServer => ("Remove this server?", "The saved command and arguments will be removed from Bloody.", "Remove"),
+        .TestServer => ("Test this server?", "The provider will run this program as you to discover its tools.", "Test"),
         .Forget(_) => ("Forget this memory?", "Conversations that used it will need a fresh session.", "Forget"),
         .StopSchedule(_) => ("Stop this schedule?", "It won’t run again.", "Stop"),
         .Reconnect => ("Stop all active work and reconnect?", "Check what each bot last did before you retry.", "Stop and reconnect"),

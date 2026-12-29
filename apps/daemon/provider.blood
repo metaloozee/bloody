@@ -185,7 +185,7 @@ priv fn binding_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c:
     w.threads[i].session = session.clone()
     if runtime.runs[i].fresh { w.threads[i].tools = bots.tool_version }
     runtime.loaded.insert(i,move session)
-    start_turn(mut w,mut runtime,i)
+    verify_servers(mut w,mut runtime,i)
 }
 
 priv fn start_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.json.Cursor) -> str fails { std.json.Bad } {
@@ -224,6 +224,9 @@ priv fn start_response(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: s
 
 priv fn response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor, id: u64) -> str fails { std.json.Bad } {
     if id == 0 { return "" }
+    if id == runtime.probe.request && runtime.probe.provider == .Codex {
+        return test_result(mut w,mut runtime,c.field("result") ?? std.json.Cursor.new("{}"))
+    }
     if id == runtime.usage_id {
         usage_response(mut w,mut runtime,c)
         return ""
@@ -231,6 +234,9 @@ priv fn response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor
     if id == runtime.connection_id { return connection_response(mut w,mut runtime,c)? }
     for i in 0..w.threads.len() {
         if !w.threads[i].busy || w.threads[i].provider != .Codex { continue }
+        if id == runtime.runs[i].discovery.request {
+            return server_status(mut w,mut runtime,i,c.field("result") ?? std.json.Cursor.new("{}"))
+        }
         if id == runtime.runs[i].bind_id {
             let scheduled = runtime.runs[i].cause == .Schedule
             let rpc = binding_response(mut w,mut runtime,i,c)

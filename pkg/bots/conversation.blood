@@ -66,6 +66,8 @@ pub struct Thread {
     /// Work started below this main thread since the user last wrote in it.
     pub started: u64 = 0
     /// The tool set its current session was opened with.
+    @std.Json(omit_empty)
+    pub bound_servers: Vec<str> = []
     pub tools: u64 = 0
     /// Earlier messages stay out of a fresh session.
     pub context_from: u64 = 0
@@ -107,6 +109,10 @@ pub struct Usage {
 @derive(std.Json)
 pub struct Workspace {
     pub threads: Vec<Thread>
+    @std.Json(omit_empty)
+    pub servers: Vec<McpServer> = []
+    pub server_revision: u64 = 0
+    pub server_notice: str = ""
     pub protocol: u64 = 0
     pub onboarding: u8 = 0
     @std.Json(omit_empty)

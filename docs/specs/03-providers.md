@@ -17,6 +17,10 @@ Bloody runs the `claude` program it finds on its PATH, with the account the user
 
 Reconnecting Claude checks the account and models and leaves its work running.
 
+## MCP servers
+
+Both providers can also use local stdio servers the user enables for a bot in Bloody. The provider starts the programs and calls their tools. [MCP servers](10-mcp-servers.md)
+
 ## Permissions
 
 | Mode | Codex | Claude |

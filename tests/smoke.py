@@ -266,6 +266,14 @@ def provider(root):
                            "modelProvider": "openai", "createdAt": 1000, "updatedAt": 1000,
                            "cwd": cwd, "cliVersion": "0.180.0", "source": "appServer",
                            "status": {"type": "idle"}, "projectId": "", "turns": []})
+        elif method == "thread/unsubscribe":
+            bindings.pop(params["threadId"], None)
+            result(req, status="unsubscribed")
+        elif method == "mcpServerStatus/list":
+            config = bindings[params["threadId"]]["config"]
+            status = "failed" if (root / "mcp-down").exists() else "connected"
+            result(req, data=[dict(name=k.split(".")[1], runtimeStatus=status, tools={"echo": {"name": "echo"}})
+                              for k in config], nextCursor=None)
         elif method == "turn/start":
             session = params["threadId"]
             bind = bindings[session]
@@ -1231,6 +1239,62 @@ def answered(client, index, word, choice):
     return waiting["action"]
 
 
+def managed_servers(root, env):
+    (root / "claude-account").write_text("claude@example.org")
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        claude_ready(client)
+        onboard(client)
+        configure(client, 0, "AskMe")
+        client.command("mcp", "save", index=0, id=0, role="Demo", command="relative")
+        client.wait("bad command", lambda w: w.get("server_notice"))
+        args = ["two words", 'a"b', "$(echo test)"]
+        client.command("mcp", "save", index=0, id=0, role="Demo", command="/bin/echo", arguments="\n".join(args))
+        server = client.wait("saved", lambda w: w.get("servers"))["servers"][0]
+        key = server["key"]
+        assert key.startswith("ext_") and server["args"] == args and not server["enabled"]
+        client.command("mcp", "enable", token=key, index=0, id=0)
+        client.wait("stale revision", lambda w: "changed" in w["server_notice"])
+        client.command("mcp", "enable", token=key, index=0, id=1)
+        client.wait("enabled", lambda w: w["server_revision"] == 2)
+        client.command("mcp", "test", token=key, index=0, id=2)
+        client.wait("Codex server test", lambda w: "Connected · echo" in w["server_notice"])
+        assert not turn_inputs(root)
+        session = reply(client, "first")["session"]
+        config = {"command": "/bin/echo", "args": args}
+        bind = next(r["params"] for r in requests(root) if r.get("method") == "thread/start" and not r["params"].get("ephemeral"))
+        assert bind["config"] == {"mcp_servers." + key: config} and bind["dynamicTools"]
+        (root / "mcp-down").touch()
+        client.command("send", "must stay local")
+        client.thread(0, "unavailable server", lambda t: not t["busy"] and "MCP" in t["status"])
+        assert len(turn_inputs(root)) == 1
+        (root / "mcp-down").unlink()
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        claude_ready(client)
+        assert client.last["threads"][0]["retry_pending"]
+        client.command("fresh")
+        client.thread(0, "retry held prompt", lambda t: not t["busy"] and t["state"] == "completed")
+        assert "must stay local" in turn_inputs(root)[-1]
+    with Service(root, env) as service, service.connect() as client:
+        connected(client)
+        claude_ready(client)
+        assert reply(client, "again")["session"] != session
+        assert next(r["params"] for r in requests(root) if r.get("method") == "thread/resume")["config"] == bind["config"]
+        use_claude(client, 0, "AskMe")
+        acknowledge_fresh(client, 0, client.last["threads"][0])
+        reply(client, "hello")
+        client.command("mcp", "test", token=key, index=0, id=2)
+        client.wait("Claude server test", lambda w: "Claude · Connected · echo" in w["server_notice"])
+        init = next(r for r in claude_log(root) if r.get("request", {}).get("mcpServers"))
+        assert init["request"]["mcpServers"] == {key: dict(config, type="stdio")}
+        assert init["flags"][init["flags"].index("--allowedTools") + 1] == "mcp__bloody"
+        client.command("mcp", "disable", token=key, index=0, id=2)
+        client.thread(0, "fresh after removal", lambda t: t["fresh_required"] and not t["session"])
+        client.command("mcp", "remove", token=key, index=0, id=3)
+        assert not client.wait("deleted", lambda w: w["server_revision"] == 4).get("servers")
+
+
 def claude_turns(root, env):
     (root / "claude-account").write_text("claude@example.org")
     with Service(root, env) as service:
@@ -1685,7 +1749,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "app-server" and os.environ.get("BLOODY_FAKE_CODEX"):
         provider(Path(os.environ["BLOODY_FAKE_CODEX"]))
     else:
-        exercises = (isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, unsent_drafts, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, new_bot_preferences, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
+        exercises = (managed_servers, isolation, bot_threads, conclusions, report_recovery, stopped_report, unfinished_report, ended_work, unsent_drafts, late_requests, streamed_text, delegation, delegated_stop, version_one, notifications, schedules, clock_and_sleep, portraits, new_bot_preferences, tool_views, usage, claude_turns, claude_team, claude_troubles, claude_only, permissions, reconnect, denied_binding, legacy_migration, invalid_migration)
 
         def attempt(exercise):
             with tempfile.TemporaryDirectory(prefix="bloody-") as folder:

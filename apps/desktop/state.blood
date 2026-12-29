@@ -31,10 +31,10 @@ fn Area.slot(a: Area) -> u64 {
 enum Field { Composer(u64), Name, About, Memory }
 
 @derive(Copy, Eq)
-enum Ask { Forget(u64), StopSchedule(u64), Reconnect, FullAccess, StopAndChange, Change, Fresh(u64) }
+enum Ask { EnableServer, DisableServer, RemoveServer, TestServer, Forget(u64), StopSchedule(u64), Reconnect, FullAccess, StopAndChange, Change, Fresh(u64) }
 
 @derive(Eq)
-enum Sheet { NewBot, Settings, Model, Portrait, Memory, Remember, Schedules, Schedule(u64), Usage, Files(Vec<str>), Confirm(Ask) }
+enum Sheet { Servers, Server(u64), EditServer, NewBot, Settings, Model, Portrait, Memory, Remember, Schedules, Schedule(u64), Usage, Files(Vec<str>), Confirm(Ask) }
 
 @derive(Copy)
 enum Touch { Hover { x: f32, y: f32 }, Grab { x: f32, y: f32 }, Pull { x: f32, y: f32 }, Release, Leave }
@@ -96,6 +96,10 @@ enum Msg {
 
 @derive(std.Json)
 struct Request {
+    @std.Json(omit_empty)
+    command: str = ""
+    @std.Json(omit_empty)
+    arguments: str = ""
     op: str
     index: u64
     text: str = ""
@@ -184,6 +188,8 @@ struct Chat {
 }
 
 struct Form {
+    server_key: str = ""
+    server_revision: u64 = 0
     name: Edit = Edit { limit: 48 }
     about: Edit = Edit {}
     memory: Edit = Edit { limit: 2000 }
@@ -542,6 +548,7 @@ fn State.can_agree(s: State) -> bool {
     match s.sheets[s.sheets.len() - 1] {
         .NewBot => !s.form.name.text.trim().is_empty()
         .Settings => s.execution_changed() || s.form.face != s.face_of(s.selected)
+        .EditServer => !s.form.name.text.trim().is_empty() && s.form.about.text.starts_with("/") && !s.form.about.text.contains("\n")
         .Remember => !s.form.memory.text.trim().is_empty()
         _ => true
     }

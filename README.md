@@ -20,6 +20,7 @@ Then open **Bloody** from the application menu. Opening it again brings the open
 6. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. A desktop notification tells you when a bot finishes, fails or needs a decision, and opens the right conversation. [Notifications](docs/specs/05-notifications.md) One desktop connection is active at a time.
 7. Click a file card to preview what a bot wrote. The terminal icon in the header shows the commands the bot ran, their output and what was approved. [Views](docs/specs/09-views.md)
 8. Choose light, dark or your system’s setting under **Appearance** in the sidebar.
+9. Open a bot’s **Settings → MCP servers** to add, test and enable local stdio tools. Commands and arguments are stored in plain text. [MCP servers](docs/specs/10-mcp-servers.md)
 
 ## Build and verify
 

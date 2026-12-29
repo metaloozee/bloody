@@ -17,11 +17,11 @@ priv fn tools(main: bool) -> str {
     "[$out]"
 }
 
-pub fn bind(t: bots.Thread, instructions: str, id: u64) -> str {
+pub fn bind(t: bots.Thread, instructions: str, id: u64, config: str) -> str {
     let method = if t.session.is_empty() { "thread/start" } else { "thread/resume" }
     let session = if t.session.is_empty() { "" } else { ",\"threadId\":${std.json.encode(t.session)},\"excludeTurns\":true" }
     let dynamic = if t.session.is_empty() { ",\"dynamicTools\":${tools(t.parent == 0)}" } else { "" }
-    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session$dynamic}"
+    let params = "{\"model\":${std.json.encode(t.model)},\"modelProvider\":\"openai\",\"serviceTier\":\"default\",\"sandbox\":\"read-only\",\"approvalPolicy\":${std.json.encode(policy(t.permission))},\"approvalsReviewer\":${std.json.encode(reviewer(t.permission))},\"developerInstructions\":${std.json.encode(instructions)}$session$dynamic$config}"
     request(id,method,params)
 }
 

@@ -76,6 +76,24 @@ static int64_t clock_offset(void) {
   return strtoll(text, NULL, 10);
 }
 
+int32_t host_executable(const char *path, size_t n) {
+  if (!n || path[0] != '/' || memchr(path, 0, n))
+    return 0;
+  char *name = g_strndup(path, n);
+  int ok = g_file_test(name, G_FILE_TEST_IS_REGULAR) && access(name, X_OK) == 0;
+  g_free(name);
+  return ok;
+}
+
+void host_server_key(char *data, size_t n) {
+  char *uuid = g_uuid_string_random();
+  size_t j = 0;
+  for (size_t i = 0; uuid[i] && j < n; i++)
+    if (uuid[i] != '-')
+      data[j++] = uuid[i];
+  g_free(uuid);
+}
+
 uint64_t host_now(void) { return time(NULL) + clock_offset(); }
 
 uint64_t host_due(uint64_t after, uint64_t minute, uint64_t days) {

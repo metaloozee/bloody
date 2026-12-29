@@ -1,0 +1,121 @@
+namespace daemon
+
+/// A single, disposable provider session, independent of conversation history.
+priv const test_channel: u64 = 1000000001
+
+@derive(std.Default)
+priv struct ServerTest {
+    key: str = ""
+    label: str = ""
+    provider: bots.Provider = .Codex
+    session: str = ""
+    request: u64 = 0
+    deadline: u64 = 0
+    retry: u64 = 0
+}
+
+priv fn test_server(mut w: bots.Workspace, mut runtime: Runtime, i: u64, at: u64) -> str {
+    let bot = w.threads[i]
+    if !bots.available(w,bot) { return "" }
+    let server = w.servers[at]
+    let id = request_id(mut runtime)
+    let label = "${server.name} · ${bots.provider_name(bot.provider)}"
+    runtime.probe = ServerTest { key: server.key.clone(), provider: bot.provider, label: label.clone(), deadline: runtime.now + 15, request: id }
+    w.server_notice = "$label · Connecting…"
+    let config = bots.mcp_config(w,[server.key.clone()],bot.provider)
+    if bot.provider == .Claude {
+        order(mut runtime,test_channel,"start","${claude.check()}\n--await-initialize")
+        send(mut runtime,test_channel,claude.initialize("",config))
+        return ""
+    }
+    let model = std.json.encode(bot.model)
+    codex.request(id,"thread/start","{\"ephemeral\":true,\"model\":$model,\"sandbox\":\"read-only\",\"approvalPolicy\":\"never\",\"approvalsReviewer\":\"user\"$config}")
+}
+
+priv fn unsubscribe(mut runtime: Runtime, session: str) -> str {
+    if session.is_empty() { return "" }
+    codex.request(request_id(mut runtime),"thread/unsubscribe","{\"threadId\":${std.json.encode(session)}}")
+}
+
+priv fn end_test(mut w: bots.Workspace, mut runtime: Runtime, result: str) -> str {
+    let probe = std.mem.take(mut runtime.probe)
+    w.server_notice = "${probe.label} · $result"
+    if probe.provider == .Claude {
+        order(mut runtime,test_channel,"kill","")
+        return ""
+    }
+    unsubscribe(mut runtime,probe.session)
+}
+
+priv fn inspect_test(mut runtime: Runtime, cursor: str) -> str {
+    let id = request_id(mut runtime)
+    runtime.probe.request = id
+    runtime.probe.retry = 0
+    if runtime.probe.provider == .Claude {
+        send(mut runtime,test_channel,claude.request("test-$id","{\"subtype\":\"mcp_status\"}"))
+        return ""
+    }
+    status_request(id,runtime.probe.session,cursor)
+}
+
+priv fn test_result(mut w: bots.Workspace, mut runtime: Runtime, result: std.json.Cursor) -> str {
+    let codex = runtime.probe.provider == .Codex
+    if runtime.probe.session.is_empty() {
+        if codex {
+            let thread = result.field("thread") ?? std.json.Cursor.new("{}")
+            let session = val(thread,"id")
+            if session.is_empty() || w.threads.any({ t => t.session == session }) {
+                return end_test(mut w,mut runtime,"Couldn’t open a test session.")
+            }
+            runtime.probe.session = move session
+        } else {
+            if !(result.bool_or("mcp_servers_applied",false) ?? false) {
+                return end_test(mut w,mut runtime,"Update Claude Code to test servers.")
+            }
+            runtime.probe.session = "claude"
+        }
+        return inspect_test(mut runtime,"")
+    }
+    let data = result.field(if codex { "data" } else { "mcpServers" }) ?? std.json.Cursor.new("[]")
+    while (data.next_elem() ?? .None) is .Some(row) {
+        if val(row,"name") != runtime.probe.key { continue }
+        let state = val(row,if codex { "runtimeStatus" } else { "status" })
+        if state == "starting" || state == "pending" {
+            runtime.probe.retry = runtime.now + 1
+            return ""
+        }
+        if state != "connected" { return end_test(mut w,mut runtime,"Unavailable. Check the command and arguments.") }
+        let tools = row.field("tools") ?? std.json.Cursor.new("[]")
+        let names = ""
+        if codex {
+            while (tools.next_field() ?? .None) is .Some(entry) { add_tool_name(mut names,entry.value) }
+        } else {
+            while (tools.next_elem() ?? .None) is .Some(entry) { add_tool_name(mut names,entry) }
+        }
+        if names.is_empty() { names = "No tools reported" }
+        return end_test(mut w,mut runtime,"Connected · $names")
+    }
+    let cursor = val(result,"nextCursor")
+    if codex && !cursor.is_empty() { return inspect_test(mut runtime,cursor) }
+    end_test(mut w,mut runtime,"Unavailable. Check the server and provider version.")
+}
+
+priv fn add_tool_name(mut names: str, tool: std.json.Cursor) {
+    let name = val(tool,"name")
+    if names.len() >= 256 || name.is_empty() || name.len() > 128 || name.contains("\n") { return }
+    if !names.is_empty() { names.push(", ") }
+    names.push(name)
+}
+
+priv fn test_event(mut w: bots.Workspace, mut runtime: Runtime, line: str, ended: bool) {
+    if runtime.probe.key.is_empty() || runtime.probe.provider != .Claude { return }
+    if ended {
+        let _ = end_test(mut w,mut runtime,"Claude Code exited before discovery.")
+        return
+    }
+    let response = std.json.Cursor.new(line).field("response") ?? { return }
+    let expected = if runtime.probe.session.is_empty() { "initialize" } else { "test-${runtime.probe.request}" }
+    if val(response,"request_id") == expected {
+        let _ = test_result(mut w,mut runtime,response.field("response") ?? std.json.Cursor.new("{}"))
+    }
+}

@@ -1,0 +1,66 @@
+namespace desktop
+
+fn State.server_request(mut s: State, action: str, mut cmds: ui.Cmds<Msg>) {
+    let request = Request { op: "mcp", index: s.selected, text: action.clone(), id: s.form.server_revision, token: s.form.server_key.clone() }
+    if action == "save" {
+        request.role = s.form.name.text.clone()
+        request.command = s.form.about.text.clone()
+        request.arguments = s.form.memory.text.clone()
+        s.dismiss(mut cmds)
+    }
+    s.ask(move request)
+    if s.top() is .Some(.Server(_)) { s.dismiss(mut cmds) }
+}
+
+fn servers(mut v: ui.View<Msg>, s: State, width: f32) {
+    let bot = s.w.threads[s.selected]
+    heading(mut v, s, "MCP servers", width)
+    words(mut v, s, "scope", "Choose which local servers ${bot.name} can use. Servers in your CLI settings are managed separately.", width, s.colors.muted)
+    if !s.w.server_notice.is_empty() { words(mut v, s, "error", s.w.server_notice, width, s.colors.ink) }
+    if !s.w.servers.is_empty() {
+        let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(300.0))
+        for i in 0..s.w.servers.len() {
+            let server = s.w.servers[i]
+            let enabled = server.enabled.contains(s.selected)
+            option(mut v, s, "server", i, server.name, if enabled { "Enabled" } else { "Disabled" }, width, enabled, true, .Show(.Server(i)))
+        }
+        close_area(mut v, s, .Upper, move g)
+    }
+    actions(mut v, s, false, "Done", { mut v => button(mut v, s, "add", "Add server", .Raised, s.w.servers.len() < 32, .Show(.EditServer)) })
+}
+
+fn server_detail(mut v: ui.View<Msg>, s: State, at: u64, width: f32) {
+    if at >= s.w.servers.len() || s.w.servers[at].key != s.form.server_key {
+        actions(mut v, s, false, "Done", { mut _v => () })
+        return
+    }
+    let server = s.w.servers[at]
+    let bot = s.w.threads[s.selected]
+    let enabled = server.enabled.contains(s.selected)
+    heading(mut v, s, server.name, width)
+    let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(200.0))
+    words(mut v, s, "command", "${server.command}\n${std.json.encode(server.args)}", width, s.colors.ink)
+    close_area(mut v, s, .Upper, move g)
+    let names = ""
+    for i in server.enabled {
+        if !names.is_empty() { names.push(", ") }
+        names.push(s.w.threads[i].name)
+    }
+    if names.is_empty() {
+        option(mut v, s, "edit", 0, "Edit server", "", width, false, true, .Show(.EditServer))
+        option(mut v, s, "remove", 0, "Remove server", "", width, false, true, .Show(.Confirm(.RemoveServer)))
+    } else { words(mut v, s, "bots", "Enabled for $names. Disable for all bots to edit or remove.", width, s.colors.muted) }
+    option(mut v, s, "toggle", 0, if enabled { "Disable for ${bot.name}" } else { "Enable for ${bot.name}" }, "", width, false, !bot.pending_settings, .Show(.Confirm(if enabled { .DisableServer } else { .EnableServer })))
+    actions(mut v, s, false, "Done", { mut v =>
+        button(mut v, s, "test", "Test with ${bots.provider_name(bot.provider)}", .Raised, bots.available(s.w,bot), .Show(.Confirm(.TestServer)))
+    })
+}
+
+fn server_form(mut v: ui.View<Msg>, s: State, width: f32) {
+    heading(mut v, s, if s.form.server_key.is_empty() { "Add MCP server" } else { "Edit MCP server" }, width)
+    field(mut v, s, "name", .Name, "Server name", s.box_look(32.0))
+    field(mut v, s, "command", .About, "Absolute path to executable", s.box_look(48.0))
+    field(mut v, s, "arguments", .Memory, "Arguments, one per line", s.box_look(96.0))
+    words(mut v, s, "note", "Saved disabled. Arguments are stored as plain text. Leave out passwords and tokens.", width, s.colors.muted)
+    actions(mut v, s, true, "Save", { mut _v => () })
+}

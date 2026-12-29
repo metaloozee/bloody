@@ -1,6 +1,8 @@
 namespace daemon
 
 priv struct Runtime {
+    probe: ServerTest = ServerTest {}
+    now: u64 = 0
     runs: Vec<Run> = []
     loaded: Map<u64,str> = Map.new()
     sequence: u64 = 0
@@ -20,6 +22,7 @@ priv struct Runtime {
 priv const check_first: str = "Check the last action before trying again."
 
 priv struct Run {
+    discovery: Discovery = Discovery {}
     bind_id: u64 = 0
     start_id: u64 = 0
     stop_id: u64 = 0
@@ -154,7 +157,9 @@ priv fn can_dispatch(w: bots.Workspace, i: u64) -> bool {
 
 priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, cause: bots.Cause) -> str {
     // A session can't gain tools, so replace one that lacks them. The new one gets the recent messages.
-    if w.threads[i].tools < bots.tool_version { w.threads[i].session = "" }
+    let keys = bots.mcp_servers(w,i)
+    if w.threads[i].tools < bots.tool_version || w.threads[i].bound_servers != keys { w.threads[i].session = "" }
+    w.threads[i].bound_servers = move keys
     runtime.runs[i] = Run { cause: cause, fresh: w.threads[i].session.is_empty() }
     if bots.on_task(w.threads[i]) || w.threads[i].report != .Settled { w.threads[i].report = .Due }
     w.threads[i].busy = true
@@ -163,20 +168,24 @@ priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, cause: bots.C
     w.threads[i].draft = ""
     bots.open_work(mut w.threads[i],bots.work_title(w.threads[i],cause))
     w.threads[i].status = "Preparing ${bots.provider_name(w.threads[i].provider)}…"
+    if !w.threads[i].bound_servers.is_empty() {
+        runtime.runs[i].discovery.active = true
+    }
     if w.threads[i].provider == .Claude {
         begin_claude(mut w,mut runtime,i)
         return ""
     }
     if !w.threads[i].session.is_empty() && (runtime.loaded.lookup(i) ?? "") == w.threads[i].session {
-        return start_turn(mut w,mut runtime,i)
+        return verify_servers(mut w,mut runtime,i)
     }
     let id = request_id(mut runtime)
     runtime.runs[i].bind_id = id
-    codex.bind(w.threads[i],bots.brief(w,i),id)
+    codex.bind(w.threads[i],bots.brief(w,i),id,bots.mcp_config(w,w.threads[i].bound_servers,.Codex))
 }
 
 /// The message a turn sends, now that its session is open.
 priv fn start_message(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
+    runtime.runs[i].discovery = Discovery {}
     runtime.runs[i].bind_id = 0
     w.threads[i].status = "Working…"
     w.threads[i].reporting = w.threads[i].wake
@@ -422,7 +431,7 @@ priv fn apply_settings(mut w: bots.Workspace) {
             if bots.owner_of(w,j) == i {
                 w.threads[j].provider = provider
                 w.threads[j].model = model.clone()
-            } else if w.threads[j].permission == access { continue }
+            } else if w.threads[j].permission == access && w.threads[j].bound_servers == bots.mcp_servers(w,j) { continue }
             w.threads[j].permission = access
             if !w.threads[j].session.is_empty() {
                 w.threads[j].session = ""
@@ -472,6 +481,10 @@ priv fn settings(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.jso
     w.threads[i].pending_provider = provider
     w.threads[i].pending_model = model.clone()
     w.threads[i].pending_permission = permission
+    change_settings(mut w,mut runtime,i)
+}
+
+priv fn change_settings(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
     w.threads[i].pending_settings = true
     let rpc = ""
     for j in 0..w.threads.len() {

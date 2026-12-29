@@ -122,8 +122,19 @@ models = [
 ]
 who = {"email": account, "subscriptionType": "max", "tokenSource": "claude.ai"} if "@" in account else (
     {"tokenSource": "none", "apiKeySource": account or "none"})
+servers = hello["request"].get("mcpServers", {})
 emit(type="control_response", response={"subtype": "success", "request_id": hello["request_id"],
-                                        "response": {"models": models, "account": who}})
+                                        "response": {"models": models, "account": who, "mcp_servers_applied": bool(servers)}})
+if servers:
+    assert "--await-initialize" in flags
+    for status in ("pending", "connected"):
+        check = receive()
+        assert check["request"]["subtype"] == "mcp_status"
+        rows = [dict(name=name, status=status, tools=[dict(name="echo")]) for name in servers]
+        emit(type="control_response", response={"subtype": "success", "request_id": check["request_id"],
+                                                "response": {"mcpServers": rows}})
+    if "--permission-mode" not in flags:
+        receive()
 if "--permission-mode" not in flags:
     asked = receive()
     assert asked["request"]["subtype"] == "get_usage"

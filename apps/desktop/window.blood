@@ -174,6 +174,11 @@ fn fields_shown(s: State) -> Vec<(Field, f32, FieldLook)> {
         all.push((.Name, card - 76.0, s.box_look(32.0)))
         all.push((.About, card, s.box_look(80.0)))
     }
+    if s.top() is .Some(.EditServer) {
+        all.push((.Name, card, s.box_look(32.0)))
+        all.push((.About, card, s.box_look(48.0)))
+        all.push((.Memory, card, s.box_look(96.0)))
+    }
     if s.top() is .Some(.Remember) { all.push((.Memory, card, s.box_look(104.0))) }
     all
 }

@@ -25,7 +25,7 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 fn State.dark(s: State) -> bool { s.scheme == .Dark || (s.scheme == .System && s.desktop_dark) }
 
 fn State.in_field(s: State) -> bool {
-    s.focus == entry_id(false) || s.focus == entry_id(true) || s.sheets.contains(.NewBot) || s.sheets.contains(.Remember)
+    s.focus == entry_id(false) || s.focus == entry_id(true) || s.sheets.contains(.NewBot) || s.sheets.contains(.Remember) || s.sheets.contains(.EditServer)
 }
 
 fn State.follow_desktop(mut s: State) needs { std.sys.Fs } {
