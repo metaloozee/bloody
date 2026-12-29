@@ -21,7 +21,10 @@ fn forward_codex(root: str, binary: str, with_tools: bool, given: Vec<str>) -> u
     let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
     let codex = std.sys.spawn_io(command, options) ?? { return 1 }
     let unread = std.bytes.Bytes.new()
-    while (codex.read_stdout_some(mut unread) ?? 0u64) > 0 {
+    let open = true
+    while open {
+        open = (codex.read_stdout_some(mut unread) ?? 0u64) > 0
+        if !open && unread.len() > 0 { unread.push_str("\n") }
         while next_line(mut unread) is .Some(line) {
             let message = parse(line)
             let acted = acts(message, with_tools)
