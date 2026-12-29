@@ -16,11 +16,14 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | 640–1180 px | Opening a side thread hides the sidebar. The toggle brings it back. |
 | Under 640 px | One region shows at a time. Closing a side thread returns to its parent. |
 
+Beside a conversation, the sidebar is halfway between `ground` and `surface`, with a 1 px `surface` line at its edge. The same line separates the right pane. When the sidebar fills the window it has neither.
+
 ## Window
 
-- **Frame.** There is no separate title bar. Every header moves the window when dragged, maximizes it on a double click and opens the window menu on a right click. The window buttons sit in the header at the window’s edge, on the side and in the order the desktop sets.
+- **Frame.** There is no separate title bar. Every header moves the window when dragged, maximizes it on a double click and opens the window menu on a right click. A press on a button in the header belongs to that button alone. Minimize, Maximize and Close sit in the header at the window’s edge, on the side and in the order the desktop sets. Minimize and Maximize join Close when the desktop leaves them out.
+- **Maximizing and restoring.** The window keeps its old picture until the new size is laid out, then shows it complete in one frame. If the desktop doesn’t change the size within 100 ms, drawing goes on as before.
 - **Opening.** The window appears once the workspace is loaded, usually within half a second, at its last size. After 1.5 seconds it opens anyway and says what it is waiting for. A second launch raises the open window.
-- **Appearance.** A menu above its row offers Light, Dark and System. It opens and closes without animation. System follows the desktop’s color scheme while the window is open. Desktops that don’t report one use their GTK theme.
+- **Appearance.** A menu above its row offers Light, Dark and System. System follows the desktop’s color scheme while the window is open. Desktops that don’t report one use their GTK theme.
 - **Preferences.** Appearance and size are in `$XDG_CONFIG_HOME/bloody/window.ini`. They belong to the computer, not to the workspace.
 
 ## Scale
@@ -47,19 +50,21 @@ Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, grad
 Draw a fill or an outline only around a message or something the user can act on. Say state in words, once. Use an icon only in the places listed under **Icons**.
 
 - **Message.** A bubble. The user’s are `accent`, at the right. A bot’s are `surface`, at the left.
-- **Button.** The main action is filled. The others are words alone, with a fill on hover and the ring on focus.
+- **Button.** The main action is filled. The others are words alone, with a fill on hover, a stronger one while pressed and the ring on focus.
 - **Thread card.** An outlined button with the title and one line of state: what the bot is doing, a pending approval, a problem, who it waits for or the latest reply. Work for another bot shows that bot’s portrait. An unread count appears when the thread has news. The open thread’s card has an `ink` outline.
 - **File card.** One for each turn that changed files, above the reply. It shows the file’s name, or the number of files and their names. Several files open a sheet to choose from.
 - **Schedule card.** Shows when it runs, or that it is running, paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
 - **Portrait.** Bloody defaults to Imp. Each bot gets one of twelve sculpted Imps, shown at 32 px in conversations and the sidebar and 48 px in sheets. Hovering or pressing a portrait triggers its reaction. Dragging turns and stretches it without activating its button. It springs back on release. These effects follow GTK’s animation setting. The portrait button in **New bot** or in the bot’s settings opens all twelve. The choice applies everywhere the bot appears and doesn’t interrupt its work.
 - **Exchange between bots.** The first message of each run has the speaker’s portrait. Cards line up with the words of the bot that asked.
 - **Activity.** A terminal icon in the header, beside the bot’s settings, once a bot has run something or been given a decision. It opens what the bot ran and what was decided.
-- **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. It opens and closes without animation. Escape or a click outside cancels.
+- **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. Escape or a click outside cancels.
 - **New bot.** Asks for a portrait, a name, instructions, permissions and a model. Permissions start at **Approve for me** and the model at the open bot’s. **Full access** is confirmed before the bot is created.
+- **Request for approval.** Requests that wait together appear one after another in the same place. One accepts an answer half a second after it appears, so a double click on the last can’t approve it unread.
 - **Usage.** Has a section for each installed provider, with one line for each limit it reports, plus any credit balance.
 - **Icons.** Three places have them. In a header or the composer, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. Rows, sheets and buttons with a name have none, and nothing has an arrow to say it opens. Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`.
 - **Ended work.** A turn that ends without a reply leaves one line in `muted` text at the left of the column, without a bubble, after the request it belongs to. Its text can be selected. It gives the outcome, then the reason. A partial reply keeps its bubble above the line. The same reason isn’t repeated below the conversation. A failed or interrupted turn counts as unread once, partial reply included. A stopped one doesn’t. [ADR 0005](../adr/0005-ended-work-leaves-a-line.md)
 - **Unsent drafts.** Text left in a composer is there again when the conversation or the window is next opened, with the caret at its end. Each conversation has its own, side threads included. Sending or deleting the text clears it. Nothing else marks a conversation that has a draft.
+
 | The turn | Its line |
 | --- | --- |
 | Failed | “Failed. Codex finished without a confirmed reply. Review activity before trying again.” |
@@ -69,6 +74,32 @@ Draw a fill or an outline only around a message or something the user can act on
 | Was stopped by the user after an action had started | “Stopped. Check the last action before trying again.” |
 | Ran a schedule | The schedule’s title comes first: “Morning review failed.” |
 
+## Pointer
+
+| Over | Cursor |
+| --- | --- |
+| A button, card, radio button, check box or menu row that can be used | Hand |
+| A text field, all the way to its edges, or a message whose text can be selected | Text |
+| Anything else, controls that can’t be used now included | Arrow |
+
+## Motion
+
+Motion shows where something came from or went. It never delays input: a control works from its first frame, and what is closing can’t be clicked. A change that arrives midway continues from where things are. Only position and opacity move, so no frame needs a new layout.
+
+| Change | Motion |
+| --- | --- |
+| A sheet opens or closes | The dimming fades and the card fades with an 8 px rise, 200 ms. Closing reverses it in 150 ms. A sheet that opens another swaps with it at once over the same dimming. |
+| The sidebar or right pane opens or closes | It fades in from its own side over 24 px and the conversation glides to its new place, 200 ms. A closing sidebar fades back out in 150 ms. A closing right pane goes at once. |
+| A message arrives | It fades in while the list above is carried up, 200 ms. |
+| Work state, a request for approval or a recovery button appears | It fades in, 200 ms. A request also rises 8 px. |
+| The theme changes | The old and new window crossfade, 200 ms. |
+| The Appearance menu opens | It fades in, 150 ms. |
+| A wheel notch | The view glides to its new place, 150 ms. Touchpads scroll directly. |
+| Hover and press | The fill changes in 160 ms, or 100 ms for a press. An icon shrinks to 90% while pressed. |
+
+- **Curve.** Movement uses `cubic-bezier(0.23, 1, 0.32, 1)`. Hover uses `ease`.
+- **None.** Switching bots, sheets, panes and menus opened or closed from the keyboard, minimizing and maximizing, changing words and counts, and the rows inside a sheet.
+- **Reduced motion.** With the desktop’s animations off, every change is immediate.
 
 ## Keyboard
 

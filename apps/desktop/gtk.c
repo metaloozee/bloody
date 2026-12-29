@@ -3,9 +3,11 @@
 #include "imp.h"
 #include <errno.h>
 #include <dlfcn.h>
+#include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <json-c/json.h>
+#include <math.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -21,15 +23,16 @@ typedef struct {
   gboolean follows, seen;
 } Conversation;
 typedef struct {
-  Widget *box, *title, *list, *scroll, *entry, *entry_scroll, *placeholder,
+  Widget *box, *body, *title, *list, *scroll, *entry, *entry_scroll, *placeholder,
       *send, *status_row, *status, *activity, *approval, *action, *dock, *recover,
       *choose, *share, *leave, *latest;
   GPtrArray *bubbles;
   Conversation *chat;
   guint index, rendered, align_id, back, author, bot;
   enum { CLEAR, CHOOSE_MODEL, RECONNECT_PROVIDER } way;
-  int width;
-  gboolean mine, spoke, busy, enabled, stopping, retry, adjusting, answered, worked;
+  int width, left, column, list_height, dock_height;
+  gboolean gliding, mine, spoke, busy, enabled, stopping, retry, adjusting, answered, worked;
+  gint64 asked_at;
   char *token, *provider;
 } Panel;
 typedef struct {
@@ -38,7 +41,7 @@ typedef struct {
   guint look;
 } Row;
 typedef struct {
-  Widget *layer, *card, *body, *actions, *cancel, *ok;
+  Widget *layer, *holder, *card, *body, *actions, *cancel, *ok;
   GMainLoop *loop;
   int response;
 } Sheet;
@@ -61,7 +64,7 @@ typedef struct {
 } Schedule;
 
 static Panel panels[2], *current;
-static Widget *window, *stage, *sidebar, *show_sidebar, *views, *bots,
+static Widget *window, *stage, *sidebar, *roster, *show_sidebar, *views, *bots,
     *service_notice;
 static guint selected, side, rendered_selected, bot_count,
     memory_count, memory_reserved;
@@ -95,6 +98,273 @@ static int fd;
 static const int NARROW = 640, COLUMN = 720, MEMORY_BYTES = 2000;
 static GString *incoming;
 
+typedef struct {
+  double x, y, alpha;
+} Pose;
+typedef struct {
+  Widget *widget;
+  Pose from, at, to;
+  gint64 started;
+  guint tick;
+  int length;
+  void (*done)(Widget *);
+} Motion;
+static const Pose AT_REST = {0, 0, 1};
+enum { ENTER_MS = 200, EXIT_MS = 150, WHEEL_MS = 150, SHEET_RISE = 8, PANE_TRAVEL = 24, LONGEST_RISE = 160, LONGEST_SLIDE = 120, LONGEST_HOLD_MS = 100 };
+static gboolean pointer_led;
+static gboolean desktop_animates(void) {
+  gboolean on;
+  g_object_get(gtk_settings_get_default(), "gtk-enable-animations", &on, NULL);
+  return on;
+}
+static gboolean lively(void) {
+  return pointer_led && desktop_animates();
+}
+static double bezier(double s, double first, double second) {
+  return 3 * (1 - s) * (1 - s) * s * first + 3 * (1 - s) * s * s * second + s * s * s;
+}
+static double ease_out(double progress) {
+  double low = 0, high = 1, s = progress;
+  for (int i = 0; i < 16; i++) {
+    if (bezier(s, 0.23, 0.32) < progress)
+      low = s;
+    else
+      high = s;
+    s = (low + high) / 2;
+  }
+  return bezier(s, 1, 1);
+}
+static double progress_at(gint64 *started, GdkFrameClock *clock, int length) {
+  gint64 now = gdk_frame_clock_get_frame_time(clock);
+  if (!*started)
+    *started = now;
+  return CLAMP((now - *started) / (length * 1000.0), 0, 1);
+}
+static gboolean draw_posed(Widget *w, cairo_t *cr, Motion *m) {
+  int scale = gtk_widget_get_scale_factor(w);
+  if (m->at.alpha == 1 && !m->at.x && !m->at.y)
+    return FALSE;
+  cairo_push_group(cr);
+  cairo_translate(cr, round(m->at.x * scale) / scale, round(m->at.y * scale) / scale);
+  GTK_WIDGET_GET_CLASS(w)->draw(w, cr);
+  cairo_pop_group_to_source(cr);
+  cairo_paint_with_alpha(cr, m->at.alpha);
+  return TRUE;
+}
+static Motion *motion(Widget *w) {
+  Motion *m = g_object_get_data(G_OBJECT(w), "motion");
+  if (!m) {
+    m = g_new0(Motion, 1);
+    m->widget = w;
+    m->at = m->to = AT_REST;
+    g_object_set_data_full(G_OBJECT(w), "motion", m, g_free);
+    g_signal_connect(w, "draw", G_CALLBACK(draw_posed), m);
+  }
+  return m;
+}
+static void arrive(Motion *m) {
+  m->at = m->to;
+  m->tick = 0;
+  gtk_widget_queue_draw(m->widget);
+  if (m->done)
+    m->done(m->widget);
+}
+static gboolean advance(Widget *w, GdkFrameClock *clock, gpointer data) {
+  Motion *m = data;
+  double t = progress_at(&m->started, clock, m->length);
+  if (t >= 1) {
+    arrive(m);
+    return G_SOURCE_REMOVE;
+  }
+  double e = ease_out(t);
+  m->at.x = m->from.x + (m->to.x - m->from.x) * e;
+  m->at.y = m->from.y + (m->to.y - m->from.y) * e;
+  m->at.alpha = m->from.alpha + (m->to.alpha - m->from.alpha) * e;
+  gtk_widget_queue_draw(w);
+  return G_SOURCE_CONTINUE;
+}
+static void move_to(Widget *w, Pose to, int length) {
+  Motion *m = motion(w);
+  m->from = m->at;
+  m->to = to;
+  m->started = 0;
+  m->length = length;
+  if (length && gtk_widget_get_mapped(window)) {
+    if (!m->tick)
+      m->tick = gtk_widget_add_tick_callback(w, advance, m, NULL);
+    gtk_widget_queue_draw(w);
+    return;
+  }
+  if (m->tick)
+    gtk_widget_remove_tick_callback(w, m->tick);
+  arrive(m);
+}
+static void enter_from(Widget *w, Pose start, int length) {
+  if (length)
+    motion(w)->at = start;
+  move_to(w, AT_REST, length);
+}
+static gboolean destroy_later(gpointer w) {
+  gtk_widget_destroy(w);
+  return G_SOURCE_REMOVE;
+}
+static void ghost_gone(Widget *w) {
+  gtk_widget_hide(w);
+  g_idle_add(destroy_later, w);
+}
+static Widget *last_ghost;
+static void finish_layout(void) {
+  gtk_container_check_resize(GTK_CONTAINER(window));
+}
+static void leave_ghost(Widget *w, double alpha, double x, double y, int length, gboolean filled) {
+  if (length)
+    finish_layout();
+  int left, top, width = gtk_widget_get_allocated_width(w), height = gtk_widget_get_allocated_height(w);
+  if (!length || !gtk_widget_get_mapped(w) || !gtk_widget_translate_coordinates(w, stage, 0, 0, &left, &top))
+    return;
+  int before = MIN(left, PANE_TRAVEL), above = MIN(top, PANE_TRAVEL);
+  int after = CLAMP(gtk_widget_get_allocated_width(stage) - left - width, 0, PANE_TRAVEL);
+  int below = CLAMP(gtk_widget_get_allocated_height(stage) - top - height, 0, PANE_TRAVEL);
+  int scale = gtk_widget_get_scale_factor(w);
+  cairo_surface_t *surface = gdk_window_create_similar_image_surface(
+      gtk_widget_get_window(window), CAIRO_FORMAT_ARGB32, (before + width + after) * scale,
+      (above + height + below) * scale, scale);
+  cairo_t *cr = cairo_create(surface);
+  cairo_translate(cr, before, above);
+  if (filled)
+    gtk_render_background(gtk_widget_get_style_context(window), cr, 0, 0, width, height);
+  gtk_widget_draw(w, cr);
+  cairo_destroy(cr);
+  Widget *ghost = gtk_image_new_from_surface(surface);
+  cairo_surface_destroy(surface);
+  gtk_widget_set_halign(ghost, GTK_ALIGN_START);
+  gtk_widget_set_valign(ghost, GTK_ALIGN_START);
+  gtk_widget_set_margin_start(ghost, left - before);
+  gtk_widget_set_margin_top(ghost, top - above);
+  gtk_overlay_add_overlay(GTK_OVERLAY(stage), ghost);
+  gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(stage), ghost, TRUE);
+  gtk_widget_show(ghost);
+  motion(ghost)->at.alpha = alpha;
+  motion(ghost)->done = ghost_gone;
+  move_to(ghost, (Pose){x, y, 0}, length);
+  g_set_weak_pointer(&last_ghost, ghost);
+}
+typedef struct {
+  GtkBin parent;
+} Column;
+typedef struct {
+  GtkBinClass parent;
+} ColumnClass;
+G_DEFINE_TYPE(Column, column, GTK_TYPE_BIN)
+enum { COLUMN_MARGIN = 16 };
+static int column_width(int room) {
+  return MAX(1, MIN(COLUMN, room - 2 * COLUMN_MARGIN));
+}
+static GtkSizeRequestMode column_mode(Widget *w) {
+  return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
+}
+static void column_request_width(Widget *w, int *least, int *natural) {
+  gtk_widget_get_preferred_width(gtk_bin_get_child(GTK_BIN(w)), least, natural);
+  *least += 2 * COLUMN_MARGIN;
+  *natural += 2 * COLUMN_MARGIN;
+}
+static void column_request_height(Widget *w, int width, int *least, int *natural) {
+  gtk_widget_get_preferred_height_for_width(gtk_bin_get_child(GTK_BIN(w)), column_width(width), least, natural);
+}
+static void column_allocate(Widget *w, GtkAllocation *room) {
+  int width = column_width(room->width);
+  GtkAllocation inside = {room->x + MAX(COLUMN_MARGIN, (room->width - width) / 2), room->y, width, room->height};
+  gtk_widget_set_allocation(w, room);
+  gtk_widget_size_allocate(gtk_bin_get_child(GTK_BIN(w)), &inside);
+}
+static void column_class_init(ColumnClass *type) {
+  GtkWidgetClass *w = GTK_WIDGET_CLASS(type);
+  w->get_request_mode = column_mode;
+  w->get_preferred_width = column_request_width;
+  w->get_preferred_height_for_width = column_request_height;
+  w->size_allocate = column_allocate;
+}
+static void column_init(Column *column) {
+  gtk_widget_set_has_window(GTK_WIDGET(column), FALSE);
+}
+static Widget *centred(Widget *child) {
+  Widget *w = g_object_new(column_get_type(), NULL);
+  gtk_container_add(GTK_CONTAINER(w), child);
+  return w;
+}
+typedef struct {
+  GtkAdjustment *across;
+  double from, to;
+  gint64 started;
+  guint tick;
+} Glide;
+static gboolean glide_on(Widget *w, GdkFrameClock *clock, gpointer data) {
+  Glide *g = data;
+  double t = progress_at(&g->started, clock, WHEEL_MS);
+  gtk_adjustment_set_value(g->across, g->from + (g->to - g->from) * ease_out(t));
+  if (t < 1)
+    return G_SOURCE_CONTINUE;
+  g->tick = 0;
+  return G_SOURCE_REMOVE;
+}
+static void stop_glide(Widget *scroll) {
+  Glide *g = g_object_get_data(G_OBJECT(scroll), "glide");
+  if (g && g->tick) {
+    gtk_widget_remove_tick_callback(scroll, g->tick);
+    g->tick = 0;
+  }
+}
+static gboolean whole_notches(GdkEventScroll *event, double *notches) {
+  double across;
+  if (gdk_event_get_scroll_deltas((GdkEvent *)event, &across, notches))
+    return *notches != 0 && across == 0 && *notches == round(*notches);
+  *notches = event->direction == GDK_SCROLL_UP ? -1 : 1;
+  return event->direction == GDK_SCROLL_UP || event->direction == GDK_SCROLL_DOWN;
+}
+static gboolean wheel_turned(Widget *scroll, GdkEventScroll *event, Glide *g) {
+  double notches, page = gtk_adjustment_get_page_size(g->across), now = gtk_adjustment_get_value(g->across);
+  if (!whole_notches(event, &notches) || !desktop_animates()) {
+    stop_glide(scroll);
+    return FALSE;
+  }
+  double to = CLAMP((g->tick ? g->to : now) + notches * pow(page, 2.0 / 3.0),
+                    gtk_adjustment_get_lower(g->across), gtk_adjustment_get_upper(g->across) - page);
+  if (to == now && !g->tick)
+    return FALSE;
+  g->from = now;
+  g->to = to;
+  g->started = 0;
+  if (!g->tick)
+    g->tick = gtk_widget_add_tick_callback(scroll, glide_on, g, NULL);
+  return TRUE;
+}
+static void glide_wheel(Widget *scroll) {
+  Glide *g = g_new0(Glide, 1);
+  g->across = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+  g_object_set_data_full(G_OBJECT(scroll), "glide", g, g_free);
+  g_signal_connect(scroll, "scroll-event", G_CALLBACK(wheel_turned), g);
+}
+static void point_at(Widget *w, GdkWindow *surface) {
+  g_autoptr(GdkCursor) hand = gtk_widget_is_sensitive(w)
+      ? gdk_cursor_new_from_name(gtk_widget_get_display(w), "pointer") : NULL;
+  gdk_window_set_cursor(surface, hand);
+}
+static gboolean set_hand(GSignalInvocationHint *hint, guint n, const GValue *values, gpointer unused) {
+  Widget *w = g_value_get_object(values);
+  if (!gtk_widget_get_realized(w))
+    return TRUE;
+  if (GTK_IS_BUTTON(w) && gtk_button_get_event_window(GTK_BUTTON(w)))
+    point_at(w, gtk_button_get_event_window(GTK_BUTTON(w)));
+  else if (GTK_IS_MENU(w))
+    point_at(w, gtk_widget_get_window(w));
+  return TRUE;
+}
+static void show_hand_over_controls(void) {
+  static const char *const moments[] = {"realize", "state-flags-changed"};
+  g_type_class_unref(g_type_class_ref(GTK_TYPE_WIDGET));
+  for (guint i = 0; i < G_N_ELEMENTS(moments); i++)
+    g_signal_add_emission_hook(g_signal_lookup(moments[i], GTK_TYPE_WIDGET), 0, set_hand, NULL, NULL);
+}
 static Widget *box(GtkOrientation direction, int spacing) {
   return gtk_box_new(direction, spacing);
 }
@@ -158,6 +428,7 @@ static Widget *scroller(const char *name) {
   gtk_widget_set_can_focus(w, FALSE);
   g_signal_connect(a, "changed", G_CALLBACK(scroll_stop), w);
   g_signal_connect(w, "key-press-event", G_CALLBACK(scroll_key), NULL);
+  glide_wheel(w);
   return w;
 }
 static Widget *button(const char *text, GCallback cb, void *data) {
@@ -298,42 +569,76 @@ static gboolean submit(const char *op, guint i, const char *text,
     json_object_object_add(o, key, json_object_new_string(value));
   return send_request(o);
 }
-static void set_column(Panel *p, int margin) {
-  Widget *column[] = {p->list, p->dock};
-  for (guint i = 0; i < G_N_ELEMENTS(column); i++) {
-    gtk_widget_set_margin_start(column[i], margin);
-    gtk_widget_set_margin_end(column[i], margin);
-  }
-}
 /* Window buttons sit in whichever header is at the window's edge, on the side the desktop puts them. */
 static Widget *controls[4][2];
 /* The right pane shows either a side thread or one of these views over it. */
 static Widget *hide_sidebar;
 static struct {
   enum { NOTHING, PREVIEW, ACTIVITY } kind;
-  Widget *box, *title, *close, *scroll, *text, *image, *note, *opener;
+  Widget *box, *body, *title, *close, *scroll, *text, *image, *note, *opener;
   guint owner;
   char *path, *shown;
   gint64 changed, size;
   GString *output;
 } viewer;
+static guint show_anyway;
+static void show_new_size(void) {
+  if (!show_anyway)
+    return;
+  g_source_remove(show_anyway);
+  show_anyway = 0;
+  gdk_window_thaw_updates(gtk_widget_get_window(window));
+}
+static gboolean desktop_kept_the_size(gpointer unused) {
+  show_new_size();
+  return G_SOURCE_REMOVE;
+}
+static void hold_old_size(void) {
+  if (show_anyway)
+    return;
+  gdk_window_freeze_updates(gtk_widget_get_window(window));
+  show_anyway = g_timeout_add(LONGEST_HOLD_MS, desktop_kept_the_size, NULL);
+}
 static void window_control(Widget *w, void *name) {
   if (!strcmp(name, "close"))
     gtk_window_close(GTK_WINDOW(window));
   else if (!strcmp(name, "minimize"))
     gtk_window_iconify(GTK_WINDOW(window));
-  else if (gtk_window_is_maximized(GTK_WINDOW(window)))
-    gtk_window_unmaximize(GTK_WINDOW(window));
-  else
-    gtk_window_maximize(GTK_WINDOW(window));
+  else {
+    hold_old_size();
+    if (gtk_window_is_maximized(GTK_WINDOW(window)))
+      gtk_window_unmaximize(GTK_WINDOW(window));
+    else
+      gtk_window_maximize(GTK_WINDOW(window));
+  }
 }
 static gboolean maximized;
+static gboolean lists(const char *side, const char *name) {
+  g_auto(GStrv) names = g_strsplit(side, ",", -1);
+  for (guint i = 0; names[i]; i++)
+    if (!strcmp(g_strstrip(names[i]), name))
+      return TRUE;
+  return FALSE;
+}
+static char *with_minimize_and_maximize(const char *layout) {
+  g_auto(GStrv) sides = g_strsplit(layout, ":", 2);
+  const char *left = sides[0] ? sides[0] : "", *right = sides[0] && sides[1] ? sides[1] : "";
+  static const char *const wanted[] = {"minimize", "maximize"};
+  g_autoptr(GString) missing = g_string_new(NULL);
+  for (guint i = 0; i < G_N_ELEMENTS(wanted); i++)
+    if (!lists(left, wanted[i]) && !lists(right, wanted[i]))
+      g_string_append_printf(missing, "%s,", wanted[i]);
+  if (lists(left, "close"))
+    return g_strdup_printf("%s,%s:%s", left, missing->str, right);
+  return lists(right, "close") ? g_strdup_printf("%s:%s%s", left, missing->str, right) : g_strdup(layout);
+}
 static void fill_controls(void) {
   static const char *const known[][2] = {
       {"minimize", "Minimize"}, {"maximize", "Maximize"}, {"close", "Close"}};
-  g_autofree char *layout = NULL;
-  g_object_get(gtk_settings_get_default(), "gtk-decoration-layout", &layout, NULL);
-  g_auto(GStrv) sides = g_strsplit(layout ? layout : ":close", ":", 2);
+  g_autofree char *desktop_layout = NULL;
+  g_object_get(gtk_settings_get_default(), "gtk-decoration-layout", &desktop_layout, NULL);
+  g_autofree char *layout = with_minimize_and_maximize(desktop_layout ? desktop_layout : ":close");
+  g_auto(GStrv) sides = g_strsplit(layout, ":", 2);
   gboolean large = maximized;
   for (guint region = 0; region < G_N_ELEMENTS(controls); region++)
     for (guint right = 0; right < 2 && sides[0]; right++) {
@@ -367,12 +672,19 @@ static gboolean window_state(Widget *w, GdkEventWindowState *event, gpointer unu
 }
 static gboolean header_event(Widget *w, GdkEvent *event, gpointer unused) {
   static double x, y;
-  static gboolean held;
+  static gboolean held, just_moved, second_grab;
+  enum { STEADY_HAND = 3 };
+  gboolean on_a_button = event->any.window != gtk_widget_get_window(w);
+  if (on_a_button)
+    return FALSE;
   if (event->type == GDK_2BUTTON_PRESS && event->button.button == 1) {
-    held = FALSE;
-    window_control(NULL, "maximize");
+    held = second_grab;
+    if (!second_grab)
+      window_control(NULL, "maximize");
   } else if (event->type == GDK_BUTTON_PRESS && event->button.button == 1) {
     held = TRUE;
+    second_grab = just_moved;
+    just_moved = FALSE;
     x = event->button.x_root;
     y = event->button.y_root;
   } else if (event->type == GDK_BUTTON_PRESS && event->button.button == 3) {
@@ -380,8 +692,9 @@ static gboolean header_event(Widget *w, GdkEvent *event, gpointer unused) {
   } else if (event->type == GDK_BUTTON_RELEASE) {
     held = FALSE;
   } else if (event->type == GDK_MOTION_NOTIFY && held &&
-             gtk_drag_check_threshold(w, x, y, event->motion.x_root, event->motion.y_root)) {
+             hypot(event->motion.x_root - x, event->motion.y_root - y) >= STEADY_HAND) {
     held = FALSE;
+    just_moved = TRUE;
     gtk_window_begin_move_drag(GTK_WINDOW(window), 1, x, y, event->motion.time);
   } else {
     return FALSE;
@@ -415,35 +728,66 @@ static void place_controls(gboolean narrow, gboolean open) {
     gtk_widget_set_visible(controls[i][1], i == right);
   }
 }
-static void update_layout(void) {
+static void arrange(gboolean animate) {
   int width = gtk_widget_get_allocated_width(window);
   gboolean narrow = width < NARROW, two = has_side || viewer.kind;
   gboolean open = sidebar_choice == SIDEBAR_OPEN ||
                   (sidebar_choice == SIDEBAR_AUTO && !narrow &&
                    (!two || width > 1180));
+  gboolean talk = !(narrow && open), had_two = gtk_widget_get_mapped(panels[1].box) || gtk_widget_get_mapped(viewer.box);
+  double beside = two && had_two ? 0 : PANE_TRAVEL;
+  struct {
+    Widget *region, *body;
+    gboolean show, had;
+    double side;
+  } regions[] = {{sidebar, roster, open, FALSE, -PANE_TRAVEL},
+                 {panels[0].box, panels[0].body, talk && !(narrow && two), FALSE,
+                  gtk_widget_get_mapped(sidebar) ? PANE_TRAVEL : -PANE_TRAVEL},
+                 {panels[1].box, panels[1].body, talk && has_side && !viewer.kind, FALSE, beside},
+                 {viewer.box, viewer.body, talk && viewer.kind != NOTHING, FALSE, beside}};
+  gboolean changed = FALSE;
+  for (guint i = 0; i < G_N_ELEMENTS(regions); i++) {
+    regions[i].had = gtk_widget_get_mapped(regions[i].region);
+    changed |= regions[i].had != regions[i].show;
+  }
+  animate = animate && changed;
+  if (animate && regions[0].had && !open && !narrow)
+    leave_ghost(roster, motion(roster)->at.alpha, -PANE_TRAVEL, 0, EXIT_MS, FALSE);
   gtk_widget_set_hexpand(sidebar, narrow);
+  set_class(sidebar, "beside", !narrow);
   gtk_widget_set_visible(sidebar, open);
-  gtk_widget_set_visible(views, !(narrow && open));
+  gtk_widget_set_visible(views, talk);
   gtk_widget_set_visible(panels[0].box, !(narrow && two));
-  if (two != (gtk_widget_get_visible(panels[1].box) || gtk_widget_get_visible(viewer.box)))
-    /* Centring margins measured for one pane would push the window wider with two. */
-    for (guint i = 0; i < G_N_ELEMENTS(panels); i++)
-      set_column(&panels[i], 16);
   gtk_widget_set_visible(panels[1].box, has_side && !viewer.kind);
   gtk_widget_set_visible(viewer.box, viewer.kind != NOTHING);
   gtk_widget_set_visible(show_sidebar, !open);
+  for (guint i = 0; animate && i < G_N_ELEMENTS(regions); i++)
+    if (!regions[i].had && regions[i].show)
+      enter_from(regions[i].body, (Pose){regions[i].side, 0, 0}, ENTER_MS);
+  for (guint i = 0; i < G_N_ELEMENTS(panels); i++)
+    panels[i].gliding |= animate && regions[i + 1].had && regions[i + 1].show;
   place_controls(narrow, open);
 }
+static void update_layout(void) {
+  arrange(lively());
+}
 static gboolean layout_later(gpointer unused) {
-  update_layout();
+  arrange(FALSE);
   return G_SOURCE_REMOVE;
 }
 static void window_resize(Widget *w, GtkAllocation *area, gpointer unused) {
-  static int width;
-  if (width == area->width)
+  static int width, height;
+  gboolean rearranges = width != area->width;
+  if (!rearranges && height == area->height)
     return;
   width = area->width;
-  g_idle_add(layout_later, NULL);
+  height = area->height;
+  if (show_anyway) {
+    arrange(FALSE);
+    show_new_size();
+  } else if (rearranges) {
+    g_idle_add(layout_later, NULL);
+  }
 }
 static void leave_sidebar(void) {
   if (sidebar_choice == SIDEBAR_OPEN)
@@ -613,8 +957,12 @@ static void toggle(Widget *w, void *data) {
   /* The button that did this went with the sidebar, or came with it. */
   gtk_widget_grab_focus(gtk_widget_get_visible(sidebar) ? hide_sidebar : show_sidebar);
 }
+enum { TIME_TO_SEE_REQUEST_MS = 500 };
+static gboolean aimed_at_an_earlier_request(Panel *p) {
+  return g_get_monotonic_time() - p->asked_at < TIME_TO_SEE_REQUEST_MS * 1000;
+}
 static void on_decision(Widget *w, Panel *p) {
-  if (!p->token || !*p->token)
+  if (!p->token || !*p->token || aimed_at_an_earlier_request(p))
     return;
   const char *answer = g_object_get_data(G_OBJECT(w), "answer");
   if (submit("answer", p->index, answer, "token", p->token)) {
@@ -708,10 +1056,15 @@ static Widget *wrapped(const char *text, const char *css, int width) {
   return w;
 }
 /* Sheets are cards inside the window. Only the newest one shows. */
+static Widget *shade;
+static void forget_hover(Widget *button) {
+  g_signal_emit_by_name(button, "leave");
+}
 static int sheet_width(void) {
   return MIN(400, gtk_widget_get_allocated_width(window) - 32);
 }
 static void sheet_clicked(Widget *w, Sheet *sheet) {
+  forget_hover(w);
   respond(sheet, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "response")));
 }
 static void sheet_activated(GtkEntry *entry, Sheet *sheet) {
@@ -770,7 +1123,7 @@ static Sheet *new_sheet(const char *name, const char *cancel, const char *ok) {
   Sheet *sheet = g_new0(Sheet, 1);
   sheet->loop = g_main_loop_new(NULL, FALSE);
   sheet->layer = gtk_event_box_new();
-  style(sheet->layer, sheets ? "clear" : "shade");
+  style(sheet->layer, "clear");
   g_signal_connect(sheet->layer, "button-press-event", G_CALLBACK(shade_pressed), sheet);
   sheet->card = box(GTK_ORIENTATION_VERTICAL, 16);
   style(sheet->card, "card");
@@ -789,9 +1142,39 @@ static Sheet *new_sheet(const char *name, const char *cancel, const char *ok) {
   gtk_box_pack_end(GTK_BOX(sheet->actions), end, FALSE, FALSE, 0);
   add(sheet->card, sheet->body, 0);
   add(sheet->card, sheet->actions, 0);
-  gtk_container_add(GTK_CONTAINER(sheet->layer), sheet->card);
+  sheet->holder = box(GTK_ORIENTATION_VERTICAL, 0);
+  add(sheet->holder, sheet->card, 1);
+  gtk_container_add(GTK_CONTAINER(sheet->layer), sheet->holder);
   gtk_overlay_add_overlay(GTK_OVERLAY(stage), sheet->layer);
   return sheet;
+}
+static void shade_gone(Widget *w) {
+  if (motion(w)->at.alpha == 0)
+    gtk_widget_hide(w);
+}
+static void open_sheet(Sheet *sheet, Sheet *below) {
+  int length = lively() ? ENTER_MS : 0;
+  gboolean in_turn = gtk_widget_get_visible(shade);
+  if (below)
+    gtk_widget_hide(below->card);
+  if (in_turn && last_ghost)
+    gtk_widget_hide(last_ghost);
+  if (!in_turn)
+    motion(shade)->at.alpha = 0;
+  gtk_widget_show(shade);
+  move_to(shade, AT_REST, length);
+  gtk_widget_show_all(sheet->layer);
+  enter_from(sheet->holder, (Pose){0, SHEET_RISE, 0}, in_turn ? 0 : length);
+}
+static void close_sheet(Sheet *sheet, Sheet *below) {
+  int length = lively() ? EXIT_MS : 0;
+  if (!below)
+    leave_ghost(sheet->card, motion(sheet->holder)->at.alpha, 0, SHEET_RISE, length, FALSE);
+  gtk_widget_hide(sheet->layer);
+  if (below)
+    gtk_widget_show(below->card);
+  else
+    move_to(shade, (Pose){0, 0, 0}, length);
 }
 static int run_sheet(Sheet *sheet, Widget *focus) {
   if (!ready)
@@ -800,10 +1183,8 @@ static int run_sheet(Sheet *sheet, Widget *focus) {
   Widget *before = gtk_window_get_focus(GTK_WINDOW(window));
   if (before)
     g_object_ref(before);
-  if (below)
-    gtk_widget_hide(below->card);
   sheets = g_list_prepend(sheets, sheet);
-  gtk_widget_show_all(sheet->layer);
+  open_sheet(sheet, below);
   gtk_grab_add(sheet->layer);
   if (!focus || !gtk_widget_get_visible(focus) || !gtk_widget_is_sensitive(focus))
     focus = sheet->cancel ? sheet->cancel : sheet->ok;
@@ -811,9 +1192,7 @@ static int run_sheet(Sheet *sheet, Widget *focus) {
   g_main_loop_run(sheet->loop);
   gtk_grab_remove(sheet->layer);
   sheets = g_list_remove(sheets, sheet);
-  gtk_widget_hide(sheet->layer);
-  if (below)
-    gtk_widget_show(below->card);
+  close_sheet(sheet, below);
   if (before) {
     if (gtk_widget_get_mapped(before) && gtk_widget_is_sensitive(before))
       gtk_widget_grab_focus(before);
@@ -902,7 +1281,12 @@ static Widget *text_area(const char *name, int height, Widget **scroll) {
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(*scroll), GTK_POLICY_NEVER,
                                  GTK_POLICY_AUTOMATIC);
   ring(text, *scroll);
-  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(*scroll), height);
+  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(*scroll), height + 8);
+  gtk_text_view_set_top_margin(GTK_TEXT_VIEW(text), 4);
+  gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(text), 4);
+  gtk_text_view_set_left_margin(GTK_TEXT_VIEW(text), 8);
+  gtk_text_view_set_right_margin(GTK_TEXT_VIEW(text), 8);
+  glide_wheel(*scroll);
   gtk_container_add(GTK_CONTAINER(*scroll), text);
   style(*scroll, "field");
   return text;
@@ -1618,18 +2002,12 @@ static void scroll_position(GtkAdjustment *a, Panel *p) {
 static void report(Widget *w, void *unused) {
   submit("report", side, "", NULL, NULL);
 }
-static void fit(Panel *p, Widget *text, int limit) {
-  int margin = MAX(16, (gtk_widget_get_allocated_width(p->box) - COLUMN) / 2);
-  fit_height(text, gtk_widget_get_allocated_width(p->box) - 2 * margin - 24, limit);
-}
 static void fit_details(Panel *p) {
-  fit(p, p->action, 240);
+  fit_height(p->action, column_width(gtk_widget_get_allocated_width(p->box)) - 24, 240);
 }
-static gboolean align_column(gpointer data) {
+static gboolean fit_later(gpointer data) {
   Panel *p = data;
   p->align_id = 0;
-  int margin = MAX(16, (gtk_widget_get_allocated_width(p->box) - COLUMN) / 2);
-  set_column(p, margin);
   fit_details(p);
   return G_SOURCE_REMOVE;
 }
@@ -1638,7 +2016,42 @@ static void pane_resize(Widget *w, GtkAllocation *area, Panel *p) {
     return;
   p->width = area->width;
   if (!p->align_id)
-    p->align_id = g_idle_add(align_column, p);
+    p->align_id = g_idle_add(fit_later, p);
+}
+static void carry_messages(Panel *p, int up) {
+  if (!up || !p->chat || !p->chat->follows || !desktop_animates())
+    return;
+  Motion *m = motion(p->list);
+  m->at.y = CLAMP(m->at.y + up, -LONGEST_RISE, LONGEST_RISE);
+  move_to(p->list, AT_REST, ENTER_MS);
+}
+static void list_allocated(Widget *w, GtkAllocation *area, Panel *p) {
+  int left, top;
+  gboolean reflowed = area->width != p->column;
+  if (gtk_widget_translate_coordinates(w, window, 0, 0, &left, &top)) {
+    if (p->gliding && left != p->left) {
+      Motion *m = motion(p->body);
+      m->at.x = CLAMP(m->at.x + p->left - left, -LONGEST_SLIDE, LONGEST_SLIDE);
+      move_to(p->body, AT_REST, ENTER_MS);
+    }
+    p->gliding = FALSE;
+    p->left = left;
+  }
+  if (p->list_height && !reflowed)
+    carry_messages(p, area->height - p->list_height);
+  p->column = area->width;
+  p->list_height = area->height;
+}
+static void dock_allocated(Widget *w, GtkAllocation *area, Panel *p) {
+  if (p->dock_height && p->list_height && area->width == p->column)
+    carry_messages(p, area->height - p->dock_height);
+  p->dock_height = area->height;
+}
+static void reveal(Panel *p, Widget *w, gboolean on, double rise) {
+  gboolean appears = on && !gtk_widget_get_visible(w) && p->list_height && desktop_animates();
+  gtk_widget_set_visible(w, on);
+  if (appears)
+    enter_from(w, (Pose){0, rise, 0}, ENTER_MS);
 }
 static void build_viewer(void) {
   viewer.output = g_string_new(NULL);
@@ -1650,7 +2063,7 @@ static void build_viewer(void) {
   gtk_box_set_center_widget(GTK_BOX(bar), viewer.title);
   viewer.close = icon_button("bloody-back-symbolic", "Close view", G_CALLBACK(leave_view), NULL);
   add(bar, viewer.close, 0);
-  Widget *body = box(GTK_ORIENTATION_VERTICAL, 0);
+  Widget *body = viewer.body = box(GTK_ORIENTATION_VERTICAL, 0);
   style(body, "viewer");
   viewer.text = gtk_text_view_new();
   gtk_text_view_set_editable(GTK_TEXT_VIEW(viewer.text), FALSE);
@@ -1668,6 +2081,7 @@ static void build_viewer(void) {
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(viewer.scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
   gtk_container_add(GTK_CONTAINER(viewer.scroll), viewer.text);
   gtk_widget_set_can_focus(viewer.scroll, FALSE);
+  glide_wheel(viewer.scroll);
   ring(viewer.text, viewer.scroll);
   Widget *pictures = scroller("Picture");
   gtk_container_add(GTK_CONTAINER(pictures), viewer.image);
@@ -1707,8 +2121,11 @@ static void panel(Panel *p, gboolean second) {
   p->list = box(GTK_ORIENTATION_VERTICAL, 4);
   style(p->list, "messages");
   gtk_widget_set_valign(p->list, GTK_ALIGN_END);
-  gtk_container_add(GTK_CONTAINER(p->scroll), p->list);
-  add(p->box, p->scroll, 1);
+  gtk_container_add(GTK_CONTAINER(p->scroll), centred(p->list));
+  g_signal_connect(p->list, "size-allocate", G_CALLBACK(list_allocated), p);
+  p->body = box(GTK_ORIENTATION_VERTICAL, 0);
+  add(p->box, p->body, 1);
+  add(p->body, p->scroll, 1);
   GtkAdjustment *vertical =
       gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->scroll));
   g_signal_connect(vertical, "changed", G_CALLBACK(scroll_bounds), p);
@@ -1716,7 +2133,8 @@ static void panel(Panel *p, gboolean second) {
 
   p->dock = box(GTK_ORIENTATION_VERTICAL, 8);
   gtk_widget_set_margin_bottom(p->dock, 16);
-  add(p->box, p->dock, 0);
+  add(p->body, centred(p->dock), 0);
+  g_signal_connect(p->dock, "size-allocate", G_CALLBACK(dock_allocated), p);
 
   p->status_row = box(GTK_ORIENTATION_HORIZONTAL, 8);
   p->status = selectable(wrapped("", "muted", 60));
@@ -1757,12 +2175,13 @@ static void panel(Panel *p, gboolean second) {
   gtk_text_view_set_right_margin(GTK_TEXT_VIEW(p->entry), 8);
   g_signal_connect(p->entry, "key-press-event", G_CALLBACK(composer_key), p);
   ring(p->entry, composer);
-  p->entry_scroll = detail_scroll("Message", p->entry, 136);
+  p->entry_scroll = detail_scroll("Message", p->entry, 144);
   g_signal_handlers_disconnect_by_func(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->entry_scroll)),
                                        scroll_stop, p->entry_scroll);
   gtk_widget_set_valign(p->entry_scroll, GTK_ALIGN_CENTER);
-  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(p->entry_scroll), 24);
-  gtk_text_view_set_top_margin(GTK_TEXT_VIEW(p->entry), 2);
+  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(p->entry_scroll), 32);
+  gtk_text_view_set_top_margin(GTK_TEXT_VIEW(p->entry), 6);
+  gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(p->entry), 4);
   Widget *overlay = gtk_overlay_new();
   gtk_widget_set_valign(overlay, GTK_ALIGN_CENTER);
   gtk_container_add(GTK_CONTAINER(overlay), p->entry_scroll);
@@ -2007,6 +2426,9 @@ void window_panel(bool second, uint64_t i, const char *name, size_t n,
     p->index = i;
     gtk_text_view_set_buffer(GTK_TEXT_VIEW(p->entry), p->chat->draft);
     p->latest = NULL;
+    p->list_height = p->dock_height = 0;
+    move_to(p->list, AT_REST, 0);
+    stop_glide(p->scroll);
     clear(p->list);
     g_ptr_array_set_size(p->bubbles, 0);
     scroll_bounds(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->scroll)), p);
@@ -2056,6 +2478,8 @@ static Widget *slot(Panel *p, Widget *(*build)(void)) {
   g_object_set_data(G_OBJECT(w), "build", build);
   add(p->list, w, 0);
   gtk_box_reorder_child(GTK_BOX(p->list), w, at);
+  if (at >= p->bubbles->len && p->list_height && desktop_animates())
+    enter_from(w, (Pose){0, 0, 0}, ENTER_MS);
   if (at < p->bubbles->len)
     g_ptr_array_index(p->bubbles, at) = w;
   else
@@ -2308,20 +2732,22 @@ void window_activity(const char *activity, size_t n, const char *status,
   }
   set(p->status, text, strlen(text));
   gtk_widget_set_visible(p->status, *text != '\0');
-  gtk_widget_set_visible(p->status_row, *text != '\0');
-  if (!same(p->token, token, tn))
+  reveal(p, p->status_row, *text != '\0', 0);
+  if (!same(p->token, token, tn)) {
     p->answered = FALSE;
+    p->asked_at = g_get_monotonic_time();
+  }
   gtk_widget_set_sensitive(p->approval, can_answer && !p->answered);
   replace(&p->token, token, tn);
   set(p->action, action, an);
-  gtk_widget_set_visible(p->approval, tn > 0);
+  reveal(p, p->approval, tn > 0, SHEET_RISE);
   fit_details(p);
   p->retry = retry;
   gtk_widget_set_sensitive(p->recover, can_recover);
-  gtk_widget_set_visible(p->recover, fresh);
+  reveal(p, p->recover, fresh, 0);
   gtk_widget_set_sensitive(p->choose, TRUE);
   gtk_button_set_label(GTK_BUTTON(p->choose), p->way == RECONNECT_PROVIDER ? "Reconnect" : "Choose model");
-  gtk_widget_set_visible(p->choose, p->way != CLEAR);
+  reveal(p, p->choose, p->way != CLEAR, 0);
 }
 void window_end(bool second_visible, bool can_reconnect, bool would_stop) {
   while (memories->len > memory_count) {
@@ -2384,7 +2810,25 @@ static void report_focus(void) {
     told = now;
 }
 static gboolean appear(gpointer waited);
-static gboolean poll_state(gpointer unused) {
+static gint64 drawn_at;
+static guint draw_id;
+static gboolean draw_state(gpointer unused) {
+  draw_id = 0;
+  drawn_at = g_get_monotonic_time();
+  redraw();
+  appear(NULL);
+  report_focus();
+  return G_SOURCE_REMOVE;
+}
+static void draw_soon(void) {
+  static const int GAP_MS = 32;
+  gint64 since = (g_get_monotonic_time() - drawn_at) / 1000;
+  if (since >= GAP_MS && !draw_id)
+    draw_state(NULL);
+  else if (!draw_id)
+    draw_id = g_timeout_add(GAP_MS - since, draw_state, NULL);
+}
+static gboolean read_state(int from, GIOCondition condition, gpointer unused) {
   char buf[65536];
   ssize_t n;
   while ((n = recv(fd, buf, sizeof buf, MSG_DONTWAIT)) > 0)
@@ -2402,10 +2846,12 @@ static gboolean poll_state(gpointer unused) {
     g_string_erase(incoming, 0, len + 1);
   }
   if (changed)
-    redraw();
-  appear(NULL);
-  report_focus();
+    draw_soon();
   if (disconnected) {
+    if (draw_id) {
+      g_source_remove(draw_id);
+      draw_state(NULL);
+    }
     close(fd);
     fd = -1;
     suspend("Lost the local service connection. Reopen Bloody to reconnect.");
@@ -2472,6 +2918,13 @@ static gboolean desktop_is_dark(void) {
 }
 static void load_style(void) {
   static GtkCssProvider *css;
+  static gboolean shown_dark;
+  gboolean dark = appearance == DARK || (appearance == SYSTEM && desktop_is_dark());
+  if (css && dark == shown_dark)
+    return;
+  shown_dark = dark;
+  if (css && stage)
+    leave_ghost(stage, 1, 0, 0, desktop_animates() ? ENTER_MS : 0, TRUE);
   g_autoptr(GBytes) sheet =
       g_resources_lookup_data("/bloody/style.css", G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
   if (css) {
@@ -2480,7 +2933,6 @@ static void load_style(void) {
     g_object_unref(css);
   }
   css = gtk_css_provider_new();
-  gboolean dark = appearance == DARK || (appearance == SYSTEM && desktop_is_dark());
   g_autofree char *rules = g_strconcat(
       dark ? "@define-color ground #19191a; @define-color surface #2a2a2b;"
              "@define-color ink #f3f3f4; @define-color muted #a9a9ab;"
@@ -2509,6 +2961,7 @@ static void scheme_read(GObject *bus, GAsyncResult *result, gpointer unused) {
   scheme_known = TRUE;
   if (reply)
     take_scheme(g_variant_get_child_value(reply, 0));
+  appear(NULL);
 }
 static void scheme_changed(GDBusConnection *bus, const char *sender, const char *path,
                            const char *interface, const char *signal, GVariant *args, gpointer unused) {
@@ -2576,6 +3029,8 @@ static gboolean select_choice(gpointer menu) {
   return G_SOURCE_REMOVE;
 }
 static void show_choice(Widget *menu, gpointer unused) {
+  if (gdk_screen_is_composited(gtk_widget_get_screen(menu)))
+    enter_from(menu, (Pose){0, 0, 0}, lively() ? EXIT_MS : 0);
   g_idle_add(select_choice, menu);
 }
 static void appearance_menu(Widget *parent) {
@@ -2657,12 +3112,33 @@ static void track_input(GdkEvent *event, gpointer unused) {
   GtkStyleContext *context = gtk_widget_get_style_context(window);
   Widget *focus = gtk_window_get_focus(GTK_WINDOW(window));
   if (event->type == GDK_BUTTON_PRESS || event->type == GDK_TOUCH_BEGIN)
+    pointer_led = TRUE;
+  else if (event->type == GDK_KEY_PRESS)
+    pointer_led = FALSE;
+  if (event->type == GDK_BUTTON_PRESS || event->type == GDK_TOUCH_BEGIN)
     gtk_style_context_remove_class(context, "keys");
   else if (event->type == GDK_KEY_PRESS && !event->key.is_modifier &&
            (event->key.keyval == GDK_KEY_Tab || event->key.keyval == GDK_KEY_ISO_Left_Tab ||
             !(focus && (GTK_IS_TEXT_VIEW(focus) || GTK_IS_ENTRY(focus)))))
     gtk_style_context_add_class(context, "keys");
   gtk_main_do_event(event);
+}
+static guint held_key;
+static gboolean press_button_now(Widget *w, GdkEventKey *key, gpointer unused) {
+  Widget *focus = gtk_window_get_focus(GTK_WINDOW(window));
+  gboolean presses = key->keyval == GDK_KEY_Return || key->keyval == GDK_KEY_KP_Enter ||
+                     key->keyval == GDK_KEY_space || key->keyval == GDK_KEY_KP_Space;
+  if (!presses || !GTK_IS_BUTTON(focus) || (key->state & gtk_accelerator_get_default_mod_mask()))
+    return FALSE;
+  if (held_key != key->keyval) {
+    held_key = key->keyval;
+    gtk_button_clicked(GTK_BUTTON(focus));
+  }
+  return TRUE;
+}
+static gboolean let_go(Widget *w, GdkEvent *event, gpointer unused) {
+  held_key = 0;
+  return FALSE;
 }
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
@@ -2699,6 +3175,7 @@ int main(int argc, char **argv) {
   schedules = g_ptr_array_new_with_free_func(free_schedule);
   model = g_strdup("");
   incoming = g_string_new(NULL);
+  show_hand_over_controls();
   window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   gtk_icon_theme_add_resource_path(gtk_icon_theme_get_default(), "/bloody/icons");
   load_style();
@@ -2726,6 +3203,10 @@ int main(int argc, char **argv) {
   g_signal_connect(desktop, "notify::gtk-decoration-layout", G_CALLBACK(fill_controls), NULL);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
   g_signal_connect(window, "delete-event", G_CALLBACK(closing), NULL);
+  g_signal_connect(window, "key-press-event", G_CALLBACK(press_button_now), NULL);
+  g_signal_connect(window, "key-release-event", G_CALLBACK(let_go), NULL);
+  g_signal_connect(window, "focus-out-event", G_CALLBACK(let_go), NULL);
+  g_signal_connect(window, "notify::is-active", G_CALLBACK(report_focus), NULL);
   g_signal_connect(window, "key-press-event", G_CALLBACK(sheet_key), NULL);
   g_signal_connect_after(window, "set-focus", G_CALLBACK(focus_moved), NULL);
   g_signal_connect(window, "size-allocate", G_CALLBACK(window_resize), NULL);
@@ -2745,7 +3226,7 @@ int main(int argc, char **argv) {
   gtk_box_pack_start(GTK_BOX(root), sidebar, FALSE, TRUE, 0);
   hide_sidebar = icon_button("bloody-sidebar-symbolic", "Hide bots", G_CALLBACK(toggle), NULL);
   add(header(sidebar, 0), hide_sidebar, 0);
-  Widget *list = box(GTK_ORIENTATION_VERTICAL, 8);
+  Widget *list = roster = box(GTK_ORIENTATION_VERTICAL, 8);
   style(list, "bots");
   add(sidebar, list, 1);
   bots = box(GTK_ORIENTATION_VERTICAL, 4);
@@ -2767,6 +3248,12 @@ int main(int argc, char **argv) {
   }
   add(views, viewer.box, 1);
   fill_controls();
+  shade = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(shade, "shade");
+  motion(shade)->done = shade_gone;
+  gtk_widget_set_no_show_all(shade, TRUE);
+  gtk_overlay_add_overlay(GTK_OVERLAY(stage), shade);
+  gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(stage), shade, TRUE);
   gtk_widget_show_all(stage);
   for (guint i = 0; i < G_N_ELEMENTS(panels); i++) {
     Panel *p = &panels[i];
@@ -2776,7 +3263,7 @@ int main(int argc, char **argv) {
     update_composer(p);
   }
   if (fd >= 0)
-    g_timeout_add(60, poll_state, NULL);
+    g_unix_fd_add(fd, G_IO_IN | G_IO_HUP | G_IO_ERR, read_state, NULL);
   g_timeout_add(fd >= 0 ? 1500 : 0, appear, GINT_TO_POINTER(1));
   gtk_main();
   return 0;
