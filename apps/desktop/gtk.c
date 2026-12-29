@@ -437,12 +437,21 @@ static Widget *button(const char *text, GCallback cb, void *data) {
   g_signal_connect(w, "clicked", cb, data);
   return w;
 }
+static void drop_tooltip(Widget *w, gpointer unused) {
+  gtk_widget_set_has_tooltip(w, FALSE);
+}
+static gboolean restore_tooltip(Widget *w, GdkEvent *event, gpointer unused) {
+  gtk_widget_set_has_tooltip(w, TRUE);
+  return GDK_EVENT_PROPAGATE;
+}
 static Widget *icon_button(const char *icon, const char *name, GCallback cb,
                            void *data) {
   Widget *w = gtk_button_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON);
   style(w, "icon");
   g_object_set(gtk_widget_get_accessible(w), "accessible-name", name, NULL);
   gtk_widget_set_tooltip_text(w, name);
+  g_signal_connect(w, "clicked", G_CALLBACK(drop_tooltip), NULL);
+  g_signal_connect(w, "enter-notify-event", G_CALLBACK(restore_tooltip), NULL);
   g_signal_connect(w, "clicked", cb, data);
   return w;
 }
