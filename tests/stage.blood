@@ -1,0 +1,151 @@
+namespace e2e
+
+const MODEL: str = "test"
+const OTHER_MODEL: str = "test-alt"
+const ACCOUNT: str = "test@example.org"
+
+bundle World = { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Stdio }
+
+struct Stage {
+    root: str
+    daemon: str
+    bus: str
+    path: str
+    quiet: bool = false
+    account_env: Vec<str> = []
+}
+
+fn give_up(why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    assert false
+}
+
+fn full_path(path: str) -> str needs { World } {
+    if !(std.sys.Fs.exists(path) ?? false) { give_up("${path} is missing. Run make build/bloodyd build/stand-in build/notifications in the repository, then test from there.") }
+    std.sys.Fs.resolve(path) ?? ""
+}
+
+fn install(path: str, script: str) needs { World } {
+    let file = std.sys.AtomicFile.create(path, 0o700) ?? { return give_up("Can’t create ${path}") }
+    std.sys.AtomicFile.write_all(file, "#!/bin/sh\n${script}\n") ?? { give_up("Can’t write ${path}") }
+    std.sys.AtomicFile.commit(move file) ?? { give_up("Can’t install ${path}") }
+}
+
+fn on_stage(play: (mut Stage) -> ()) -> bool needs { World } {
+    let folder = std.r#test.TempDir.with_prefix("bloody-") ?? {
+        give_up("Can’t create a folder")
+        return false
+    }
+    let root = folder.path().clone()
+    let stand_in = full_path("build/stand-in")
+    std.sys.Fs.make_dir_all("${root}/bin") ?? {}
+    for name in ["codex", "claude"] { install("${root}/bin/${name}", "exec '${stand_in}' ${name} '${root}' \"$$PWD\" \"$$@\"") }
+    let s = Stage {
+        daemon: full_path("build/bloodyd")
+        bus: "unix:path=${root}/no-bus"
+        path: "${root}/bin:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"
+        root: move root
+    }
+    play(mut s)
+    let opened = marked(s.root, "bloody/workspace.sqlite") && marked(s.root, "bloody/lock")
+    std.r#test.TempDir.close(move folder) ?? { give_up("Can’t remove the scenario’s folder") }
+    opened
+}
+
+fn Stage.mark(s: Stage, name: str) needs { std.sys.Fs } { mark(s.root, name) }
+
+fn Stage.unmark(s: Stage, name: str) needs { std.sys.Fs } { unmark(s.root, name) }
+
+fn Stage.write(s: Stage, name: str, content: str) needs { std.sys.Fs } { put("${s.root}/${name}", content) }
+
+fn Stage.set_berlin_clock(s: Stage, moment: str) needs { World } {
+    let at = std.time.parse_rfc3339(moment) ?? { return give_up("${moment} is not a time") }
+    let ahead = at.ns - std.sys.Clock.wall().ns
+    let seconds = ahead / 1000000000
+    if ahead > 0 && ahead % 1000000000 != 0 { seconds += 1 }
+    s.write("offset", "${seconds}")
+}
+
+fn stopping_with_this_test(program: str) -> std.sys.Command {
+    let command = std.sys.command("setpriv")
+    command.args = ["--pdeathsig", "TERM", program.clone()]
+    command
+}
+
+fn Stage.start(s: Stage) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
+    let command = stopping_with_this_test(s.daemon)
+    let env: Vec<str> = ["XDG_DATA_HOME=${s.root}", "PATH=${s.path}", "DBUS_SESSION_BUS_ADDRESS=${s.bus}"]
+    if marked(s.root, "offset") {
+        env.push("BLOODY_CLOCK_OFFSET=${s.root}/offset")
+        env.push("TZ=Europe/Berlin")
+    }
+    if s.account_env.is_empty() { env.push("HOME=${s.root}") }
+    for entry in s.account_env { env.push(entry.clone()) }
+    command.env = .Some(move env)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: if s.quiet { .Null } else { .Inherit }, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(command, options)?
+}
+
+fn Stage.running(s: Stage, scene: () -> ()) needs { World } {
+    let service = s.start() ?? { return give_up("Can’t start the service") }
+    scene()
+    std.sys.Process.kill(service.pid().to_u64(), std.sys.Signal.number(.Term)) ?? {}
+    let ended = service.wait_within(10000000000) ?? .None
+    if ended.is_none() { give_up("The service didn’t stop when asked") }
+    let _ = (move service).wait() ?? .Unknown
+}
+
+fn Stage.refuses(s: Stage) -> bool needs { World } {
+    let service = s.start() ?? { return false }
+    let ended = service.wait_within(5000000000) ?? .None
+    (move service).abort()
+    ended is .Some(exit) && exit is .Code { code } && code != 0
+}
+
+fn Stage.visit(s: Stage, talk: (mut Client) -> ()) needs { World } {
+    let c = Client { raw: dial("${s.root}/bloody/service.sock"), root: s.root.clone() }
+    talk(mut c)
+    std.sys.Net.close(std.os.from_raw(c.raw)) ?? {}
+}
+
+fn Stage.serve(s: Stage, talk: (mut Client) -> ()) needs { World } { s.running() { s.visit(talk) } }
+
+fn dial(path: str) -> i32 needs { World } {
+    for _ in 0..500u64 {
+        let fd = std.sys.Unix.connect(path) ?? {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        return std.os.into_raw(move fd)
+    }
+    give_up("Can’t connect to the service")
+    -1
+}
+
+fn Stage.requests(s: Stage) -> Vec<std.json.Value> needs { std.sys.Fs } { log_of("${s.root}/requests.jsonl") }
+
+fn Stage.claude_log(s: Stage) -> Vec<std.json.Value> needs { std.sys.Fs } { log_of("${s.root}/claude.jsonl") }
+
+fn log_of(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let unread = std.bytes.Bytes.new()
+    unread.push_str(get(path))
+    let entries: Vec<std.json.Value> = []
+    while next_line(mut unread) is .Some(line) { entries.push(parse(line)) }
+    entries
+}
+
+fn Stage.wait_for(s: Stage, name: str) -> str needs { World } {
+    for _ in 0..500u64 {
+        let content = get("${s.root}/${name}")
+        if !content.is_empty() { return content }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    give_up("Timed out waiting for ${name}")
+    ""
+}
+
+fn copy_program(from: str, to: str) needs { World } {
+    let copy = std.sys.command("cp")
+    copy.args = [from.clone(), to.clone()]
+    let _ = std.sys.Process.run(copy) ?? { return give_up("Can’t copy ${from}") }
+}

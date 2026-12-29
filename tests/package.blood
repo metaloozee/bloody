@@ -1,0 +1,5 @@
+Package {
+    name: "e2e"
+    deps: [Dep { name: "bots", caps: [] }]
+    ffi: Ffi { symbols: ["sqlite3_*"], linux: Link { libs: ["sqlite3"] } }
+}

@@ -1,0 +1,326 @@
+namespace e2e
+
+struct Ask { id: str, session: str, turn: str, message: str }
+
+enum Release { Finish, Interrupt, More }
+
+struct Held { mark: str, then: Release, session: str, turn: str, message: str }
+
+struct Codex {
+    root: str
+    folder: str
+    run: str
+    count: u64 = 0
+    experimental: bool = false
+    sessions: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    ongoing: Map<str, str> = Map.new<str, str>()
+    approvals: Vec<str> = []
+    calls: Vec<Ask> = []
+    held: Vec<Held> = []
+    ended: bool = false
+}
+
+bundle Desk = { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+
+fn marked(root: str, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${root}/${name}") ?? false }
+
+fn mark(root: str, name: str) needs { std.sys.Fs } { put("${root}/${name}", "") }
+
+fn unmark(root: str, name: str) needs { std.sys.Fs } { std.sys.Fs.remove("${root}/${name}") ?? {} }
+
+fn put(path: str, content: str) needs { std.sys.Fs } {
+    std.sys.write_text(path, content) ?? { assert path == "a writable file" }
+}
+
+fn get(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+fn add_line(path: str, line: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Append) ?? {
+        assert path == "a writable log"
+        return
+    }
+    std.sys.Fs.write_all(fd, "${line}\n") ?? { assert path == "a writable log" }
+    std.sys.Fs.close(move fd) ?? {}
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line}\n") ?? {} }
+
+fn Codex.fresh_id(mut c: Codex, kind: str) -> str {
+    c.count += 1
+    "${kind}-${c.run}-${c.count}"
+}
+
+fn turn_event(session: str, turn: str, state: str) needs { std.sys.Stdio } {
+    let method = if state == "inProgress" { "turn/started" } else { "turn/completed" }
+    say(fill(r#"{"method":$,"params":{"threadId":$,"turn":{"id":$,"items":[],"status":$,"error":null}}}"#, [method, session, turn, state]))
+}
+
+fn item_event(method: str, session: str, turn: str, rest: str) needs { std.sys.Stdio } {
+    let full = "item/${method}"
+    say(fill(r#"{"method":$,"params":{"threadId":$,"turnId":$,%}}"#, [full, session, turn, rest]))
+}
+
+fn message_item(session: str, turn: str, phase: str, first: str, full: str) needs { std.sys.Stdio } {
+    let id = "${phase}-${turn}"
+    let template = r#""item":{"type":"agentMessage","id":$,"text":$,"phase":$}"#
+    item_event("started", session, turn, "${fill(template, [id, "", phase])},\"startedAtMs\":1000")
+    item_event("agentMessage/delta", session, turn, fill(r#""itemId":$,"delta":$"#, [id, first]))
+    if !full.is_empty() { item_event("completed", session, turn, "${fill(template, [id, full, phase])},\"completedAtMs\":1001") }
+}
+
+fn fail_turn(session: str, turn: str, message: str, info: str) needs { std.sys.Stdio } {
+    say(fill(r#"{"method":"turn/completed","params":{"threadId":$,"turn":{"id":$,"items":[],"status":"failed","error":{"message":$,"codexErrorInfo":%}}}}"#, [session, turn, message, info]))
+}
+
+fn finish(session: str, turn: str, reply: str) needs { std.sys.Stdio } {
+    let id = "final_answer-${turn}"
+    item_event("completed", session, turn, fill(r#""item":{"type":"agentMessage","id":$,"text":$,"phase":"final_answer"},"completedAtMs":1001"#, [id, reply]))
+    turn_event(session, turn, "completed")
+}
+
+fn Codex.release(mut c: Codex) needs { Desk } {
+    let waiting = std.mem.take(mut c.held)
+    for h in move waiting {
+        if !marked(c.root, h.mark) {
+            c.held.push(move h)
+            continue
+        }
+        match h.then {
+            .Finish => finish(h.session, h.turn, "Reply to ${h.message}")
+            .Interrupt => turn_event(h.session, h.turn, "interrupted")
+            .More => {
+                let id = "final_answer-${h.turn}"
+                item_event("agentMessage/delta", h.session, h.turn, fill(r#""itemId":$,"delta":" and more""#, [id]))
+            }
+        }
+    }
+}
+
+fn Codex.open_session(mut c: Codex, id: str, req: std.json.Value) needs { Desk } {
+    let resuming = text(req, "method") == "thread/resume"
+    let session = text(req, "params.threadId")
+    if session.is_empty() { session = c.fresh_id("session") }
+    while marked(c.root, "hold-binding") { std.sys.Clock.sleep(std.time.millis(5)) }
+    if resuming && marked(c.root, "expired-session") && get("${c.root}/expired-session") == session {
+        let lost = "no rollout found for thread id ${session}"
+        say(fill(r#"{"id":%,"error":{"code":-32600,"message":$}}"#, [id, lost]))
+        return
+    }
+    let folder = text(req, "params.cwd")
+    if folder.is_empty() { folder = c.folder.clone() }
+    let sandbox = match text(req, "params.sandbox") {
+        "read-only" => r#"{"type":"readOnly","networkAccess":false}"#
+        "workspace-write" => fill(r#"{"type":"workspaceWrite","writableRoots":[$],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}"#, [folder])
+        other => {
+            assert other == "danger-full-access"
+            r#"{"type":"dangerFullAccess"}"#
+        }
+    }
+    let reviewer = text(req, "params.approvalsReviewer")
+    if marked(c.root, "wrong-reviewer") { reviewer = if reviewer == "user" { "auto_review" } else { "user" } }
+    assert c.experimental || !has(req, "params.dynamicTools")
+    c.sessions.insert(session.clone(), parse(raw(req, "params")))
+    let thread = fill(r#"{"id":$,"sessionId":$,"preview":"","ephemeral":false,"modelProvider":"openai","createdAt":1000,"updatedAt":1000,"cwd":$,"cliVersion":"0.180.0","source":"appServer","status":{"type":"idle"},"projectId":"","turns":[]}"#, [session, session, folder])
+    say(fill(r#"{"id":%,"result":{"model":%,"modelProvider":"openai","cwd":$,"sandbox":%,"approvalPolicy":%,"approvalsReviewer":$,"thread":%}}"#,
+        [id, raw(req, "params.model"), folder, sandbox, raw(req, "params.approvalPolicy"), reviewer, thread]))
+}
+
+fn wanted(said: str) -> str {
+    if !said.starts_with("{") { return said.clone() }
+    let package = parse(said)
+    let event = if !text(package, "event").is_empty() { "event" } else { "" }
+    let task = text(package, "scheduledTask")
+    let parts = [if task.is_empty() { event.clone() } else { move task }, text(package, "request"), text(package, "userMessage")]
+    let found = [part.clone() for part in parts if !part.is_empty()]
+    assert found.len() == 1
+    found[0].clone()
+}
+
+fn Codex.build(c: Codex, session: str, turn: str, message: str) -> bool needs { Desk } {
+    let command = r#""item":{"type":"commandExecution","id":$,"status":$,"command":"/bin/bash -lc 'make'","cwd":$,"aggregatedOutput":%,"exitCode":%}"#
+    let id = "commandExecution-${turn}"
+    item_event("started", session, turn, fill(command, [id, "inProgress", c.folder, "null", "null"]))
+    item_event("commandExecution/outputDelta", session, turn, fill(r#""itemId":$,"delta":"compiling\n""#, [id]))
+    if message == "build slowly" { return true }
+    let read = "read-${turn}"
+    item_event("completed", session, turn, fill(command, [id, "failed", c.folder, r#""compiling\nno rule\n""#, "2"]))
+    item_event("completed", session, turn, fill(r#""item":{"type":"commandExecution","id":$,"status":"completed","command":"/bin/bash -lc 'cat notes.md'","cwd":$,"aggregatedOutput":"notes","exitCode":0,"commandActions":[{"type":"read","command":"cat notes.md","name":"notes.md","path":"/work/notes.md"}]}"#, [read, c.folder]))
+    let changes = r#""item":{"type":"fileChange","id":$,"status":$,"changes":[{"path":"/work/notes.md","kind":{"type":"add"},"diff":""},{"path":"/work/old.txt","kind":{"type":"delete"},"diff":""},{"path":"/work/a.txt","kind":{"type":"update","move_path":"/work/b.txt"},"diff":""},{"path":"/work/notes.md","kind":{"type":"update","move_path":null},"diff":""}]}"#
+    let changed = "fileChange-${turn}"
+    item_event("started", session, turn, fill(changes, [changed, "inProgress"]))
+    item_event("completed", session, turn, fill(changes, [changed, if message == "build declined" { "declined" } else { "completed" }]))
+    if message == "build broken" {
+        fail_turn(session, turn, "The source is offline", "null")
+        return true
+    }
+    false
+}
+
+fn Codex.start_turn(mut c: Codex, id: str, req: std.json.Value) needs { Desk } {
+    let session = text(req, "params.threadId")
+    let tools: Vec<str> = []
+    if c.sessions.get_view(session) is .Some(bound) {
+        assert raw(req, "params.model") == raw(bound, "model")
+        assert raw(req, "params.approvalPolicy") == raw(bound, "approvalPolicy")
+        assert raw(req, "params.approvalsReviewer") == raw(bound, "approvalsReviewer")
+        for i in 0..size(bound, "dynamicTools") { tools.push(text(bound, "dynamicTools.${i}.name")) }
+    } else { assert session == "an open session" }
+    let turn = c.fresh_id("turn")
+    say(fill(r#"{"id":%,"result":{"turn":{"id":$,"items":[],"status":"inProgress","error":null}}}"#, [id, turn]))
+    turn_event(session, turn, "inProgress")
+    let message = wanted(text(req, "params.input.0.text"))
+    c.ongoing.insert(turn.clone(), message.clone())
+    if message == "disconnect" {
+        c.ended = true
+        return
+    }
+    if message == "expired login" {
+        put("${c.root}/account", "")
+        say(r#"{"method":"account/updated","params":{"authMode":null,"planType":null}}"#)
+        return
+    }
+    message_item(session, turn, "commentary", "Checking", "Checking elsewhere")
+    message_item(session, turn, "final_answer", "Draft", "")
+    if message == "event" && marked(c.root, "hit-limit") {
+        fail_turn(session, turn, "Usage limit reached", "\"usageLimitExceeded\"")
+        return
+    }
+    if message == "event" && marked(c.root, "hold-event") || message.starts_with("late ") { return }
+    if message == "drip" {
+        c.held.push(Held { mark: "drip", then: .More, session, turn, message })
+        return
+    }
+    if message == "fail task" {
+        fail_turn(session, turn, "The source is offline", "null")
+        return
+    }
+    if message.starts_with("build ") && c.build(session, turn, message) { return }
+    if message.starts_with("gate ") {
+        c.held.push(Held { mark: "release ${message}", then: .Finish, session, turn, message })
+        return
+    }
+    if message == "hold approval" {
+        c.approvals.push("cmd:reusable")
+        let item = "cmd-${turn}"
+        say(fill(r#"{"id":"cmd:reusable","method":"item/commandExecution/requestApproval","params":{"threadId":$,"turnId":$,"itemId":$,"startedAtMs":1000,"command":"echo simulated","cwd":$,"availableDecisions":["accept","decline","cancel"]}}"#, [session, turn, item, c.folder]))
+        return
+    }
+    if message is "wait chief" | "wait side" | "wait restart" | "hold normal" { return }
+    if message == "chain" || message == "event" && marked(c.root, "chain") {
+        mark(c.root, "chain")
+        message = delegate("Link", "quick task")
+    }
+    let (word, arguments) = cut(message, " ")
+    let tool = match word {
+        "delegate" => "start_thread"
+        "ask" => "ask_bot"
+        "list" => "list_bots"
+        "repeat" => "schedule"
+        "schedules" => "list_schedules"
+        "change" => "change_schedule"
+        _ => ""
+    }
+    if tool.is_empty() || arguments.is_empty() {
+        finish(session, turn, "Reply to ${message}")
+        return
+    }
+    assert tools.contains(tool)
+    c.call(tool, arguments, session, turn, message)
+}
+
+fn Codex.call(mut c: Codex, tool: str, arguments: str, session: str, turn: str, message: str) needs { std.sys.Stdio } {
+    let id = "call-${turn}"
+    c.calls.push(Ask { id: id.clone(), session: session.clone(), turn: turn.clone(), message: message.clone() })
+    say(fill(r#"{"id":$,"method":"item/tool/call","params":{"threadId":$,"turnId":$,"callId":$,"namespace":null,"tool":$,"arguments":%}}"#, [id, session, turn, id, tool, arguments]))
+}
+
+fn Codex.interrupt(mut c: Codex, id: str, req: std.json.Value) needs { Desk } {
+    let session = text(req, "params.threadId")
+    let turn = text(req, "params.turnId")
+    let message = c.ongoing.get(turn) ?? ""
+    assert !message.is_empty()
+    say(fill(r#"{"id":%,"result":{}}"#, [id]))
+    if message.starts_with("late ") {
+        let (_, arguments) = cut(message, " repeat ")
+        c.call("schedule", arguments, session, turn, message)
+    } else if message is "wait chief" | "wait side" {
+        mark(c.root, "interrupt ${message}")
+        c.held.push(Held { mark: "release ${message}", then: .Interrupt, session, turn, message })
+    } else {
+        turn_event(session, turn, "interrupted")
+    }
+}
+
+fn Codex.answered(mut c: Codex, req: std.json.Value) needs { Desk } {
+    let id = text(req, "id")
+    if c.approvals.contains(id) {
+        assert text(req, "result.decision") == "decline"
+        c.approvals.retain({ waiting => waiting != id })
+        return
+    }
+    let at = c.calls.find_index({ call => call.id == id }) ?? {
+        assert id == "a known request"
+        return
+    }
+    let call = c.calls.remove(at) ?? { return }
+    if call.message.starts_with("late ") {
+        turn_event(call.session, call.turn, "interrupted")
+        return
+    }
+    if !yes(req, "result.success") { unmark(c.root, "chain") }
+    assert text(req, "result.contentItems.0.type") == "inputText"
+    finish(call.session, call.turn, "Reply to ${call.message}")
+}
+
+fn Codex.handle(mut c: Codex, line: str) needs { Desk } {
+    let req = parse(line)
+    add_line("${c.root}/requests.jsonl", line)
+    let id = raw(req, "id")
+    match text(req, "method") {
+        "initialize" => {
+            c.experimental = yes(req, "params.capabilities.experimentalApi")
+            say(fill(r#"{"id":%,"result":{"userAgent":"codex/mock","codexHome":$,"platformFamily":"unix","platformOs":"linux"}}"#, [id, c.root]))
+        }
+        "initialized" => {}
+        "account/read" => {
+            let email = if marked(c.root, "account") { get("${c.root}/account") } else { ACCOUNT }
+            let account = if email.is_empty() { "null" } else { fill(r#"{"type":"chatgpt","email":$,"planType":"plus"}"#, [email]) }
+            say(fill(r#"{"id":%,"result":{"account":%,"requiresOpenaiAuth":true}}"#, [id, account]))
+        }
+        "account/rateLimits/read" => {
+            if marked(c.root, "no-usage") {
+                say(fill(r#"{"id":%,"error":{"code":-32603,"message":"failed to fetch codex rate limits"}}"#, [id]))
+                return
+            }
+            let main = r#"{"limitId":"codex","limitName":null,"primary":{"usedPercent":18,"windowDurationMins":300,"resetsAt":2000000000},"secondary":{"usedPercent":104,"windowDurationMins":10080,"resetsAt":null},"credits":{"hasCredits":true,"unlimited":false,"balance":"12.50"}}"#
+            let other = r#"{"limitId":"spark","limitName":"Spark","secondary":null,"credits":null,"primary":{"usedPercent":0,"windowDurationMins":null,"resetsAt":null}}"#
+            say(fill(r#"{"id":%,"result":{"ordinaryUsageAllowed":null,"rateLimits":%,"rateLimitsByLimitId":{"codex":%,"spark":%},"rateLimitResetCredits":null,"accountId":null,"rateLimitUpsell":null}}"#, [id, main, main, other]))
+        }
+        "model/list" => {
+            let model = r#"{"id":$,"model":$,"description":"Fixture model","displayName":$,"hidden":false,"isDefault":%,"defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"Fast"}]}"#
+            say(fill(r#"{"id":%,"result":{"data":[%,%],"nextCursor":null}}"#, [id, fill(model, [MODEL, MODEL, MODEL, "true"]), fill(model, [OTHER_MODEL, OTHER_MODEL, OTHER_MODEL, "false"])]))
+        }
+        "thread/start" | "thread/resume" => c.open_session(id, req)
+        "turn/start" => c.start_turn(id, req)
+        "turn/interrupt" => c.interrupt(id, req)
+        method => {
+            assert method == ""
+            c.answered(req)
+        }
+    }
+}
+
+fn stand_in_for_codex(root: str, folder: str) needs { Desk, std.os.Libc } {
+    let c = Codex { root: root.clone(), folder: folder.clone(), run: "${std.sys.Clock.wall().ns}" }
+    let input = std.bytes.Bytes.new()
+    while !c.ended {
+        c.release()
+        if next_line(mut input) is .Some(line) {
+            c.handle(line)
+            continue
+        }
+        let ready = std.os.poll_batch(0, std.os.POLLIN)
+        let found = std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), if c.held.is_empty() { -1 } else { 5 }) ?? 0i32
+        if found > 0 && (std.sys.Stdio.read_in(mut input) ?? 0u64) == 0 { return }
+    }
+}

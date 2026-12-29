@@ -1,0 +1,15 @@
+namespace e2e.stand_in
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let given = std.os.args()
+    if given.len() < 3 {
+        std.sys.Stdio.eprintln("usage: stand-in codex|claude ROOT FOLDER [ARGS...]\n       stand-in live-codex ROOT PROGRAM tools|no-tools [ARGS...]")
+        return 2
+    }
+    let rest = given.slice(3, given.len())
+    if given[0] == "live-codex" { return e2e.forward_codex(given[1], given[2], given[3] == "tools", given.slice(4, given.len())) }
+    if given[0] == "claude" { return e2e.stand_in_for_claude(given[1], rest) }
+    assert rest.len() > 2 && rest[0] == "app-server" && rest[1] == "--listen" && rest[2] == "stdio://"
+    e2e.stand_in_for_codex(given[1], given[2])
+    0
+}
