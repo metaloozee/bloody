@@ -41,7 +41,7 @@ Beside a conversation, the sidebar is halfway between `ground` and `surface`, wi
 | `surface` | `#ededf0` | `#2a2a2b` | Bot messages, the composer, requests for approval, sheets, dividers |
 | `ink` | `#161617` | `#f3f3f4` | Text, primary buttons, selection, focus ring |
 | `muted` | `#5c5c5f` | `#a9a9ab` | State and times |
-| `accent` | `#cf1b36` | `#cf1b36` | The user’s messages, unread counts |
+| `accent` | `#cf1b36` | `#cf1b36` | The user’s messages, unread counts, a limit with 10% or less left |
 
 Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows. The window’s own frame is the one exception.
 
@@ -61,8 +61,8 @@ Draw a fill or an outline only around a message or something the user can act on
 - **New bot.** Asks for a portrait, a name, instructions, permissions and a model. Permissions start at **Approve for me** and the model at the open bot’s. **Full access** is confirmed before the bot is created.
 - **Request for approval.** Requests that wait together appear one after another in the same place. One accepts an answer half a second after it appears, so a double click on the last can’t approve it unread.
 - **Composer.** Grows with its text up to 144 px, then scrolls.
-- **Usage.** Has a section for each installed provider, with one line for each limit it reports, plus any credit balance.
-- **Icons.** Three places have them. In a header or the composer, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. Rows, sheets and buttons with a name have none, and nothing has an arrow to say it opens. Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`.
+- **Usage.** Has a section for each installed provider, headed by its logo and name. Each limit it reports has its name, how much is left in words and as a bar, and when it resets. Any credit balance comes last.
+- **Icons.** Four places have them. In a header or the composer, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. In Usage, a provider’s logo stands beside its name. Other rows, sheets and buttons with a name have none, and nothing has an arrow to say it opens. Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`. The provider logos are from Simple Icons, under CC0.
 - **Ended work.** A turn that ends without a reply leaves one line in `muted` text at the left of the column, without a bubble, after the request it belongs to. Its text can be selected. It gives the outcome, then the reason. A partial reply keeps its bubble above the line. The same reason isn’t repeated below the conversation. A failed or interrupted turn counts as unread once, partial reply included. A stopped one doesn’t. [ADR 0005](../adr/0005-ended-work-leaves-a-line.md)
 - **Unsent drafts.** Text left in a composer is there again when the conversation or the window is next opened, with the caret at its end. Each conversation has its own, side threads included. Sending or deleting the text clears it. Nothing else marks a conversation that has a draft.
 

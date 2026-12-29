@@ -23,5 +23,8 @@
     <file alias="icons/scalable/actions/bloody-restore-symbolic.svg">icons/bloody-restore-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-file-symbolic.svg">icons/bloody-file-symbolic.svg</file>
     <file alias="icons/scalable/actions/bloody-terminal-symbolic.svg">icons/bloody-terminal-symbolic.svg</file>
+    <!-- OpenAI and Claude marks from Simple Icons (CC0 1.0). They stay trademarks of their owners and only name the provider. -->
+    <file alias="icons/scalable/actions/bloody-codex-symbolic.svg">icons/bloody-codex-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bloody-claude-symbolic.svg">icons/bloody-claude-symbolic.svg</file>
   </gresource>
 </gresources>

@@ -73,12 +73,13 @@ static GHashTable *conversations;
 static GList *sheets;
 /* The programs that run bots, each with the account signed in to it. */
 typedef struct {
-  const char *name;
+  const char *name, *logo;
   char *account, *connection, *usage, *reason, *credits;
   GPtrArray *limits;
   gboolean connected, installed;
 } Provider;
-static Provider providers[] = {{.name = "Codex"}, {.name = "Claude"}};
+static Provider providers[] = {{.name = "Codex", .logo = "bloody-codex-symbolic"},
+                               {.name = "Claude", .logo = "bloody-claude-symbolic"}};
 typedef struct {
   guint provider;
   char *id, *name;
@@ -1634,31 +1635,55 @@ static char *reset_time(gint64 at) {
   return g_date_time_format(then, today ? "resets at %H:%M"
                                         : week ? "resets %A at %H:%M" : "resets %-d %B");
 }
-static void fill_provider(Provider *p) {
-  Widget *section = box(GTK_ORIENTATION_VERTICAL, 0);
+enum { NEARLY_USED_UP = 10, LEAST_RED = 2, TALLEST_USAGE = 480, AROUND_USAGE = 200 };
+static int usage_height(void) {
+  return CLAMP(gtk_widget_get_allocated_height(window) - AROUND_USAGE, AROUND_USAGE, TALLEST_USAGE);
+}
+static void add_limit(Widget *section, const Limit *l, GtkSizeGroup *times) {
+  g_autofree char *name = limit_name(l), *when = reset_time(l->resets_at);
+  g_autofree char *left = g_strdup_printf("%u%% left", l->left);
+  Widget *limit = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(limit, "limit");
+  add(section, limit, 0);
+  sheet_line(limit, name, left, FALSE);
+  Widget *line = box(GTK_ORIENTATION_HORIZONTAL, 12), *bar = gtk_progress_bar_new(), *time = label(when ? when : "", "muted");
+  gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(bar), MAX(l->left, LEAST_RED) / 100.0);
+  gtk_widget_set_valign(bar, GTK_ALIGN_CENTER);
+  set_class(bar, "low", l->left <= NEARLY_USED_UP);
+  g_autofree char *spoken = g_strdup_printf("%s, %s", name, left);
+  accessible_name(bar, spoken);
+  gtk_label_set_xalign(GTK_LABEL(time), 1);
+  gtk_size_group_add_widget(times, time);
+  style(line, "line");
+  add(line, bar, 1);
+  add(line, time, 0);
+  add(limit, line, 0);
+}
+static void fill_provider(Provider *p, GtkSizeGroup *times) {
+  Widget *section = box(GTK_ORIENTATION_VERTICAL, 0), *heading = box(GTK_ORIENTATION_HORIZONTAL, 8);
   add(usage_list, section, 0);
-  sheet_line(section, p->name, "", TRUE);
+  style(heading, "line");
+  add(heading, gtk_image_new_from_icon_name(p->logo, GTK_ICON_SIZE_BUTTON), 0);
+  add(heading, label(p->name, "title"), 0);
+  add(section, heading, 0);
   const char *note = !p->connected ? p->connection : !*p->usage ? "Loading…" : p->reason;
   if (p->connected && !strcmp(p->usage, "ready") && !p->limits->len && !*p->credits && !*p->reason)
     note = "No limits reported for this account.";
   if (*note)
     add(section, wrapped(note, "note", 40), 0);
-  for (guint i = 0; p->connected && i < p->limits->len; i++) {
-    Limit *l = g_ptr_array_index(p->limits, i);
-    g_autofree char *name = limit_name(l), *when = reset_time(l->resets_at);
-    g_autofree char *left = g_strdup_printf("%u%% left%s%s", l->left, when ? ", " : "", when ? when : "");
-    sheet_line(section, name, left, FALSE);
-  }
+  for (guint i = 0; p->connected && i < p->limits->len; i++)
+    add_limit(section, g_ptr_array_index(p->limits, i), times);
   if (p->connected && *p->credits)
     sheet_line(section, "Credits", p->credits, FALSE);
 }
 static void fill_usage(void) {
   clear(usage_list);
+  g_autoptr(GtkSizeGroup) times = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
   for (guint i = 0; i < G_N_ELEMENTS(providers); i++)
     if (providers[i].installed)
-      fill_provider(&providers[i]);
+      fill_provider(&providers[i], times);
   gtk_widget_show_all(usage_list);
-  fit_height(usage_list, sheet_width() - 16, 400);
+  fit_height(usage_list, sheet_width() - 16, usage_height());
 }
 static void ask_usage(void) {
   if ((providers[0].connected || providers[1].connected) && !usage_asked)
@@ -1675,7 +1700,7 @@ static void show_usage(Widget *w, void *unused) {
   Sheet *sheet = new_sheet("Usage", NULL, "Done");
   add(sheet->body, wrapped("Usage", "heading", 40), 0);
   usage_list = box(GTK_ORIENTATION_VERTICAL, 16);
-  add(sheet->body, detail_scroll("Usage", usage_list, 400), 0);
+  add(sheet->body, detail_scroll("Usage", usage_list, usage_height()), 0);
   fill_usage();
   refresh_usage(NULL);
   guint timer = g_timeout_add_seconds(60, refresh_usage, NULL);

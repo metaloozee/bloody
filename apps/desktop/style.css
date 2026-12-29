@@ -80,6 +80,13 @@ label { border-radius: 8px; }
 .viewer { padding: 0 8px 8px; }
 .viewer textview, .command { font-family: "Geist Mono", monospace; }
 
+.limit { padding: 4px 0; }
+.limit .line { padding: 0 8px; }
+progressbar trough, progressbar progress { min-width: 0; min-height: 4px; border: none; border-radius: 8px; }
+progressbar trough { background-color: @ground; }
+progressbar progress { background-color: @ink; }
+progressbar.low progress { background-color: @accent; }
+
 .shade { background-color: alpha(@ground, 0.7); }
 .clear { background-color: transparent; }
 .card { padding: 16px 8px; border-radius: 12px; background-color: @surface; }
