@@ -8,15 +8,15 @@ This specification sets the desktop layout and visual scale. [ADR 0001](../adr/0
 | --- | --- |
 | Sidebar, 240 px | The sidebar toggle, then one row per bot with its portrait, name, a … while it works and its unread count, Bloody first. The open bot’s row is filled, more strongly than on hover, and its name is semibold. **New bot**, **Usage** and **Appearance** stay at the bottom. |
 | Conversation | A message column up to 720 px wide, with the composer below. The header holds the bot’s name and its settings. It also holds the bot’s activity, once there is some. The sidebar toggle joins it when the sidebar is hidden. |
-| Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the bot’s activity takes its place while open. |
+| Right pane | The open side thread with its own composer. Its header holds a back arrow, which closes the thread or returns to the thread it was opened from, the title and **Share result** when there is a result to share. A file preview or the bot’s activity takes its place while open. It starts at half the space it shares with the conversation, within the limits below. Dragging the line between them resizes it, and a double click on the line goes back to half. |
 
 | Window width | Behavior |
 | --- | --- |
 | Over 1180 px | Sidebar, conversation and side thread fit together. |
 | 640–1180 px | Opening a side thread hides the sidebar. The toggle brings it back. |
-| Under 640 px | One region shows at a time. Closing a side thread returns to its parent. |
+| Under 640 px | One region shows at a time, so there is nothing to resize. Closing a side thread returns to its parent. |
 
-Beside a conversation, the sidebar is halfway between `ground` and `surface`, with a 1 px `surface` line at its edge. The same line separates the right pane. When the sidebar fills the window it has neither.
+Beside a conversation, the sidebar is halfway between `ground` and `surface`, with a 1 px `surface` line at its edge. The same line separates the right pane. Neither side of it gets narrower than 400 px while the window has room for both. With less, they share it evenly, as far as their cards allow. The right pane gets no wider than 752 px, a full message column with its margins. When the sidebar fills the window it has neither.
 
 ## Window
 
@@ -24,7 +24,7 @@ Beside a conversation, the sidebar is halfway between `ground` and `surface`, wi
 - **Maximizing and restoring.** The window keeps its old picture until the new size is laid out, then shows it complete in one frame. If the desktop doesn’t change the size within 100 ms, drawing goes on as before.
 - **Opening.** The window appears once the workspace is loaded, usually within half a second, at its last size. After 1.5 seconds it opens anyway and says what it is waiting for. A second launch raises the open window.
 - **Appearance.** A menu above its row offers Light, Dark and System. System follows the desktop’s color scheme while the window is open. Desktops that don’t report one use their GTK theme.
-- **Preferences.** Appearance and size are in `$XDG_CONFIG_HOME/bloody/window.ini`. They belong to the computer, not to the workspace.
+- **Preferences.** Appearance, size and the right pane’s width are in `$XDG_CONFIG_HOME/bloody/window.ini`. They belong to the computer, not to the workspace.
 
 ## Scale
 
@@ -81,16 +81,18 @@ Draw a fill or an outline only around a message or something the user can act on
 | --- | --- |
 | A button, card, radio button, check box or menu row that can be used | Hand |
 | A text field, all the way to its edges, or a message whose text can be selected | Text |
+| The line between the conversation and the right pane | Resize |
 | Anything else, controls that can’t be used now included | Arrow |
 
 ## Motion
 
-Motion shows where something came from or went. It never delays input: a control works from its first frame, and what is closing can’t be clicked. A change that arrives midway continues from where things are. Only position and opacity move, so no frame needs a new layout.
+Motion shows where something came from or went. It never delays input: a control works from its first frame, and what is closing can’t be clicked. A change that arrives midway continues from where things are. Only position and opacity move, so no frame needs a new layout. Dragging the right pane’s edge is the exception: both sides are laid out again at each step, so the edge stays under the pointer.
 
 | Change | Motion |
 | --- | --- |
 | A sheet opens or closes | The dimming fades and the card fades with an 8 px rise, 200 ms. Closing reverses it in 150 ms. A sheet that opens another swaps with it at once over the same dimming. |
-| The sidebar or right pane opens or closes | It fades in from its own side over 24 px and the conversation glides to its new place, 200 ms. A closing sidebar fades back out in 150 ms. A closing right pane goes at once. |
+| The sidebar or right pane opens or closes | It fades in from its own side over 24 px and the conversation glides to its new place, 200 ms. Closing, it fades back out toward that side in 150 ms while the conversation glides. |
+| One right pane replaces another | They crossfade in place. The old one is gone in 150 ms. |
 | A message arrives | It fades in while the list above is carried up, 200 ms. |
 | Work state, a request for approval or a recovery button appears | It fades in, 200 ms. A request also rises 8 px. |
 | The theme changes | The old and new window crossfade, 200 ms. |
@@ -111,4 +113,5 @@ Everything works without a pointer. Use GTK’s own buttons, entries, radio butt
 - **Scrolling.** An area with no controls in it is a stop only while it has more than it shows. Up and Down scroll it.
 - **Sheets.** Tab and the arrow keys stay inside. Focus starts on the first field, the choice in use, or **Cancel** in a confirmation. It returns to the button that opened the sheet.
 - **When a control goes away.** Focus moves to what replaced it: the other sidebar toggle, **Resume** for **Pause**, the next memory. Otherwise it moves to the composer of the same pane. `keep_focus` in `gtk.c` catches every other case.
+- **Resizing.** The line before the right pane is a stop. Left and Right move it 24 px.
 - **Panes.** Opening one moves focus into it. Closing it returns focus to the button that opened it, or to the composer.

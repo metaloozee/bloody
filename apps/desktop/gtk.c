@@ -759,6 +759,187 @@ static Widget *header(Widget *parent, guint region) {
   add(parent, handle, 0);
   return bar;
 }
+typedef struct {
+  GtkContainer parent;
+  Widget *parts[4];
+} Split;
+typedef struct {
+  GtkContainerClass parent;
+} SplitClass;
+G_DEFINE_TYPE(Split, split, GTK_TYPE_CONTAINER)
+enum { DIVIDER_WIDTH = 9, LEAST_PANE = 400, WIDEST_PANE = 752, PANE_STEP = 24 };
+static Widget *divider;
+static int chosen_pane;
+static int least_width(Widget *w) {
+  int least;
+  gtk_widget_get_preferred_width(w, &least, NULL);
+  return least;
+}
+static int pane_width(Widget *left, Widget *right, int room) {
+  int both = room - DIVIDER_WIDTH, comfortable = MIN(LEAST_PANE, both / 2);
+  int most = MIN(both - MAX(least_width(left), comfortable), WIDEST_PANE), least = MAX(least_width(right), MIN(comfortable, most));
+  return CLAMP(chosen_pane ? chosen_pane : both / 2, least, MAX(least, most));
+}
+static Widget *right_pane(void) {
+  return gtk_widget_get_visible(viewer.box) ? viewer.box : panels[1].box;
+}
+static GType split_child(GtkContainer *c) {
+  return GTK_TYPE_WIDGET;
+}
+static void split_add(GtkContainer *c, Widget *child) {
+  Split *split = (Split *)c;
+  for (guint i = 0; i < G_N_ELEMENTS(split->parts); i++)
+    if (!split->parts[i]) {
+      split->parts[i] = child;
+      gtk_widget_set_parent(child, GTK_WIDGET(c));
+      return;
+    }
+}
+static void split_remove(GtkContainer *c, Widget *child) {
+  Split *split = (Split *)c;
+  for (guint i = 0; i < G_N_ELEMENTS(split->parts); i++)
+    if (split->parts[i] == child) {
+      split->parts[i] = NULL;
+      gtk_widget_unparent(child);
+    }
+}
+static void split_forall(GtkContainer *c, gboolean internals, GtkCallback call, gpointer data) {
+  for (guint i = 0; i < G_N_ELEMENTS(((Split *)c)->parts); i++)
+    if (((Split *)c)->parts[i])
+      call(((Split *)c)->parts[i], data);
+}
+static void split_request_width(Widget *w, int *least, int *natural) {
+  *least = *natural = 0;
+  for (guint i = 0; i < G_N_ELEMENTS(((Split *)w)->parts); i++) {
+    Widget *part = ((Split *)w)->parts[i];
+    int a, b;
+    if (!part || !gtk_widget_get_visible(part))
+      continue;
+    gtk_widget_get_preferred_width(part, &a, &b);
+    *least += a;
+    *natural += b;
+  }
+}
+static void split_request_height(Widget *w, int *least, int *natural) {
+  *least = *natural = 0;
+  for (guint i = 0; i < G_N_ELEMENTS(((Split *)w)->parts); i++) {
+    Widget *part = ((Split *)w)->parts[i];
+    int a, b;
+    if (!part || !gtk_widget_get_visible(part))
+      continue;
+    gtk_widget_get_preferred_height(part, &a, &b);
+    *least = MAX(*least, a);
+    *natural = MAX(*natural, b);
+  }
+}
+static void split_allocate(Widget *w, GtkAllocation *room) {
+  Widget *left = panels[0].box, *right = right_pane();
+  gtk_widget_set_allocation(w, room);
+  GtkAllocation first = *room, edge = *room, second = *room;
+  if (gtk_widget_get_visible(left) && gtk_widget_get_visible(right)) {
+    second.width = pane_width(left, right, room->width);
+    edge.width = DIVIDER_WIDTH;
+    first.width = room->width - edge.width - second.width;
+    edge.x += first.width;
+    second.x = edge.x + edge.width;
+  }
+  if (gtk_widget_get_visible(left))
+    gtk_widget_size_allocate(left, &first);
+  if (gtk_widget_get_visible(divider))
+    gtk_widget_size_allocate(divider, &edge);
+  if (gtk_widget_get_visible(right))
+    gtk_widget_size_allocate(right, &second);
+}
+static void split_class_init(SplitClass *type) {
+  GtkContainerClass *c = GTK_CONTAINER_CLASS(type);
+  GtkWidgetClass *w = GTK_WIDGET_CLASS(type);
+  c->child_type = split_child;
+  c->add = split_add;
+  c->remove = split_remove;
+  c->forall = split_forall;
+  w->get_preferred_width = split_request_width;
+  w->get_preferred_height = split_request_height;
+  w->size_allocate = split_allocate;
+}
+static void split_init(Split *split) {
+  gtk_widget_set_has_window(GTK_WIDGET(split), FALSE);
+}
+static void save_preferences(void);
+static GKeyFile *preferences;
+static void load_preview(void);
+static void choose_pane(int width) {
+  Widget *left = panels[0].box, *right = right_pane();
+  chosen_pane = width;
+  if (width)
+    chosen_pane = pane_width(left, right, gtk_widget_get_allocated_width(views));
+  for (guint i = 0; i < G_N_ELEMENTS(panels); i++)
+    move_to(panels[i].body, AT_REST, 0);
+  move_to(viewer.body, AT_REST, 0);
+  gtk_widget_queue_resize(views);
+}
+static void keep_pane(void) {
+  g_key_file_set_integer(preferences, "window", "pane", chosen_pane);
+  save_preferences();
+  replace(&viewer.shown, "", 0);
+  if (viewer.kind == PREVIEW)
+    load_preview();
+}
+static gboolean divider_event(Widget *w, GdkEvent *event, gpointer unused) {
+  static double grabbed_at;
+  static int width;
+  static gboolean held;
+  if (event->type == GDK_ENTER_NOTIFY) {
+    gtk_widget_set_state_flags(w, GTK_STATE_FLAG_PRELIGHT, FALSE);
+  } else if (event->type == GDK_LEAVE_NOTIFY) {
+    gtk_widget_unset_state_flags(w, GTK_STATE_FLAG_PRELIGHT);
+  } else if (event->type == GDK_2BUTTON_PRESS && event->button.button == 1) {
+    held = FALSE;
+    gtk_widget_unset_state_flags(w, GTK_STATE_FLAG_ACTIVE);
+    choose_pane(0);
+    keep_pane();
+  } else if (event->type == GDK_BUTTON_PRESS && event->button.button == 1) {
+    held = TRUE;
+    grabbed_at = event->button.x_root;
+    width = gtk_widget_get_allocated_width(right_pane());
+    gtk_widget_set_state_flags(w, GTK_STATE_FLAG_ACTIVE, FALSE);
+  } else if (event->type == GDK_MOTION_NOTIFY && held) {
+    choose_pane(MAX(1, width - (int)round(event->motion.x_root - grabbed_at)));
+  } else if ((event->type == GDK_BUTTON_RELEASE && event->button.button == 1) || event->type == GDK_GRAB_BROKEN) {
+    if (held && gtk_widget_get_allocated_width(right_pane()) != width)
+      keep_pane();
+    held = FALSE;
+    gtk_widget_unset_state_flags(w, GTK_STATE_FLAG_ACTIVE);
+  } else if (event->type == GDK_KEY_PRESS &&
+             (event->key.keyval == GDK_KEY_Left || event->key.keyval == GDK_KEY_Right)) {
+    int step = event->key.keyval == GDK_KEY_Left ? PANE_STEP : -PANE_STEP;
+    choose_pane(MAX(1, gtk_widget_get_allocated_width(right_pane()) + step));
+    keep_pane();
+  } else {
+    return FALSE;
+  }
+  return TRUE;
+}
+static void show_resize_cursor(Widget *w, gpointer unused) {
+  g_autoptr(GdkCursor) cursor = gdk_cursor_new_from_name(gtk_widget_get_display(w), "col-resize");
+  gdk_window_set_cursor(gtk_widget_get_window(w), cursor);
+}
+static Widget *new_divider(void) {
+  Widget *w = gtk_event_box_new(), *edge = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(w, "divider");
+  style(edge, "edge");
+  gtk_widget_set_size_request(edge, 1, -1);
+  gtk_widget_set_halign(edge, GTK_ALIGN_CENTER);
+  gtk_widget_set_size_request(w, DIVIDER_WIDTH, -1);
+  gtk_container_add(GTK_CONTAINER(w), edge);
+  gtk_widget_set_can_focus(w, TRUE);
+  accessible_name(w, "Resize panes");
+  atk_object_set_role(gtk_widget_get_accessible(w), ATK_ROLE_SEPARATOR);
+  gtk_widget_add_events(w, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_BUTTON1_MOTION_MASK |
+                               GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK | GDK_KEY_PRESS_MASK);
+  g_signal_connect(w, "event", G_CALLBACK(divider_event), NULL);
+  g_signal_connect(w, "realize", G_CALLBACK(show_resize_cursor), NULL);
+  return w;
+}
 static int width_without_shadow(void) {
   return gtk_widget_get_allocated_width(stage);
 }
@@ -796,6 +977,10 @@ static void arrange(gboolean animate) {
   animate = animate && changed;
   if (animate && regions[0].had && !open && !narrow)
     leave_ghost(roster, motion(roster)->at.alpha, -PANE_TRAVEL, 0, EXIT_MS, FALSE);
+  gboolean replaced = regions[2].show || regions[3].show;
+  for (guint i = 2; animate && !narrow && i < G_N_ELEMENTS(regions); i++)
+    if (regions[i].had && !regions[i].show)
+      leave_ghost(regions[i].body, motion(regions[i].body)->at.alpha, replaced ? 0 : PANE_TRAVEL, 0, EXIT_MS, !replaced);
   gtk_widget_set_hexpand(sidebar, narrow);
   set_class(sidebar, "beside", !narrow);
   gtk_widget_set_visible(sidebar, open);
@@ -803,6 +988,7 @@ static void arrange(gboolean animate) {
   gtk_widget_set_visible(panels[0].box, !(narrow && two));
   gtk_widget_set_visible(panels[1].box, has_side && !viewer.kind);
   gtk_widget_set_visible(viewer.box, viewer.kind != NOTHING);
+  gtk_widget_set_visible(divider, two && !narrow);
   gtk_widget_set_visible(show_sidebar, !open);
   for (guint i = 0; animate && i < G_N_ELEMENTS(regions); i++)
     if (!regions[i].had && regions[i].show)
@@ -919,9 +1105,8 @@ static void load_preview(void) {
   g_autofree char *type = g_content_type_guess(viewer.path, NULL, 0, NULL);
   if (g_str_has_prefix(type, "image/") && size <= 32 * 1024 * 1024) {
     int width, height;
-    int room = MAX(200, gtk_widget_get_allocated_width(views) / 2 - 32);
-    if (gtk_widget_get_allocated_width(window) < NARROW)
-      room = gtk_widget_get_allocated_width(window) - 32;
+    int all = gtk_widget_get_allocated_width(views);
+    int room = (gtk_widget_get_visible(divider) ? pane_width(panels[0].box, viewer.box, all) : all) - 32;
     if (gdk_pixbuf_get_file_info(viewer.path, &width, &height) && width > 0 && height > 0) {
       int scale = gtk_widget_get_scale_factor(window);
       g_autoptr(GdkPixbuf) art = gdk_pixbuf_new_from_file_at_size(
@@ -2152,6 +2337,7 @@ static void build_viewer(void) {
   glide_wheel(viewer.scroll);
   ring(viewer.text, viewer.scroll);
   Widget *pictures = scroller("Picture");
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(pictures), GTK_POLICY_EXTERNAL, GTK_POLICY_AUTOMATIC);
   gtk_container_add(GTK_CONTAINER(pictures), viewer.image);
   add(body, viewer.scroll, 1);
   add(body, pictures, 1);
@@ -3060,7 +3246,6 @@ static void follow_desktop(void) {
                          NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, scheme_read, NULL);
 }
 /* Window preferences belong to this computer, so they stay out of the workspace. */
-static GKeyFile *preferences;
 static char *preferences_path(void) {
   return g_build_filename(g_get_user_config_dir(), "bloody", "window.ini", NULL);
 }
@@ -3072,6 +3257,7 @@ static void load_preferences(void) {
   for (guint i = 0; chosen && i < G_N_ELEMENTS(appearances); i++)
     if (!strcmp(chosen, appearances[i]))
       appearance = i;
+  chosen_pane = MAX(0, g_key_file_get_integer(preferences, "window", "pane", NULL));
 }
 static void save_preferences(void) {
   g_autofree char *path = preferences_path(), *folder = g_path_get_dirname(path);
@@ -3307,15 +3493,17 @@ int main(int argc, char **argv) {
   sidebar_link(links, "bloody-usage-symbolic", "Usage", G_CALLBACK(show_usage));
   appearance_menu(links);
   add(list, links, 0);
-  views = box(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_set_homogeneous(GTK_BOX(views), TRUE);
+  views = g_object_new(split_get_type(), NULL);
+  divider = new_divider();
   build_viewer();
   add(root, views, 1);
   for (int i = 0; i < 2; i++) {
     panel(&panels[i], i);
-    add(views, panels[i].box, 1);
+    gtk_container_add(GTK_CONTAINER(views), panels[i].box);
+    if (!i)
+      gtk_container_add(GTK_CONTAINER(views), divider);
   }
-  add(views, viewer.box, 1);
+  gtk_container_add(GTK_CONTAINER(views), viewer.box);
   fill_controls();
   shade = box(GTK_ORIENTATION_VERTICAL, 0);
   style(shade, "shade");
