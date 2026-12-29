@@ -1,0 +1,159 @@
+namespace e2e
+
+@derive(std.Json)
+struct Fields {
+    text: str = ""
+    index: u64 = 0
+    @std.Json(omit_empty)
+    model: str = ""
+    @std.Json(omit_empty)
+    provider: str = ""
+    @std.Json(omit_empty)
+    mode: str = ""
+    @std.Json(omit_empty)
+    role: str = ""
+    @std.Json(omit_empty)
+    token: str = ""
+    face: u64 = 0
+    id: u64 = 0
+    always: bool = false
+}
+
+@derive(std.Json)
+struct Opened { open: u64 = 0, side: u64 = 0, token: str = "" }
+
+struct Client {
+    raw: i32
+    root: str
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    last: bots.Workspace = bots.Workspace { threads: [] }
+    opened: Opened = Opened {}
+}
+
+fn Client.tell(mut c: Client, op: str, fields: Fields = Fields {}) needs { World } {
+    let rest = std.json.encode(fields)
+    let line = fill(r#"{"op":$,%"#, [op, rest[1..rest.len()]])
+    for unset in [r#","text":"""#, r#","index":0"#, r#","face":0"#, r#","id":0"#, r#","always":false"#] { line = line.replace(unset, "") }
+    let fd = std.os.from_raw(c.raw)
+    std.sys.Net.send(fd, "${line}\n") ?? { give_up("Can’t send ${op}") }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn Client.hear(mut c: Client, until: u64) -> bool needs { World } {
+    let fd = std.os.from_raw(c.raw)
+    std.sys.Net.set_nonblocking(fd, true) ?? {}
+    let got: u64 = 0
+    while got == 0 && std.sys.Clock.now() < until {
+        got = try { std.sys.Net.recv_upto(fd, mut c.inbox, 1048576)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            std.sys.IoError { .. } => 0
+        }
+        if got == 0 { break }
+    }
+    std.sys.Net.set_nonblocking(fd, false) ?? {}
+    let _ = std.os.into_raw(move fd)
+    got > 0
+}
+
+fn Client.give_up(c: Client, why: str) needs { World } {
+    if marked(c.root, "tool-activity") { give_up("Codex attempted a tool call or requested input") }
+    give_up(why)
+}
+
+fn Client.wait_within(mut c: Client, seconds: u64, label: str, ready: bots.Workspace -> bool) -> bots.Workspace needs { World } {
+    let until = std.sys.Clock.now() + seconds * 1000000000
+    while std.sys.Clock.now() < until {
+        let line = next_line(mut c.inbox) ?? {
+            if !c.hear(until) { break }
+            continue
+        }
+        if line.starts_with("{\"open\":") {
+            c.opened = std.json.decode<Opened>(line) ?? Opened {}
+            continue
+        }
+        c.last = std.json.decode<bots.Workspace>(line) ?? {
+            give_up("The service published a workspace that can’t be read")
+            bots.fresh()
+        }
+        if ready(c.last) { return c.last.clone() }
+    }
+    let seen = "Timed out or disconnected waiting for ${label}. Models=${c.last.models.len()}"
+    for t in c.last.threads { seen.push("\n  ${t.name}: busy=${t.busy} state=${t.state} status=${t.status} approval=${!t.approval.is_empty()} draft=${!t.draft.is_empty()} messages=${t.history.len()}") }
+    c.give_up(seen)
+    c.last.clone()
+}
+
+fn Client.wait(mut c: Client, label: str, ready: bots.Workspace -> bool) -> bots.Workspace needs { World } {
+    c.wait_within(5, label, ready)
+}
+
+fn Client.thread(mut c: Client, index: u64, label: str, ready: bots.Thread -> bool) -> bots.Thread needs { World } {
+    let w = c.wait(label, { w => index < w.threads.len() && ready(w.threads[index]) })
+    w.threads[index].clone()
+}
+
+fn Client.connected(mut c: Client) -> bots.Workspace needs { World } {
+    c.wait("Codex discovery", { w => w.connected && w.models.len() == 2 && w.models[0] == MODEL && w.models[1] == OTHER_MODEL })
+}
+
+fn Client.configure(mut c: Client, index: u64, mode: bots.Permission, model: str) -> bots.Thread needs { World } {
+    c.tell("settings", index: index, model: model.clone(), mode: mode_name(mode))
+    c.thread(index, "${mode_name(mode)} settings", { t => t.model == model && t.permission == mode && !t.pending_settings })
+}
+
+fn mode_name(mode: bots.Permission) -> str {
+    match mode {
+        .AskMe => "AskMe"
+        .ApproveForMe => "ApproveForMe"
+        .FullAccess => "FullAccess"
+    }
+}
+
+fn Client.acknowledge_fresh(mut c: Client, index: u64) needs { World } {
+    if !c.last.threads[index].fresh_required { return }
+    c.tell("fresh", index: index)
+    let _ = c.thread(index, "approval to start fresh", { t => !t.fresh_required })
+}
+
+fn Client.onboard(mut c: Client) needs { World } {
+    c.tell("send", text: "ChiefPreference")
+    c.tell("send", text: "ChiefPurpose")
+    let _ = c.wait("onboarding completion", { w => w.onboarding == 2 })
+}
+
+fn Client.settle_in(mut c: Client, mode: bots.Permission) needs { World } {
+    let _ = c.connected()
+    c.onboard()
+    let _ = c.configure(0, mode, MODEL)
+}
+
+fn Client.reply(mut c: Client, index: u64, said: str) -> bots.Thread needs { World } {
+    c.tell("send", text: said.clone(), index: index)
+    c.thread(index, "reply to ${said}", { t => !t.busy && last_text(t) == "Reply to ${said}" })
+}
+
+fn last_text(t: bots.Thread) -> str {
+    if t.history.is_empty() { return "" }
+    t.history[t.history.len() - 1].text.clone()
+}
+
+fn texts(t: bots.Thread) -> Vec<str> { [m.text.clone() for m in t.history] }
+
+fn count(t: bots.Thread, said: str) -> u64 { [m.mine for m in t.history if m.text == said].len() }
+
+fn Client.reported(mut c: Client, index: u64, times: u64) -> bots.Thread needs { World } {
+    c.thread(index, "${times} conclusions", { t => !t.busy && !t.wake && count(t, "Reply to event") == times })
+}
+
+fn Client.claude_ready(mut c: Client, account: str) needs { World } {
+    if c.last.claude.connected && c.last.claude.account == account { return }
+    let _ = c.wait("Claude discovery", { w => w.claude.connected && w.claude.account == account })
+}
+
+fn Client.use_claude(mut c: Client, index: u64, mode: bots.Permission, model: str) needs { World } {
+    c.tell("settings", index: index, model: model.clone(), mode: mode_name(mode), provider: "Claude")
+    let _ = c.thread(index, "Claude with ${mode_name(mode)}", { t => t.provider == .Claude && t.model == model && t.permission == mode && !t.pending_settings })
+}

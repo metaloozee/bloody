@@ -1,0 +1,56 @@
+namespace e2e
+
+@repr(transparent) struct Database { priv raw: u64 }
+@repr(transparent) struct Statement { priv raw: u64 }
+
+extern service Sqlite {
+    fn open(path: std.ffi.CStr, mut db: Option<Database>) -> i32 = "sqlite3_open"
+    fn close(db: Database) -> i32 = "sqlite3_close"
+    fn exec(db: Database, sql: std.ffi.CStr, row: Option<std.ffi.Ptr<u8>>, context: Option<std.ffi.Ptr<u8>>, message: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_exec"
+    fn prepare(db: Database, sql: std.ffi.CStr, len: i32, mut statement: Option<Statement>, rest: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_prepare_v2"
+    fn step(statement: Statement) -> i32 = "sqlite3_step"
+    fn columns(statement: Statement) -> i32 = "sqlite3_column_count"
+    fn column(statement: Statement, at: i32) -> Option<std.ffi.CStr> = "sqlite3_column_text"
+    fn finish(statement: Statement) -> i32 = "sqlite3_finalize"
+}
+
+const CONSTRAINT: i32 = 19
+
+@inline fn with_database(path: str, work: Database -> ()) needs { std.sys.Stdio, Sqlite, std.mem.Arena } {
+    let found: Option<Database> = .None
+    let opened = Sqlite.open(std.ffi.CStr.from_str(path) ?? { return give_up("Bad path") }, mut found)
+    let .Some(db) = found else { return give_up("Can’t open ${path}") }
+    if opened != 0 { give_up("Can’t open ${path}") }
+    work(db)
+    if Sqlite.close(db) != 0 { give_up("Can’t close ${path}") }
+}
+
+fn execute(path: str, sql: str) -> i32 needs { std.sys.Stdio, Sqlite } {
+    let code: i32 = -1
+    provide { std.mem.Arena } {
+        with_database(path) { db =>
+            code = Sqlite.exec(db, std.ffi.CStr.from_str(sql) ?? { return give_up("Bad SQL") }, .None, .None, .None)
+        }
+    }
+    code
+}
+
+fn rows(path: str, sql: str) -> Vec<str> needs { std.sys.Stdio, Sqlite } {
+    let found: Vec<str> = []
+    provide { std.mem.Arena } {
+        with_database(path) { db =>
+            let prepared: Option<Statement> = .None
+            let code = Sqlite.prepare(db, std.ffi.CStr.from_str(sql) ?? { return give_up("Bad SQL") }, -1, mut prepared, .None)
+            let .Some(statement) = prepared else { return give_up("SQLite refused ${sql} with ${code}") }
+            while Sqlite.step(statement) == 100 {
+                let cells: Vec<str> = []
+                for at in 0..Sqlite.columns(statement) {
+                    cells.push(if Sqlite.column(statement, at) is .Some(cell) { cell.to_str() ?? "?" } else { "NULL" })
+                }
+                found.push(std.text.join(cells, "|"))
+            }
+            if Sqlite.finish(statement) != 0 { give_up("SQLite failed on ${sql}") }
+        }
+    }
+    found
+}

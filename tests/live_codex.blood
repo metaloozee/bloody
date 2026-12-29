@@ -1,0 +1,55 @@
+namespace e2e
+
+const DISABLED: str = "apps browser_use computer_use goals hooks image_generation js_repl memories multi_agent multi_agent_v2 plugins shell_tool unified_exec view_image"
+
+fn forward_codex(root: str, binary: str, with_tools: bool, given: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let command = std.sys.command(binary)
+    let args = given.clone()
+    for word in ["--log-dir", "${root}/codex-logs"] { args.push(word.clone()) }
+    if !args.contains("--forced-login-method") { for word in ["--forced-login-method", "chatgpt"] { args.push(word.clone()) } }
+    for feature in DISABLED.split(" ") {
+        args.push("--disable")
+        args.push(feature.clone())
+    }
+    for word in ["--enable", "skip_host_skill_discovery"] { args.push(word.clone()) }
+    let state = "${root}/codex-state"
+    for config in ["model_provider=\"openai\"", "web_search=\"disabled\"", "mcp_servers={}", "project_doc_max_bytes=0", "analytics.enabled=false", "sqlite_home=${std.json.encode<str>(state)}"] {
+        args.push("-c")
+        args.push(config.clone())
+    }
+    command.args = move args
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let codex = std.sys.spawn_io(command, options) ?? { return 1 }
+    let unread = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        open = (codex.read_stdout_some(mut unread) ?? 0u64) > 0
+        if !open && unread.len() > 0 { unread.push_str("\n") }
+        while next_line(mut unread) is .Some(line) {
+            let message = parse(line)
+            let acted = acts(message, with_tools)
+            if acted { mark(root, "tool-activity") }
+            if acted || message is .Null {
+                (move codex).abort()
+                return 1
+            }
+            say(line)
+        }
+    }
+    match (move codex).wait() ?? .Unknown {
+        .Code { code } => code
+        _ => 1
+    }
+}
+
+fn acts(message: std.json.Value, with_tools: bool) -> bool {
+    let method = text(message, "method")
+    if method.is_empty() { return false }
+    if has(message, "id") && !(with_tools && method == "item/tool/call") { return true }
+    if !(method is "item/started" | "item/completed") { return false }
+    match text(message, "params.item.type") {
+        "userMessage" | "agentMessage" | "reasoning" => false
+        "dynamicToolCall" => !with_tools
+        _ => true
+    }
+}

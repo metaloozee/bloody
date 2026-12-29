@@ -1,0 +1,237 @@
+namespace e2e
+
+@derive(Copy, Eq, Show)
+enum Ending { Interrupted, Closed }
+
+struct Claude {
+    root: str
+    flags: Vec<str>
+    run: str
+    session: str = ""
+    count: u64 = 0
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Claude.flag(c: Claude, name: str) -> str {
+    let at = c.flags.find_index({ f => f == name }) ?? { return "" }
+    c.flags[at + 1].clone()
+}
+
+fn Claude.next(mut c: Claude) -> u64 {
+    c.count += 1
+    c.count
+}
+
+fn Claude.log(c: Claude, line: str) needs { std.sys.Fs } { add_line("${c.root}/claude.jsonl", line) }
+
+fn Claude.receive(mut c: Claude) -> std.json.Value needs { Desk } fails { Ending } {
+    loop {
+        if next_line(mut c.input) is .Some(line) {
+            c.log(fill(r#"{"flags":%,%"#, [std.json.encode(c.flags), line[1..line.len()]]))
+            break parse(line)
+        }
+        if (std.sys.Stdio.read_in(mut c.input) ?? 0u64) == 0 { fail .Closed }
+        continue
+    }
+}
+
+fn Claude.ask(mut c: Claude, request: str) -> str needs { std.sys.Stdio } {
+    let id = "r${c.next()}"
+    say(fill(r#"{"type":"control_request","request_id":$,"request":%}"#, [id, request]))
+    id
+}
+
+fn Claude.answer_for(mut c: Claude, id: str) -> std.json.Value needs { Desk } fails { Ending } {
+    loop {
+        let entry = c.receive()?
+        if text(entry, "type") == "control_response" && text(entry, "response.request_id") == id { break parse(raw(entry, "response.response")) }
+        if text(entry, "type") == "control_request" && text(entry, "request.subtype") == "interrupt" {
+            say(fill(r#"{"type":"control_cancel_request","request_id":$}"#, [id]))
+            say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%}}"#, [raw(entry, "request_id")]))
+            fail .Interrupted
+        }
+        continue
+    }
+}
+
+fn Claude.mcp(mut c: Claude, method: str, params: str) -> std.json.Value needs { Desk } fails { Ending } {
+    let id = "${c.next()}"
+    let asked = c.ask(fill(r#"{"subtype":"mcp_message","server_name":"bloody","message":{"jsonrpc":"2.0","id":%,"method":$,"params":%}}"#, [id, method, params]))
+    let reply = c.answer_for(asked)?
+    assert raw(reply, "mcp_response.id") == id
+    parse(raw(reply, "mcp_response.result"))
+}
+
+fn stream(event: str) needs { std.sys.Stdio } { say(fill(r#"{"type":"stream_event","parent_tool_use_id":null,"event":%}"#, [event])) }
+
+fn write_words(words: str, rest: str) needs { std.sys.Stdio } {
+    stream(r#"{"type":"message_start"}"#)
+    stream(fill(r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":$}}"#, [words]))
+    say(fill(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"role":"assistant","content":[{"type":"text","text":$}]}%}"#, [words, rest]))
+}
+
+fn Claude.call(mut c: Claude, tool: str, arguments: str) -> str needs { std.sys.Stdio } {
+    let id = "toolu_${c.run}_${c.next()}"
+    stream(r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}"#)
+    say(fill(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"role":"assistant","content":[{"type":"tool_use","id":$,"name":$,"input":%}]}}"#, [id, tool, arguments]))
+    id
+}
+
+fn Claude.permit(mut c: Claude, call: str, tool: str, arguments: str) -> str needs { std.sys.Stdio } {
+    c.ask(fill(r#"{"subtype":"can_use_tool","tool_name":$,"display_name":$,"input":%,"tool_use_id":$}"#, [tool, tool, arguments, call]))
+}
+
+fn used(call: str, content: str, failed: bool, decision: str) needs { std.sys.Stdio } {
+    let error = "${failed}"
+    say(fill(r#"{"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":$,"content":$,"is_error":%}]},"tool_result_meta":[{"id":$,"permission_decision":{"decision":$}}]}"#, [call, content, error, call, decision]))
+}
+
+fn Claude.perform(mut c: Claude, tool: str, output: str, failed: bool, arguments: str) needs { Desk } fails { Ending } {
+    let call = c.call(tool, arguments)
+    if c.flag("--permission-mode") == "default" {
+        let asked = c.permit(call, tool, arguments)
+        let answer = c.answer_for(asked)?
+        assert has(answer, "behavior")
+        if text(answer, "behavior") == "deny" {
+            assert has(answer, "message")
+            used(call, text(answer, "message"), true, "reject")
+            return
+        }
+        assert parse(raw(answer, "updatedInput")) == parse(arguments)
+    }
+    used(call, output, failed, "accept")
+}
+
+fn Claude.conclude(c: Claude, words: str, failed: bool) needs { std.sys.Stdio } {
+    let error = "${failed}"
+    say(fill(r#"{"type":"result","subtype":"success","is_error":%,"result":$,"session_id":$}"#, [error, words, c.session]))
+}
+
+fn Claude.usage(mut c: Claude, account: str) needs { Desk } fails { Ending } {
+    let asked = c.receive()?
+    assert text(asked, "request.subtype") == "get_usage"
+    let id = raw(asked, "request_id")
+    let limits = r#"{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":25.4,"resets_at":"2033-05-18T03:33:20.123456+00:00"},"seven_day":{"utilization":60,"resets_at":null},"seven_day_opus":null,"extra_usage":{"is_enabled":false,"utilization":null},"model_scoped":[{"display_name":"Large","utilization":100,"resets_at":null}]}}"#
+    if marked(c.root, "no-usage") {
+        say(fill(r#"{"type":"control_response","response":{"subtype":"error","request_id":%,"error":"offline"}}"#, [id]))
+    } else {
+        let report = if account.contains("@") { limits } else { r#"{"rate_limits_available":false}"# }
+        say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%,"response":%}}"#, [id, report]))
+    }
+    let _ = c.receive()?
+}
+
+fn Claude.act(mut c: Claude, message: str, tools: Vec<str>) needs { Desk } fails { Ending } {
+    let kept = "${c.root}/notes.md"
+    let absent = "${c.root}/missing.md"
+    let notes = fill(r#"{"file_path":$,"content":"Notes"}"#, [kept])
+    let missing = fill(r#"{"file_path":$,"old_string":"a","new_string":"b"}"#, [absent])
+    match message {
+        "build" => {
+            write_words("Building now", "")
+            c.perform("Bash", "Exit code 2\ncompiling\nno rule", true, r#"{"command":"make"}"#)?
+            c.perform("Bash", "built", false, r#"{"command":"make all"}"#)?
+            c.perform("Write", "Done", false, notes)?
+            c.perform("Edit", "Not found", true, missing)?
+        }
+        "two at once" => {
+            let commands = [r#"{"command":"echo 1"}"#, r#"{"command":"echo 2"}"#]
+            let calls = [c.call("Bash", commands[0]), c.call("Bash", commands[1])]
+            let asked = [c.permit(calls[0], "Bash", commands[0]), c.permit(calls[1], "Bash", commands[1])]
+            for i in 0..2u64 {
+                let answer = c.answer_for(asked[i])?
+                assert has(answer, "behavior")
+                let allowed = text(answer, "behavior") == "allow"
+                used(calls[i], if allowed { "ok" } else { "no" }, !allowed, if allowed { "accept" } else { "reject" })
+            }
+        }
+        "question" => {
+            let asked = c.ask(r#"{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"q":"?"},"requires_user_interaction":true,"tool_use_id":"q"}"#)
+            assert text(c.answer_for(asked)?, "behavior") == "deny"
+        }
+        "wait" => {
+            write_words("Working on it", "")
+            let _ = c.answer_for("never")?
+        }
+        "ignore stop" => {
+            write_words("Busy", "")
+            while true { std.sys.Clock.sleep(std.time.seconds(1)) }
+        }
+        "limit" => {
+            let refusal = "You have hit your limit. It resets at 5pm."
+            write_words(refusal, r#","error":"rate_limit""#)
+            c.conclude(refusal, true)
+            let _ = c.receive()?
+        }
+        "expired login" => {
+            say(r#"{"type":"system","subtype":"api_retry","attempt":1,"error":"authentication_failed","error_status":401}"#)
+            std.sys.Clock.sleep(std.time.seconds(30))
+        }
+        _ => {}
+    }
+    let (word, arguments) = cut(message, " ")
+    let name = match word {
+        "delegate" => "start_thread"
+        "ask" => "ask_bot"
+        "list" => "list_bots"
+        "repeat" => "schedule"
+        _ => ""
+    }
+    if !name.is_empty() {
+        assert tools.contains(name)
+        let reply = c.mcp("tools/call", fill(r#"{"name":$,"arguments":%}"#, [name, arguments]))?
+        c.log(fill(r#"{"tool":$,"failed":%}"#, [text(reply, "content.0.text"), raw(reply, "isError")]))
+    }
+    write_words("Reply to ${message}", "")
+    c.conclude("Reply to ${message}", false)
+}
+
+fn Claude.converse(mut c: Claude) -> u8 needs { Desk } fails { Ending } {
+    if marked(c.root, "claude-broken") { return 1 }
+    let account = get("${c.root}/claude-account")
+    let hello = c.receive()?
+    assert text(hello, "request.subtype") == "initialize"
+    let who = if account.contains("@") { fill(r#"{"email":$,"subscriptionType":"max","tokenSource":"claude.ai"}"#, [account]) } else {
+        fill(r#"{"tokenSource":"none","apiKeySource":$}"#, [if account.is_empty() { "none" } else { account }])
+    }
+    say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%,"response":{"models":[{"value":"default","resolvedModel":"claude-large-1","displayName":"Default (recommended)"},{"value":"large","resolvedModel":"claude-large-1","displayName":"Large"},{"value":"small","resolvedModel":"claude-small-1","displayName":"Small"}],"account":%}}}"#, [raw(hello, "request_id"), who]))
+    if !c.flags.contains("--permission-mode") { c.usage(account)? }
+
+    assert raw(hello, "request.sdkMcpServers") == r#"["bloody"]"# && !text(hello, "request.appendSystemPrompt").is_empty()
+    let said = text(c.receive()?, "message.content.0.text")
+    c.session = c.flag("--resume")
+    if !c.session.is_empty() && marked(c.root, "expired-session") {
+        let other = "session-${c.run}-lost"
+        let lost = "No conversation found with session ID: ${c.session}"
+        say(fill(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":$,"startup_failure_reason":"resume_target_not_found","errors":[$]}"#, [other, lost]))
+        return 1
+    }
+    if c.session.is_empty() { c.session = "session-${c.run}" }
+    let mode = if marked(c.root, "claude-mode") { get("${c.root}/claude-mode") } else { c.flag("--permission-mode") }
+    let id = "init-${c.run}"
+    let model = "claude-${c.flag("--model")}-1"
+    say(fill(r#"{"type":"system","subtype":"init","session_id":$,"uuid":$,"permissionMode":$,"model":$,"tools":%}"#,
+        [c.session, id, mode, model, std.json.encode(c.flag("--tools").split(","))]))
+    assert text(c.mcp("initialize", r#"{"protocolVersion":"2025-06-18"}"#)?, "protocolVersion") == "2025-06-18"
+    let listed = c.mcp("tools/list", "{}")?
+    let tools = [text(listed, "tools.${i}.name") for i in 0..size(listed, "tools")]
+
+    let message = wanted(said)
+    if message == "vanish" { return 3 }
+    try { c.act(message, tools)? } catch {
+        Ending.Interrupted => {
+            say(fill(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":$,"terminal_reason":"aborted_tools","errors":["[ede_diagnostic] interrupted"]}"#, [c.session]))
+            return 1
+        }
+        Ending.Closed => return 0
+    }
+    loop {
+        let _ = c.receive()?
+        continue
+    }
+}
+
+fn stand_in_for_claude(root: str, flags: Vec<str>) -> u8 needs { Desk } {
+    let c = Claude { root: root.clone(), flags: flags.clone(), run: "${std.sys.Clock.wall().ns}" }
+    c.converse() ?? 0
+}

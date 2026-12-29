@@ -1,0 +1,271 @@
+namespace e2e
+
+test "a bot starts side threads, shows each as a card and concludes once by itself" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        let card = bots.Message { mine: false, text: "Vendors", thread: 2 }
+        s.serve() { mut c =>
+            c.settle_in(.AskMe)
+            c.tell("send", text: delegate("Vendors", "compare vendors"))
+            let main = c.reported(0, 1)
+            let side = c.last.threads[1].clone()
+            assert side.name == "Vendors" && side.parent == 1
+            assert side.permission == .AskMe && side.model == MODEL
+            assert texts(side) == ["compare vendors", "Reply to compare vendors"]
+            assert !side.history[0].mine
+            assert find(main.history, card) && last_text(main) == "Reply to event"
+            let n = main.history.len()
+            assert !main.history[n - 1].mine && !main.history[n - 2].mine
+            assert reports(s) == ["Vendors · completed\nReply to compare vendors"]
+            let offered = [tool_names(b) for b in sent(s, "thread/start")]
+            assert offered == ["start_thread list_bots ask_bot schedule list_schedules change_schedule", "list_bots ask_bot"]
+
+            let _ = c.reply(0, "what did it find")
+            assert has(last_input(s), "sideThreadResults") && text(last_input(s), "sideThreadResults") == ""
+            let _ = c.reply(1, "a follow-up in the thread")
+            assert reports(s).len() == 1
+
+            c.tell("send", text: delegate("", "no title"))
+            let _ = c.thread(0, "a refused thread", { t => !t.busy && last_text(t).contains("no title") && !t.history[t.history.len() - 1].mine })
+            assert c.last.threads.len() == 2
+            assert tool_answers(s) == [true, false]
+
+            for i in 0..5u64 {
+                let _ = c.reply(0, delegate("Slow ${i}", "wait side"))
+            }
+            assert c.last.threads.len() == 6
+            assert tool_answers(s) == [true, false, true, true, true, true, false]
+        }
+        s.serve() { mut c =>
+            assert find(c.connected().threads[0].history, card)
+            let _ = c.reported(0, 2)
+            assert last(reports(s)).split("· interrupted\nInterrupted.").len() == 5
+        }
+    } }
+}
+
+fn tool_names(bound: std.json.Value) -> str {
+    let names = [text(bound, "dynamicTools.${i}.name") for i in 0..size(bound, "dynamicTools")]
+    std.text.join(names, " ")
+}
+
+test "conclusions wait for the user’s turn, are shared, and stop at the limits" {
+    provide { std.sys.Host } { assert on_stage() { mut s => s.serve() { mut c =>
+        c.settle_in(.ApproveForMe)
+        c.tell("send", text: delegate("Outage", "fail task"))
+        let _ = c.reported(0, 1)
+        assert c.last.threads[1].state == "failed"
+        assert reports(s) == ["Outage · failed\nFailed. The source is offline."]
+
+        let _ = c.reply(1, "try again")
+        let _ = c.reported(0, 2)
+        assert last(reports(s)) == "Outage · completed\nReply to try again"
+
+        for name in ["one", "two"] {
+            c.tell("send", text: delegate(name, "gate ${name}"))
+            let _ = c.thread(0, "thread ${name}", { t => !t.busy && last_text(t).contains(name) })
+        }
+        c.tell("send", text: "gate chief")
+        let _ = c.thread(0, "a busy bot", { t => t.busy && drafted(t) })
+        s.mark("release gate one")
+        s.mark("release gate two")
+        let _ = c.wait("two finished threads", { w => w.threads[0].busy && w.threads[2].state == "completed" && w.threads[3].state == "completed" })
+        assert reports(s).len() == 2
+        s.mark("release gate chief")
+        let said = texts(c.reported(0, 3))
+        assert said.slice(said.len() - 2, said.len()) == ["Reply to gate chief", "Reply to event"]
+        assert last(reports(s)).split("· completed").len() == 3
+
+        c.tell("send", text: delegate("Halted", "wait side"))
+        let _ = c.wait("a thread to stop", { w => w.threads.len() == 5 && drafted(w.threads[4]) && !w.threads[0].busy })
+        let turns = turn_inputs(s).len()
+        c.tell("stop", index: 4)
+        s.mark("release wait side")
+        let _ = c.thread(4, "a stopped thread", { t => t.state == "interrupted" && !t.busy })
+        assert c.settle(s) == turns
+        let _ = c.reply(0, "carry on")
+        assert text(last_input(s), "sideThreadResults").trim().starts_with("Halted · interrupted\nThe user stopped")
+
+        s.mark("hit-limit")
+        c.tell("send", text: delegate("Limited", "quick task"))
+        let blocked = c.thread(0, "a blocked report", { t => t.state == "waiting" && !t.busy })
+        assert blocked.status.contains("usage limit")
+        turns = turn_inputs(s).len()
+        assert c.settle(s) == turns
+        s.unmark("hit-limit")
+
+        let _ = c.reply(0, "reset")
+        c.tell("send", text: "chain")
+        let _ = c.wait_within(15, "a refused ninth thread", { w =>
+            let answered = tool_answers(s)
+            !answered.is_empty() && !answered[answered.len() - 1] && !w.threads.any({ t => t.busy || t.wake })
+        })
+        let answered = tool_answers(s)
+        assert answered.slice(answered.len() - 9, answered.len()) == [true, true, true, true, true, true, true, true, false]
+        turns = turn_inputs(s).len()
+        assert c.settle(s) == turns
+    } } }
+}
+
+test "a report whose session was lost waits for a fresh one and isn’t the user’s message" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            c.tell("send", text: delegate("Slow", "wait side"))
+            let main = c.thread(0, "a handed-off task", { t =>
+                !t.busy && !t.session.is_empty() && last_text(t).contains("wait side") && !t.history[t.history.len() - 1].mine
+            })
+            let _ = c.thread(1, "running work", { t => drafted(t) })
+            s.write("expired-session", main.session)
+        }
+        s.serve() { mut c =>
+            let fault = c.thread(0, "a report that needs a fresh session", { t => t.fresh_required })
+            assert fault.wake && !fault.retry_pending
+            assert reports(s).is_empty()
+            let turns = turn_inputs(s).len()
+            assert c.settle(s) == turns
+            c.tell("fresh")
+            let _ = c.reported(0, 1)
+            assert reports(s)[0].starts_with("Slow · interrupted\nInterrupted.")
+            let report = last_input(s)
+            assert has(report, "userMessage") && text(report, "userMessage") == "" && !text(report, "event").is_empty()
+            let told = [text(report, "conversation.${i}.from") for i in 0..size(report, "conversation") if text(report, "conversation.${i}.text").contains("wait side")]
+            assert told.contains("user")
+        }
+    } }
+}
+
+test "a report stopped while its session opens stays stopped" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            c.tell("send", text: delegate("Slow", "wait side"))
+            let _ = c.wait("running work", { w => w.threads.len() == 2 && drafted(w.threads[1]) && !w.threads[0].busy })
+        }
+        s.mark("hold-binding")
+        s.serve() { mut c =>
+            let _ = c.thread(0, "a report opening its session", { t => t.busy })
+            c.tell("stop")
+            let _ = c.thread(0, "a stopped report", { t => !t.busy && !t.wake })
+            s.unmark("hold-binding")
+            let turns = c.settle(s)
+            assert c.settle(s) == turns && reports(s).is_empty()
+            let _ = c.reply(0, "carry on")
+            assert text(last_input(s), "sideThreadResults").contains("Slow · interrupted")
+        }
+    } }
+}
+
+test "a report the service lost halfway is given again, and one the user stopped is not" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            s.mark("hold-event")
+            c.tell("send", text: delegate("Prices", "compare prices"))
+            let _ = c.thread(0, "a report to stop", { t => under_way(t) })
+            c.tell("stop")
+            let _ = c.thread(0, "a stopped report", { t => !t.busy })
+            c.tell("send", text: delegate("Vendors", "compare vendors"))
+            let _ = c.thread(0, "a report under way", { t => under_way(t) })
+        }
+        s.unmark("hold-event")
+        s.serve() { mut c =>
+            let state = c.reported(0, 1)
+            assert !state.reporting && state.reported == ""
+            assert endings(state) == ["stopped: Stopped."]
+            let _ = c.settle(s)
+            let lost = "Vendors · completed\nReply to compare vendors"
+            assert reports(s) == ["Prices · completed\nReply to compare prices", lost.clone(), lost]
+        }
+    } }
+}
+
+fn under_way(t: bots.Thread) -> bool { t.busy && t.reporting && !t.reported.is_empty() && drafted(t) }
+
+test "work that ends without a reply leaves a line, told once and kept over restarts" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            let _ = c.reply(0, "first")
+            c.tell("send", text: "fail task")
+            let failed = c.thread(0, "failed work", { t => t.state == "failed" })
+            let n = failed.history.len()
+            let partial = failed.history[n - 2].clone()
+            let line = failed.history[n - 1].clone()
+            assert failed.history[n - 3].text == "fail task" && partial.text == "Draft" && partial.unfinished
+            assert line.ended == "failed" && line.text == failed.status
+            assert line.text == "Failed. The source is offline."
+            let _ = c.reply(0, "what happened")
+            let told = last_input(s)
+            assert [text(told, "conversation.${i}.from") for i in 0..size(told, "conversation")] == ["user", "you, unfinished", "status"]
+            let _ = c.reply(0, "carry on")
+            assert !last(turn_inputs(s)).contains("offline")
+
+            for (work, ending) in [("hold normal", "stopped: Stopped."), ("build slowly", "stopped: Stopped. Check the last action before trying again.")] {
+                c.tell("send", text: work.clone())
+                let _ = c.thread(0, "work to stop", { t => t.busy && drafted(t) && (work == "hold normal" || newest_step(t) is .Some(step) && step.kind == .Command) })
+                c.tell("stop")
+                let stopped = c.thread(0, "stopped work", { t => !t.busy && t.state == "interrupted" })
+                assert last(endings(stopped)) == ending
+            }
+            c.tell("send", text: "hold normal")
+            let _ = c.thread(0, "work to lose", { t => t.busy && drafted(t) })
+        }
+        for _ in 0..2u64 {
+            s.serve() { mut c =>
+                let kept = c.connected().threads[0].clone()
+                assert [m.ended.clone() for m in kept.history if !m.ended.is_empty()] == ["failed", "stopped", "stopped", "interrupted"]
+            }
+        }
+    } }
+}
+
+fn newest_step(t: bots.Thread) -> Option<bots.Step> {
+    if t.work.is_empty() { return .None }
+    let steps = t.work[t.work.len() - 1].steps.clone()
+    if steps.is_empty() { return .None }
+    .Some(steps[steps.len() - 1].clone())
+}
+
+test "unsent drafts survive a restart, stay private and clear when sent" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            c.tell("new", text: "Atlas", role: "Atlas role")
+            c.tell("draft", text: "half a thought\n", index: 0)
+            c.tell("draft", text: "for Atlas", index: 1)
+            let _ = c.thread(1, "a saved draft", { t => t.unsent == "for Atlas" })
+            assert turn_inputs(s).is_empty()
+        }
+        s.serve() { mut c =>
+            assert [t.unsent.clone() for t in c.connected().threads] == ["half a thought\n", "for Atlas"]
+            let sent = c.reply(0, "half a thought")
+            assert sent.unsent == "" && c.last.threads[1].unsent == "for Atlas"
+            assert !std.text.join(turn_inputs(s), "").contains("for Atlas")
+        }
+    } }
+}
+
+test "what a bot asks for while its work stops or another bot’s settings change is refused" {
+    provide { std.sys.Host } { assert on_stage() { mut s => s.serve() { mut c =>
+        c.team([.FullAccess, .FullAccess])
+        c.tell("send", text: "wait side", index: 1)
+        let _ = c.thread(1, "running work", { t => drafted(t) })
+        c.tell("settings", index: 1, model: OTHER_MODEL.clone(), mode: "AskMe")
+        let _ = c.thread(1, "a pending change", { t => t.pending_settings && t.stopping })
+        let _ = c.reply(0, ask(2, "Audit", "quick task"))
+        assert last(tool_texts(s)).contains("changing the settings of Atlas") && c.last.threads.len() == 2
+        s.mark("release wait side")
+        let _ = c.thread(1, "the new settings", { t => t.permission == .AskMe && !t.pending_settings })
+        c.acknowledge_fresh(1)
+        let _ = c.reply(0, ask(2, "Audit", "quick task"))
+        assert c.last.threads[2].permission == .AskMe
+        let _ = c.reported(0, 1)
+
+        c.tell("send", text: "late ${repeat("Sneaky", "x", "10:00")}")
+        let _ = c.thread(0, "work to stop", { t => t.busy && drafted(t) })
+        c.tell("stop")
+        let state = c.thread(0, "stopped work", { t => !t.busy })
+        let answered = tool_answers(s)
+        assert !answered[answered.len() - 1] && state.schedules.is_empty()
+    } } }
+}

@@ -1,0 +1,77 @@
+namespace e2e
+
+fn sent(s: Stage, method: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    [parse(raw(r, "params")) for r in s.requests() if text(r, "method") == method]
+}
+
+fn turn_inputs(s: Stage) -> Vec<str> needs { std.sys.Fs } { [text(p, "input.0.text") for p in sent(s, "turn/start")] }
+
+fn last(of: Vec<str>) -> str { if of.is_empty() { "" } else { of[of.len() - 1].clone() } }
+
+fn last_input(s: Stage) -> std.json.Value needs { std.sys.Fs } { parse(last(turn_inputs(s))) }
+
+fn answers(s: Stage) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    [parse(raw(r, "result")) for r in s.requests() if text(r, "id").starts_with("call-")]
+}
+
+fn tool_answers(s: Stage) -> Vec<bool> needs { std.sys.Fs } {
+    let given: Vec<bool> = []
+    for a in answers(s) {
+        assert has(a, "success")
+        given.push(yes(a, "success"))
+    }
+    given
+}
+
+fn tool_texts(s: Stage) -> Vec<str> needs { std.sys.Fs } { [text(a, "contentItems.0.text") for a in answers(s)] }
+
+fn reports(s: Stage) -> Vec<str> needs { std.sys.Fs } {
+    let told: Vec<str> = []
+    for input in turn_inputs(s) {
+        let package = parse(input)
+        if !text(package, "event").is_empty() { told.push(text(package, "sideThreadResults").trim().clone()) }
+    }
+    told
+}
+
+fn Client.settle(mut c: Client, s: Stage) -> u64 needs { World } {
+    for _ in 0..2u64 {
+        c.tell("inspect")
+        let _ = c.wait("a published state", { _ => true })
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    turn_inputs(s).len()
+}
+
+fn delegate(title: str, task: str) -> str { fill(r#"delegate {"title":$,"task":$}"#, [title, task]) }
+
+fn ask(bot: u64, title: str, request: str, context: str = "") -> str {
+    let number = "${bot}"
+    if context.is_empty() { return fill(r#"ask {"bot":%,"title":$,"request":$}"#, [number, title, request]) }
+    fill(r#"ask {"bot":%,"title":$,"request":$,"context":$}"#, [number, title, request, context])
+}
+
+fn repeat(title: str, task: str, at: str, days: str = "") -> str {
+    if days.is_empty() { return fill(r#"repeat {"title":$,"task":$,"time":$}"#, [title, task, at]) }
+    fill(r#"repeat {"title":$,"task":$,"time":$,"days":%}"#, [title, task, at, days])
+}
+
+fn Client.team(mut c: Client, modes: [bots.Permission]) needs { World } {
+    c.settle_in(modes[0])
+    let names = ["Bloody", "Atlas", "Forge", "Scout"]
+    for i in 1..modes.len() {
+        c.tell("new", text: names[i].clone(), role: "${names[i]} role")
+        let _ = c.configure(i, modes[i], if i % 2 == 1 { OTHER_MODEL } else { MODEL })
+        c.tell("remember", text: "${names[i]} private code", index: i, always: true)
+    }
+    let _ = c.wait("a team", { w => w.threads.len() == modes.len() })
+}
+
+fn drafted(t: bots.Thread) -> bool { t.draft == "Draft" }
+
+fn endings(t: bots.Thread) -> Vec<str> { ["${m.ended}: ${m.text}" for m in t.history if !m.ended.is_empty()] }
+
+fn find(messages: Vec<bots.Message>, wanted: bots.Message) -> bool {
+    let written = std.json.encode(wanted)
+    messages.any({ m => std.json.encode(m) == written })
+}

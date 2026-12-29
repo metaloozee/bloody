@@ -1,0 +1,141 @@
+namespace e2e
+
+test "a tighter permission waits for running work to stop, and an old approval can’t be reused" {
+    provide { std.sys.Host } { assert on_stage() { mut s => s.serve() { mut c =>
+        c.settle_in(.FullAccess)
+        c.tell("side", text: "Concurrent")
+        let _ = c.thread(1, "side thread", { t => t.permission == .FullAccess })
+        c.tell("new", text: "Unaffected", role: "Parallel")
+        let _ = c.configure(2, .ApproveForMe, MODEL)
+        c.tell("send", text: "wait chief", index: 0)
+        let _ = c.thread(0, "provisional reply", { t => t.busy && drafted(t) })
+        c.tell("send", text: "wait side", index: 1)
+        let _ = c.thread(1, "provisional reply", { t => t.busy && drafted(t) })
+        c.tell("settings", model: OTHER_MODEL.clone(), mode: "AskMe")
+        let transition = c.wait("pending permission reduction", { w => w.threads[0].pending_settings }).threads
+        assert transition[0].permission == .FullAccess && transition[1].permission == .FullAccess
+        assert transition[2].permission == .ApproveForMe
+        c.tell("send", text: "blocked during transition")
+        assert c.reply(2, "still working").permission == .ApproveForMe
+
+        let first = s.interrupted("")
+        s.mark("release ${first}")
+        let second = s.interrupted(first)
+        c.tell("inspect")
+        let _ = c.wait("one owner turn stopped, permissions still pending", { w => w.threads[0].pending_settings && w.threads[0].busy != w.threads[1].busy })
+        s.mark("release ${second}")
+        let settled = c.wait("effective permission reduction", { w => w.threads[0].permission == .AskMe && !w.threads[0].busy && w.threads[1].permission == .AskMe && !w.threads[1].busy }).threads
+        for t in settled.slice(0, 2) {
+            assert t.draft == "" && t.approval == ""
+            assert t.state == "interrupted"
+            let lines = ["${m.text}|${m.unfinished}|${m.ended}" for m in t.history]
+            assert lines.slice(lines.len() - 2, lines.len()) == ["Draft|true|", "Stopped.|false|stopped"]
+            assert !texts(t).contains("blocked during transition")
+        }
+        c.acknowledge_fresh(0)
+
+        c.tell("send", text: "hold approval")
+        let approval = c.thread(0, "command approval", { t => t.approval != "" }).approval
+        assert approval != "cmd:reusable"
+        c.tell("answer", text: "accept", token: "cmd:reusable")
+        c.tell("settings", model: OTHER_MODEL.clone(), mode: "ApproveForMe")
+        let changed = c.thread(0, "reviewer change", { t => t.permission == .ApproveForMe && !t.busy })
+        assert changed.approval == ""
+        c.tell("answer", text: "accept", token: approval.clone())
+        c.acknowledge_fresh(0)
+
+        c.tell("send", text: "hold approval")
+        let next = c.thread(0, "new command approval", { t => t.approval != "" }).approval
+        assert next != approval
+        c.tell("answer", text: "accept", token: approval.clone())
+        c.tell("answer", text: "decline", token: next.clone())
+        let _ = c.thread(0, "declined approval", { t => t.approval == "" })
+        c.tell("stop")
+        let _ = c.thread(0, "stopped turn", { t => t.state == "interrupted" && !t.busy })
+        assert [text(r, "result.decision") for r in s.requests() if text(r, "id") == "cmd:reusable" && has(r, "result")] == ["decline", "decline"]
+        let turns = sent(s, "turn/start")
+        assert text(turns[0], "sandboxPolicy.type") == "dangerFullAccess" && text(turns[1], "sandboxPolicy.type") == "dangerFullAccess"
+        assert text(turns[turns.len() - 2], "approvalsReviewer") == "user"
+        assert text(turns[turns.len() - 1], "approvalsReviewer") == "auto_review"
+    } } }
+}
+
+fn Stage.interrupted(s: Stage, known: str) -> str needs { World } {
+    for _ in 0..500u64 {
+        for name in ["wait chief", "wait side"] {
+            if name != known && marked(s.root, "interrupt ${name}") { return name.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    give_up("Timed out waiting for an interrupt receipt")
+    ""
+}
+
+test "a lost connection, account or session is shown and never resends the user’s message" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        let original = ""
+        s.running() {
+            s.visit() { mut c =>
+                c.settle_in(.ApproveForMe)
+                original = c.reply(0, "initial question").session
+                c.tell("send", text: "wait restart")
+                let _ = c.thread(0, "running before reconnect", { t => t.busy && drafted(t) })
+                s.visit() { mut again =>
+                    let state = again.thread(0, "restored in-flight work", { t => t.busy })
+                    assert state.session == original && drafted(state)
+                    assert count(state, "wait restart") == 1
+                }
+            }
+        }
+        s.serve() { mut c =>
+            let recovered = c.connected().threads[0].clone()
+            let said = texts(recovered)
+            assert said.slice(said.len() - 4, said.len()) == ["Reply to initial question", "wait restart", "Draft", "Interrupted. Check the last action before trying again."]
+            assert recovered.state == "interrupted" && recovered.draft == ""
+            assert recovered.session == original
+            c.tell("send", text: "disconnect")
+            let lost = c.wait("provider loss", { w => !w.connected && w.threads[0].state == "interrupted" })
+            assert lost.models.is_empty()
+            s.write("account", "different@example.org")
+            c.tell("reconnect")
+            let _ = c.wait("changed account blocked", { w => w.connection.lower().contains("reconnect the original account") })
+            c.tell("send", text: "must be blocked")
+            s.write("account", ACCOUNT)
+            c.tell("reconnect")
+            assert !texts(c.connected().threads[0]).contains("must be blocked")
+
+            s.write("expired-session", original)
+            let before = sent(s, "turn/start").len()
+            c.tell("send", text: "recover this")
+            let fault = c.thread(0, "resume failure exposed", { t => t.fresh_required && !t.busy })
+            assert count(fault, "recover this") == 1
+            assert sent(s, "turn/start").len() == before
+            c.tell("fresh")
+            let fresh = c.thread(0, "explicit fresh-session result", { t => !t.busy && last_text(t) == "Reply to recover this" })
+            assert fresh.session != "" && fresh.session != original
+            assert count(fresh, "recover this") == 1
+
+            c.tell("send", text: "expired login")
+            let expired = c.wait("expired login blocked", { w => !w.connected && !w.threads[0].busy && w.connection.lower().contains("sign in") })
+            assert expired.models.is_empty()
+            s.write("account", ACCOUNT)
+            c.tell("reconnect")
+            let _ = c.connected()
+            assert c.reply(0, "after reconnect").session == fresh.session
+        }
+    } }
+}
+
+test "a session opened with the wrong reviewer never gets a turn" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.mark("wrong-reviewer")
+        s.serve() { mut c =>
+            c.settle_in(.AskMe)
+            c.tell("send", text: "must stay blocked")
+            let blocked = c.thread(0, "wrong reviewer blocked", { t => !t.busy && t.history[t.history.len() - 2].text == "must stay blocked" })
+            let line = blocked.history[blocked.history.len() - 1].clone()
+            assert line.ended == "waiting" && line.text == blocked.status
+            assert sent(s, "turn/start").is_empty()
+        }
+    } }
+}

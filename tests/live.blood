@@ -1,0 +1,245 @@
+namespace e2e.live
+
+const CODE: str = "orbit-finch-374"
+const FIRST_REPLY: str = "The small orange kite is ready for its first flight."
+const THREAD_PROMPT: str = "Start one side thread titled Kite check. Give it exactly this task: Use no tools. Reply exactly: The kite code is orbit-finch-374."
+const LONG_PROMPT: str = "Start one side thread titled Long count. Give it exactly this task: Use no tools. Write every whole number from 1 to 2000 in words, one per line."
+const BOT_PROMPT: str = "Kestrel knows the kite code. Use list_bots, then ask_bot with the title Kite code to get it. When the answer arrives, tell me the code."
+const USAGE: str = "usage: live codex|claude --run [--threads | --bots] [--model NAME]\n\n--run uses the signed-in account and its allowance.\n--threads and --bots are for Codex. They check side threads, or one bot asking another."
+
+enum Check { Text, Threads, Bots }
+
+struct Plan { claude: bool = false, run: bool = false, check: Check = .Text, model: str = "" }
+
+fn read_plan(given: Vec<str>) -> Option<Plan> {
+    if given.is_empty() || !(given[0] is "codex" | "claude") { return .None }
+    let plan = Plan { claude: given[0] == "claude" }
+    let at: u64 = 1
+    while at < given.len() {
+        match given[at] {
+            "--run" => plan.run = true
+            "--threads" => plan.check = .Threads
+            "--bots" => plan.check = .Bots
+            "--model" => {
+                at += 1
+                if at == given.len() { return .None }
+                plan.model = given[at].clone()
+            }
+            _ => return .None
+        }
+        at += 1
+    }
+    if !plan.run || plan.claude && !(plan.check is .Text) { return .None }
+    .Some(plan)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Stdio } {
+    let .Some(plan) = read_plan(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let name = if plan.claude { "claude" } else { "codex" }
+    let .Some(program) = std.sys.which(name, .AllowScripts) else {
+        std.sys.Stdio.eprintln("${name} must be installed and signed in")
+        return 2
+    }
+    let binary = if program.starts_with("/") { program } else { e2e.full_path(program) }
+    let _ = e2e.on_stage() { mut s =>
+        std.sys.Stdio.eprintln("Working in ${s.root}")
+        s.quiet = true
+        s.account_env = env_without_api_keys()
+        if plan.claude { with_claude(s, binary, plan.model) } else { with_codex(s, binary, plan) }
+    }
+    0
+}
+
+fn env_without_api_keys() -> Vec<str> needs { std.sys.Env } {
+    let kept: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = entry.key.to_str() ?? { continue }
+        let value = entry.value.to_str() ?? { continue }
+        if name is "OPENAI_API_KEY" | "CODEX_API_KEY" | "OPENAI_BASE_URL" | "XDG_DATA_HOME" | "PATH" | "DBUS_SESSION_BUS_ADDRESS" | "BLOODY_CLOCK_OFFSET" { continue }
+        kept.push("${name}=${value}")
+    }
+    kept
+}
+
+fn tell_user(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line}\n") ?? {} }
+
+fn with_codex(s: e2e.Stage, binary: str, plan: Plan) needs { e2e.World } {
+    for name in ["codex-logs", "codex-state"] { std.sys.Fs.make_dir_all("${s.root}/${name}") ?? {} }
+    let tools = if plan.check is .Text { "no-tools" } else { "tools" }
+    e2e.install("${s.root}/bin/codex", "exec ${e2e.shell_word(e2e.full_path("build/stand-in"))} live-codex ${e2e.shell_word(s.root)} ${e2e.shell_word(binary)} ${tools} \"$$@\"")
+    match plan.check {
+        .Text => check_text(s, plan.model)
+        .Threads => check_threads(s, plan.model)
+        .Bots => check_bots(s, plan.model)
+    }
+    if e2e.marked(s.root, "tool-activity") { e2e.give_up("Codex attempted a tool call or requested input") }
+    tell_user(match plan.check {
+        .Text => "Real Codex streamed two replies and recalled the code after a service restart."
+        .Threads => "Real Codex started two side threads and reported a finished and an interrupted one by itself."
+        .Bots => "One bot asked another through real Codex and reported its answer."
+    })
+}
+
+fn discover(mut c: e2e.Client) -> bots.Workspace needs { e2e.World } {
+    c.wait_within(20, "a ChatGPT Codex connection and model catalog", { w => w.connected && !w.models.is_empty() })
+}
+
+fn prepare(mut c: e2e.Client, requested: str) -> str needs { e2e.World } {
+    let models = discover(mut c).models
+    let model = requested.clone()
+    if model.is_empty() { model = models[models.find_index({ m => m.lower().contains("sol") }) ?? 0u64].clone() }
+    if !models.contains(model) { c.give_up("${model} is not in the Codex catalog") }
+    c.tell("send", text: "Test user")
+    c.tell("send", text: "Text-only verification")
+    let _ = c.configure(0, .AskMe, model)
+    model
+}
+
+fn streamed_reply(mut c: e2e.Client, prompt: str, expected: str) -> str needs { e2e.World } {
+    c.tell("send", text: prompt.clone())
+    let streamed = c.wait_within(45, "a streamed draft", { w =>
+        let t = w.threads[0]
+        t.busy && t.draft != "" || !t.busy && (e2e.last_text(t) == prompt || e2e.last_text(t) == expected)
+    }).threads[0].clone()
+    if !streamed.busy { c.give_up("The service did not expose a streamed draft") }
+    let done = c.wait_within(45, "a finished turn", { w => !w.threads[0].busy }).threads[0].clone()
+    if done.state != "completed" || done.session == "" { c.give_up("The Codex turn did not complete: ${done.status}") }
+    if e2e.last_text(done).trim() != expected { c.give_up("Unexpected Codex reply: ${e2e.last_text(done)}") }
+    done.session.clone()
+}
+
+fn holds_file(folder: str, name: str) -> bool needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(folder) ?? { return true } {
+        if entry.name == name { return true }
+        if entry.kind is .Dir && holds_file("${folder}/${entry.name}", name) { return true }
+    }
+    false
+}
+
+fn print_usage(name: str, usage: bots.Usage) needs { std.sys.Stdio } {
+    for limit in usage.limits {
+        let shown = if limit.name.is_empty() { name } else { limit.name }
+        tell_user("Usage: ${shown}, ${limit.minutes} minute window, ${limit.left}% left")
+    }
+    if !usage.credits.is_empty() { tell_user("Usage: credits ${usage.credits}") }
+    if !usage.reason.is_empty() { tell_user("Usage: ${usage.reason}") }
+}
+
+fn print_codex_usage(mut c: e2e.Client) needs { e2e.World } {
+    c.tell("usage")
+    let usage = c.wait_within(20, "a usage report", { w => w.usage.state is "ready" | "failed" }).usage
+    if usage.state != "ready" { c.give_up(usage.reason) }
+    print_usage("Codex", usage)
+}
+
+fn conclusion(mut c: e2e.Client, title: str, state: str) -> str needs { e2e.World } {
+    let main = c.wait_within(120, "a conclusion about ${title}", { w =>
+        w.threads.any({ t => t.name == title && t.state == state }) && !w.threads[0].busy && !w.threads[0].wake
+    }).threads[0].clone()
+    if main.state != "completed" { c.give_up(main.status) }
+    let replies: Vec<str> = []
+    for m in main.history {
+        if m.thread > 0 && m.text == title { replies.clear() } else { replies.push(m.text.clone()) }
+    }
+    if replies.len() != 2 { c.give_up("Expected an acknowledgment and a conclusion, got ${std.text.join(replies, " / ")}") }
+    tell_user("${title}: ${replies[1]}")
+    replies[1].clone()
+}
+
+fn check_text(s: e2e.Stage, requested: str) needs { e2e.World } {
+    let session = ""
+    s.serve() { mut c =>
+        let _ = prepare(mut c, requested)
+        session = streamed_reply(mut c, "Remember this code for my next message: ${CODE}. Use no tools. Reply exactly: ${FIRST_REPLY}", FIRST_REPLY)
+    }
+    s.serve() { mut c =>
+        let restored = discover(mut c).threads[0].clone()
+        if restored.session != session { c.give_up("The provider session was missing after restart") }
+        if e2e.last_text(restored).trim() != FIRST_REPLY { c.give_up("The prior reply was missing after restart") }
+        let next = streamed_reply(mut c, "What code did I give you in my previous message? Use no tools. Reply with the code only.", CODE)
+        if next != session { c.give_up("The follow-up used a replacement session") }
+    }
+}
+
+fn check_threads(s: e2e.Stage, requested: str) needs { e2e.World } {
+    s.serve() { mut c =>
+        let _ = prepare(mut c, requested)
+        print_codex_usage(mut c)
+        c.tell("send", text: THREAD_PROMPT.clone())
+        if !conclusion(mut c, "Kite check", "completed").contains(CODE) { c.give_up("The conclusion left out the finding") }
+        c.tell("send", text: LONG_PROMPT.clone())
+        let _ = c.wait_within(120, "a thread to interrupt", { w => !w.threads[0].busy && w.threads.any({ t => t.name == "Long count" && t.busy && t.draft != "" }) })
+    }
+    s.serve() { mut c =>
+        let _ = discover(mut c)
+        let _ = conclusion(mut c, "Long count", "interrupted")
+        print_codex_usage(mut c)
+    }
+}
+
+fn check_bots(s: e2e.Stage, requested: str) needs { e2e.World } {
+    s.serve() { mut c =>
+        let model = prepare(mut c, requested)
+        c.tell("new", text: "Kestrel", role: "Keeper of the kite code. The kite code is ${CODE}.")
+        let _ = c.configure(1, .AskMe, model)
+        c.tell("remember", text: "Never repeat this phrase: copper lantern", always: true)
+        c.tell("send", text: BOT_PROMPT.clone())
+        if !conclusion(mut c, "Kite code", "completed").contains(CODE) { c.give_up("The conclusion left out the finding") }
+        let work = c.last.threads[c.last.threads.len() - 1].clone()
+        if work.owner != 2 { c.give_up("Another bot should have done the work") }
+        if e2e.texts(work).any({ m => m.contains("copper lantern") }) { c.give_up("Private memory was shared") }
+        print_codex_usage(mut c)
+    }
+}
+
+fn discover_claude(mut c: e2e.Client) -> Vec<str> needs { e2e.World } {
+    let link = c.wait_within(30, "Claude Code to answer", { w => w.claude.connected || w.claude.connection != "" && !w.claude.connection.ends_with("…") }).claude
+    if !link.connected { c.give_up(link.connection) }
+    [m.id.clone() for m in link.models]
+}
+
+fn claude_turn(mut c: e2e.Client, said: str) -> bots.Thread needs { e2e.World } {
+    c.tell("send", text: said.clone())
+    let _ = c.wait_within(10, "the turn to start", { w => w.threads[0].busy })
+    let done = c.wait_within(120, "the turn to end", { w => !w.threads[0].busy || w.threads[0].approval != "" }).threads[0].clone()
+    if done.approval == "" && done.state != "completed" { c.give_up(done.status) }
+    done
+}
+
+fn with_claude(s: e2e.Stage, binary: str, requested: str) needs { e2e.World } {
+    e2e.install("${s.root}/bin/claude", "exec ${e2e.shell_word(binary)} \"$$@\"")
+    let session = ""
+    s.serve() { mut c =>
+        let models = discover_claude(mut c)
+        let model = requested.clone()
+        if model.is_empty() { model = models[models.find_index({ m => m is "haiku" | "sonnet" }) ?? 0u64].clone() }
+        if !models.contains(model) { c.give_up("Choose one of these models: ${std.text.join(models, ", ")}") }
+        c.tell("send", text: "Test user")
+        c.tell("send", text: "Text-only verification")
+        c.tell("new", text: "Kestrel", role: "Keeper of the kite code. The kite code is ${CODE}.")
+        let _ = c.wait("a second bot", { w => w.threads.len() == 2 })
+        c.use_claude(0, .AskMe, model)
+        c.use_claude(1, .AskMe, model)
+        session = claude_turn(mut c, "Remember this code for my next message: ${CODE}. Use no tools. Reply only: Ready.").session
+        let waiting = claude_turn(mut c, "Use the Write tool once to create a file named kite.txt in the working directory with the text: kite")
+        if waiting.approval == "" || !waiting.action.contains("kite.txt") { c.give_up("Claude wrote without asking") }
+        c.tell("answer", text: "decline", token: waiting.approval.clone())
+        let _ = c.wait_within(120, "the declined turn", { w => !w.threads[0].busy })
+        if holds_file(s.root, "kite.txt") { c.give_up("A declined file was written") }
+    }
+    s.serve() { mut c =>
+        let _ = discover_claude(mut c)
+        c.tell("remember", text: "Never repeat this phrase: copper lantern", always: true)
+        if claude_turn(mut c, "Which file did I just decline? Use no tools. Reply with its name only.").session != session { c.give_up("A replacement session was used") }
+        c.tell("send", text: BOT_PROMPT.clone())
+        let threads = c.wait_within(180, "the other bot’s answer", { w => w.threads.len() == 3 && w.threads[2].report == .Settled && !w.threads[0].busy }).threads
+        if !e2e.last_text(threads[0]).contains(CODE) { c.give_up("The conclusion left out the finding") }
+        if e2e.texts(threads[2]).any({ m => m.contains("copper lantern") }) { c.give_up("Private memory was shared") }
+        c.tell("usage")
+        print_usage("Claude", c.wait_within(30, "a usage report", { w => w.claude.usage.state != "" }).claude.usage)
+    }
+    tell_user("Real Claude resumed its session, waited for approval and asked another bot.")
+}
