@@ -1,0 +1,133 @@
+namespace desktop
+
+priv struct Line {
+    icon: u64
+    label: str
+    object: str = ""
+    detail: str = ""
+    result: str = ""
+}
+
+const decided_icon: u64 = 7
+const ended_well: u64 = 8
+const ended_badly: u64 = 9
+
+priv fn file_name(path: str) -> str {
+    let at = path.rfind("/") ?? { return path.clone() }
+    path[at + 1..path.len()].clone()
+}
+
+priv fn typed(command: str) -> str {
+    let shell = " -lc "
+    let at = command.find(shell) ?? { return command.clone() }
+    if command[0..at].contains(" ") || !command.starts_with("/") { return command.clone() }
+    let inside = command[at + shell.len()..command.len()]
+    if inside.len() > 1 && (inside.starts_with("'") && inside.ends_with("'") || inside.starts_with("\"") && inside.ends_with("\"")) {
+        return inside[1..inside.len() - 1].clone()
+    }
+    inside.clone()
+}
+
+priv fn tool_label(name: str) -> str {
+    match name {
+        "start_thread" => "Started a thread",
+        "ask_bot" => "Asked another bot",
+        "list_bots" => "Looked up the other bots",
+        "schedule" => "Added a schedule",
+        "list_schedules" => "Looked up the schedules",
+        "change_schedule" => "Changed a schedule",
+        _ => name.clone(),
+    }
+}
+
+priv fn step_label(s: bots.Step) -> str {
+    match s.kind {
+        .Command => "",
+        .Read => "Read",
+        .Search => "Searched for",
+        .Edit => "Edited",
+        .Web => if s.line.starts_with("http") { "Opened" } else { "Searched the web for" },
+        .Tool => tool_label(s.line),
+        .Note | .Decision => s.line.clone(),
+    }
+}
+
+priv fn step_object(s: bots.Step) -> str {
+    match s.kind {
+        .Command => typed(s.line),
+        .Read => file_name(s.line),
+        .Search | .Web => s.line.clone(),
+        .Edit => {
+            let names: Vec<str> = []
+            for path in s.line.lines() { names.push(file_name(path)) }
+            bots.joined(names,", ")
+        },
+        .Tool | .Note | .Decision => "",
+    }
+}
+
+priv fn step_result(s: bots.Step) -> str {
+    match s.state {
+        "declined" => "Declined",
+        "interrupted" => "Interrupted",
+        _ => if !s.exit.is_empty() && s.exit != "0" { "Exit code ${s.exit}" } else if s.state == "failed" { "Failed" } else { "" },
+    }
+}
+
+priv fn step_line(s: bots.Step) -> Line {
+    let detail = if s.kind == .Command { "$ ${typed(s.line)}" } else if !s.ran.is_empty() && s.kind != .Decision {
+        "$ ${typed(s.ran)}"
+    } else if s.kind == .Decision { s.ran.clone() } else if s.kind == .Read || s.kind == .Edit { s.line.clone() } else if s.kind == .Note && (s.line.contains("\n") || s.line.len() > 40) {
+        s.line.clone()
+    } else { "" }
+    if s.shortened { detail.push("\n…") }
+    if !s.output.is_empty() { detail.push("\n${s.output}") }
+    let icon: u64 = match s.kind {
+        .Command => 0,
+        .Read => 1,
+        .Search => 2,
+        .Edit => 3,
+        .Web => 4,
+        .Tool => 5,
+        .Note => 6,
+        .Decision => decided_icon,
+    }
+    Line { icon: icon, label: step_label(s), object: step_object(s), detail: detail.trim().clone(), result: step_result(s) }
+}
+
+priv fn first_words(reply: str) -> str {
+    for line in reply.lines() {
+        let words = line.replace("**","").replace("`","").trim().clone()
+        while words.starts_with("#") { words = words[1..words.len()].trim().clone() }
+        if !words.is_empty() { return words }
+    }
+    ""
+}
+
+priv fn ending_line(work: bots.Work) -> Line {
+    let words = first_words(work.reply)
+    let label = match work.outcome {
+        "completed" => if words.is_empty() { "Replied" } else { words },
+        "stopped" => "Stopped",
+        "interrupted" => "Interrupted",
+        "failed" => "Failed",
+        _ => "Waiting",
+    }
+    if !work.ending.is_empty() && work.outcome != "completed" { label.push(". ${work.ending}") }
+    Line { icon: if work.outcome == "completed" { ended_well } else { ended_badly }, label: label }
+}
+
+test "a step reads as what was done, with the rest under it" {
+    let ran = step_line(bots.Step { id: "a", line: "/bin/bash -lc 'make all'", output: "no rule\n", state: "failed", exit: "2" })
+    assert ran.label.is_empty() && ran.object == "make all" && ran.detail == "$ make all\nno rule" && ran.result == "Exit code 2"
+    let read = step_line(bots.Step { id: "b", kind: .Read, line: "/work/a.txt", ran: "/bin/zsh -lc \"cat a.txt\"", state: "completed" })
+    assert read.label == "Read" && read.object == "a.txt" && read.detail == "$ cat a.txt" && read.result.is_empty()
+    assert step_object(bots.Step { id: "c", kind: .Edit, line: "/work/a.txt\n/work/b.md" }) == "a.txt, b.md"
+    assert typed("echo -lc hello") == "echo -lc hello"
+    assert step_line(bots.Step { id: "d", kind: .Note, line: "Checking", state: "completed" }).detail.is_empty()
+    let work = bots.Work { id: 1, title: "x", outcome: "completed", reply: "\n## **Yes**, run `make`\nThen more" }
+    assert ending_line(work).label == "Yes, run make"
+    work.outcome = "failed"
+    work.ending = "The source is offline."
+    assert ending_line(work).label == "Failed. The source is offline."
+}

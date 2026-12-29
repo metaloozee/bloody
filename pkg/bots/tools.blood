@@ -1,19 +1,52 @@
 namespace bots
 
-/// One command a bot ran, with the end of its output.
+@derive(std.Json, Eq, Copy)
+pub enum StepKind {
+    Command
+    Read
+    Search
+    Edit
+    Web
+    Tool
+    Note
+    Decision
+}
+
 @derive(std.Json)
-pub struct Command {
+pub struct Step {
     pub id: str
+    pub kind: StepKind = .Command
     pub line: str
+    @std.Json(omit_empty)
+    pub ran: str = ""
     pub output: str = ""
     /// Codex's word for it: inProgress, completed, failed or declined. Bloody adds interrupted.
     pub state: str = "inProgress"
-    /// Its exit code, if it ended with one.
     pub exit: str = ""
+    pub at: u64 = 0
+    pub shortened: bool = false
 }
 
-const kept_commands: u64 = 10
+@derive(std.Json)
+pub struct Work {
+    pub id: u64
+    pub title: str
+    pub at: u64 = 0
+    pub ended: u64 = 0
+    pub outcome: str = ""
+    pub ending: str = ""
+    @std.Json(omit_empty)
+    pub reply: str = ""
+    pub made: u64 = 0
+    pub steps: Vec<Step> = []
+}
+
+const kept_work: u64 = 20
+const kept_steps: u64 = 100
+const kept_line: u64 = 1024
+const kept_reply: u64 = 400
 const kept_output: u64 = 4096
+const kept_outputs: u64 = 65536
 const kept_files: u64 = 50
 
 /// The end of a text that is too long, from the start of a line where there is one.
@@ -25,34 +58,159 @@ priv fn tail(text: str) -> str {
     if line + 1 < end.len() { end[line + 1..end.len()].clone() } else { end.clone() }
 }
 
-/// Adds a command, or replaces what was known about it.
-pub fn record_command(mut t: Thread, command: Command) {
-    let kept: Vec<Command> = []
-    let found = false
-    let next = Command { id: command.id.clone(), line: tail(command.line), output: tail(command.output), state: command.state.clone(), exit: command.exit.clone() }
-    for old in t.commands {
-        if old.id == command.id {
-            found = true
-            if next.output.is_empty() { next.output = old.output.clone() }
-            kept.push(next.clone())
-        } else { kept.push(old.clone()) }
-    }
-    if !found { kept.push(next.clone()) }
-    if kept.len() > kept_commands { let _ = kept.remove(0) ?? Command { id: "", line: "" } }
-    t.commands = move kept
+priv fn head(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = text.floor_char_boundary(limit)
+    "${text[0..end]}…"
 }
 
-pub fn command_line(t: Thread, id: str) -> str {
-    for c in t.commands { if c.id == id { return c.line.clone() } }
-    ""
+pub fn joined(parts: Vec<str>, between: str) -> str {
+    let all = ""
+    for part in parts {
+        if !all.is_empty() { all.push(between) }
+        all.push(part)
+    }
+    all
+}
+
+pub fn open_work(mut t: Thread, title: str) {
+    let id: u64 = if t.work.is_empty() { 1 } else { t.work[t.work.len() - 1].id + 1 }
+    let words = title.trim()
+    let line = words.find("\n") ?? words.len()
+    t.work.push(Work { id: id, title: head(words[0..line].clone(),200) })
+    keep_recent(mut t)
+}
+
+pub fn close_work(mut t: Thread, outcome: str, ending: str) {
+    if t.work.is_empty() { return }
+    let at = t.work.len() - 1
+    t.work[at].outcome = outcome.clone()
+    t.work[at].ending = ending.clone()
+    if outcome != "completed" { return }
+    for back in 0..t.history.len() {
+        let m = t.history[t.history.len() - 1 - back]
+        if m.mine { return }
+        if m.ended.is_empty() && m.files.is_empty() && m.thread == 0 && m.schedule == 0 {
+            t.work[at].reply = head(m.text.trim(),kept_reply)
+            return
+        }
+    }
+}
+
+pub fn record_step(mut t: Thread, step: Step) {
+    if t.work.is_empty() { return }
+    let at = t.work.len() - 1
+    let next = Step { id: step.id.clone(), kind: step.kind, line: head(step.line,kept_line), ran: head(step.ran,kept_line), output: tail(step.output), state: step.state.clone(), exit: step.exit.clone(), at: step.at, shortened: step.output.len() > kept_output }
+    if !next.id.is_empty() {
+        for i in 0..t.work[at].steps.len() {
+            if t.work[at].steps[i].id != next.id { continue }
+            if next.output.is_empty() {
+                next.output = t.work[at].steps[i].output.clone()
+                next.shortened = t.work[at].steps[i].shortened
+            }
+            next.at = t.work[at].steps[i].at
+            t.work[at].steps[i] = move next
+            return
+        }
+    }
+    t.work[at].made += 1
+    if next.id.is_empty() { next.id = "n${t.work[at].made}" }
+    t.work[at].steps.push(move next)
+    keep_recent(mut t)
+}
+
+pub fn note(mut t: Thread, text: str) {
+    if !text.trim().is_empty() { record_step(mut t,Step { id: "", kind: .Note, line: text.trim().clone(), state: "completed" }) }
+}
+
+pub fn decide(mut t: Thread, tool: str, outcome: str, action: str) {
+    t.decisions.push(ApprovalRecord { tool: tool.clone(), outcome: outcome.clone() })
+    record_step(mut t,Step { id: "", kind: .Decision, line: "$tool $outcome", ran: action.clone(), state: "completed" })
+}
+
+pub fn step_of(t: Thread, id: str) -> Option<Step> {
+    if t.work.is_empty() { return .None }
+    for s in t.work[t.work.len() - 1].steps { if s.id == id { return .Some(s.clone()) } }
+    .None
 }
 
 pub fn add_output(mut t: Thread, id: str, text: str) {
-    for i in 0..t.commands.len() {
-        if t.commands[i].id == id && t.commands[i].state == "inProgress" {
-            t.commands[i].output = tail("${t.commands[i].output}$text")
+    if t.work.is_empty() { return }
+    let at = t.work.len() - 1
+    for i in 0..t.work[at].steps.len() {
+        if t.work[at].steps[i].id == id && t.work[at].steps[i].state == "inProgress" {
+            let whole = "${t.work[at].steps[i].output}$text"
+            if whole.len() > kept_output { t.work[at].steps[i].shortened = true }
+            t.work[at].steps[i].output = tail(whole)
         }
     }
+}
+
+pub fn interrupt_steps(mut t: Thread) {
+    if t.work.is_empty() { return }
+    let at = t.work.len() - 1
+    for i in 0..t.work[at].steps.len() {
+        if t.work[at].steps[i].state == "inProgress" { t.work[at].steps[i].state = "interrupted" }
+    }
+}
+
+priv fn keep_recent(mut t: Thread) {
+    let steps: u64 = 0
+    for work in t.work { steps += work.steps.len() }
+    let gone: u64 = 0
+    while t.work.len() - gone > kept_work || steps > kept_steps && t.work.len() - gone > 1 {
+        steps -= t.work[gone].steps.len()
+        gone += 1
+    }
+    if gone > 0 {
+        let latest: Vec<Work> = []
+        for i in gone..t.work.len() { latest.push(t.work[i].clone()) }
+        t.work = move latest
+    }
+    if steps > kept_steps {
+        let latest: Vec<Step> = []
+        for i in steps - kept_steps..steps { latest.push(t.work[0].steps[i].clone()) }
+        t.work[0].steps = move latest
+    }
+    let size: u64 = 0
+    for back in 0..t.work.len() {
+        let i = t.work.len() - 1 - back
+        for behind in 0..t.work[i].steps.len() {
+            let j = t.work[i].steps.len() - 1 - behind
+            size += t.work[i].steps[j].output.len()
+            if size > kept_outputs && !t.work[i].steps[j].output.is_empty() {
+                t.work[i].steps[j].output = ""
+                t.work[i].steps[j].shortened = true
+            }
+        }
+    }
+}
+
+pub fn date_work(mut w: Workspace, now: u64) {
+    for i in 0..w.threads.len() {
+        if w.threads[i].work.is_empty() { continue }
+        let at = w.threads[i].work.len() - 1
+        if w.threads[i].work[at].id == 0 { continue }
+        if w.threads[i].work[at].at == 0 { w.threads[i].work[at].at = now }
+        if w.threads[i].work[at].ended == 0 && !w.threads[i].work[at].outcome.is_empty() { w.threads[i].work[at].ended = now }
+        let next = w.threads[i].work[at].steps.len()
+        while next > 0 && w.threads[i].work[at].steps[next - 1].at == 0 {
+            next -= 1
+            w.threads[i].work[at].steps[next].at = now
+        }
+    }
+}
+
+pub fn adopt_history(mut t: Thread) {
+    if !t.work.is_empty() { return }
+    let steps = std.mem.take(mut t.commands)
+    if steps.is_empty() && !t.activity.is_empty() { steps.push(Step { id: "activity", kind: .Note, line: t.activity.clone(), state: "completed" }) }
+    for decision in t.decisions {
+        steps.push(Step { id: "d${steps.len()}", kind: .Decision, line: "${decision.tool} ${decision.outcome}", state: "completed" })
+    }
+    if steps.is_empty() { return }
+    t.work.push(Work { id: 0, title: "Earlier", steps: move steps })
+    keep_recent(mut t)
 }
 
 /// Lists a changed file once. A file that is gone again has nothing to show.

@@ -10,7 +10,13 @@ The preview shows the file as it is on disk now and follows later changes. It sh
 
 ## Activity
 
-The terminal icon in the header lists a conversation’s last ten commands with their output, and an exit code when it isn’t zero. What the bot is doing now and each approval decision come after them. The view is read-only. Codex sends output as it arrives, Claude when the command ends. Bloody keeps the last 4 KiB of each command’s output with the workspace, without colors or cursor movement when shown. A command still running when the work ends is marked interrupted.
+The terminal icon in the header opens a timeline of the conversation’s work, grouped under the request that started it. [08](08-interface.md) sets how it looks. The view is read-only.
+
+- **Steps.** Commands, files read and edited, searches, web pages, other tools, notes the bot writes along the way and each approval decision. Codex and Claude report them differently, but they read the same.
+- **Output.** Opens under a command, with its exit code when that isn’t zero. Codex sends it as it arrives, Claude when the command ends. It shows without colors or cursor movement. For the other kinds, Claude’s output is kept only when the step failed.
+- **Interrupted.** A step still running when the work ends is marked interrupted.
+- **Kept with the workspace.** For each conversation, the last 20 requests and 100 steps, the last 4 KiB of a step’s output and 64 KiB of output in all. The oldest goes first.
+- **Older workspaces.** Commands recorded before the timeline existed become its first entry, without times.
 
 ## Browser
 

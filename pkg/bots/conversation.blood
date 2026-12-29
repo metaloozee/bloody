@@ -72,7 +72,9 @@ pub struct Thread {
     pub memory: Vec<Memory> = []
     pub next_memory_id: u64 = 1
     pub schedules: Vec<Schedule> = []
-    pub commands: Vec<Command> = []
+    pub work: Vec<Work> = []
+    @std.Json(omit_empty)
+    pub commands: Vec<Step> = []
     pub fresh_required: bool = false
     pub retry_pending: bool = false
     pub stopping: bool = false
@@ -268,6 +270,18 @@ pub fn cause_of(t: Thread) -> Cause {
     if answers_user { .Message } else if t.reporting || t.wake { .Outcome } else if current(t) is .Some(_) { .Schedule } else { .Message }
 }
 
+pub fn work_title(t: Thread, cause: Cause) -> str {
+    if cause == .Outcome { return "Results from other threads" }
+    if cause == .Schedule {
+        if current(t) is .Some(at) { return t.schedules[at].title.clone() }
+    }
+    let title = t.name.clone()
+    for m in t.history {
+        if m.mine || m.from > 0 && m.thread == 0 { title = m.text.clone() }
+    }
+    title
+}
+
 priv fn ending(outcome: str, reason: str, scheduled: str) -> str {
     let plain = scheduled.is_empty()
     let opening = match outcome {
@@ -325,7 +339,5 @@ pub fn interrupt(mut t: Thread, reason: str) {
     t.approval = ""
     t.action = ""
     t.stopping = false
-    for i in 0..t.commands.len() {
-        if t.commands[i].state == "inProgress" { t.commands[i].state = "interrupted" }
-    }
+    interrupt_steps(mut t)
 }

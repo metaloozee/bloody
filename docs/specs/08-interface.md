@@ -38,16 +38,16 @@ Beside a conversation, the sidebar is halfway between `ground` and `surface`, wi
 | Color token | Light | Dark | Use |
 | --- | --- | --- | --- |
 | `ground` | `#fdfdfe` | `#19191a` | Window background |
-| `surface` | `#ededf0` | `#2a2a2b` | Bot messages, the composer, requests for approval, sheets, dividers |
+| `surface` | `#ededf0` | `#2a2a2b` | Bot messages, the composer, requests for approval, output in Activity, sheets, dividers |
 | `ink` | `#161617` | `#f3f3f4` | Text, primary buttons, selection, focus ring |
 | `muted` | `#5c5c5f` | `#a9a9ab` | State and times |
-| `accent` | `#cf1b36` | `#cf1b36` | The user’s messages, unread counts, a limit with 10% or less left |
+| `accent` | `#cf1b36` | `#cf1b36` | The user’s messages, unread counts, the icon of a step that failed, a limit with 10% or less left |
 
 Text on `accent` uses the lighter of `ground` and `ink`. Do not add tokens, gradients or shadows. The window’s own frame is the one exception.
 
 ## Components
 
-Draw a fill or an outline only around a message or something the user can act on. Say state in words, once. Use an icon only in the places listed under **Icons**.
+Draw a fill or an outline only around a message, output or something the user can act on. Say state in words, once. Use an icon only in the places listed under **Icons**.
 
 - **Message.** A bubble. The user’s are `accent`, at the right. A bot’s are `surface`, at the left.
 - **Button.** The main action is filled. The others are words alone, with a fill on hover, a stronger one while pressed and the ring on focus.
@@ -56,13 +56,13 @@ Draw a fill or an outline only around a message or something the user can act on
 - **Schedule card.** Shows when it runs, or that it is running, paused, stopped, missed or interrupted. It opens a sheet with the task, its runs and its controls.
 - **Portrait.** Bloody defaults to Imp. Each bot gets one of twelve sculpted Imps, shown at 32 px in conversations and the sidebar and 48 px in sheets. Hovering or pressing a portrait triggers its reaction. Dragging turns and stretches it without activating its button. It springs back on release. These effects follow GTK’s animation setting. The portrait button in **New bot** or in the bot’s settings opens all twelve. The choice applies everywhere the bot appears and doesn’t interrupt its work.
 - **Exchange between bots.** The first message of each run has the speaker’s portrait. Cards line up with the words of the bot that asked.
-- **Activity.** A terminal icon in the header, beside the bot’s settings, once a bot has run something or been given a decision. It opens what the bot ran and what was decided.
+- **Activity.** A terminal icon in the header, beside the bot’s settings, once a bot has run something or been given a decision. It opens a timeline with one group for each request, oldest first. The request is the heading, in semibold `ink`. Its steps follow in `muted`, along a line under the heading’s caret. The last line is `ink` and gives the start of the reply, or why there is none. File names, commands and addresses are in Geist Mono. A time shows only where it differs from the one above. Clicking a heading folds its group. Clicking a step that has output opens it in place.
 - **Sheet.** A card up to 400 px wide over a dimmed window. One shows at a time. Escape or a click outside cancels.
 - **New bot.** Asks for a portrait, a name, instructions, permissions and a model. Permissions start at **Approve for me** and the model at the open bot’s. **Full access** is confirmed before the bot is created.
 - **Request for approval.** Requests that wait together appear one after another in the same place. One accepts an answer half a second after it appears, so a double click on the last can’t approve it unread.
-- **Composer.** Grows with its text up to 144 px, then scrolls.
 - **Usage.** Has a section for each installed provider, headed by its logo and name. Each limit it reports has its name, how much is left in words and as a bar, and when it resets. Any credit balance comes last.
-- **Icons.** Four places have them. In a header or the composer, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. In Usage, a provider’s logo stands beside its name. Other rows, sheets and buttons with a name have none, and nothing has an arrow to say it opens. Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`. The provider logos are from Simple Icons, under CC0.
+- **Composer.** Grows with its text up to 144 px, then scrolls.
+- **Icons.** Five places have them. In a header or the composer, an icon is the whole button and its name is the tooltip. At the start of a sidebar action, it lines up with the portraits above. At the start of a file or schedule card, it stands where a thread’s portrait would and tells the kinds apart. In Activity, it tells the kinds of step apart, and a caret on each heading shows whether its group is folded. In Usage, a provider’s logo stands beside its name. Other rows, sheets and buttons with a name have none, and nothing else has an arrow to say it opens. Use Phosphor bold as symbolic icons so GTK recolors them. The license is in `apps/desktop/icons/LICENSE`. The provider logos are from Simple Icons, under CC0.
 - **Ended work.** A turn that ends without a reply leaves one line in `muted` text at the left of the column, without a bubble, after the request it belongs to. Its text can be selected. It gives the outcome, then the reason. A partial reply keeps its bubble above the line. The same reason isn’t repeated below the conversation. A failed or interrupted turn counts as unread once, partial reply included. A stopped one doesn’t. [ADR 0005](../adr/0005-ended-work-leaves-a-line.md)
 - **Unsent drafts.** Text left in a composer is there again when the conversation or the window is next opened, with the caret at its end. Each conversation has its own, side threads included. Sending or deleting the text clears it. Nothing else marks a conversation that has a draft.
 
@@ -93,6 +93,8 @@ Motion shows where something came from or went. It never delays input: a control
 | A sheet opens or closes | The dimming fades and the card fades with an 8 px rise, 200 ms. Closing reverses it in 150 ms. A sheet that opens another swaps with it at once over the same dimming. |
 | The sidebar or right pane opens or closes | It fades in from its own side over 24 px and the conversation glides to its new place, 200 ms. Closing, it fades back out toward that side in 150 ms while the conversation glides. |
 | One right pane replaces another | They crossfade in place. The old one is gone in 150 ms. |
+| A step or group in Activity opens or closes | What is below is carried down to uncover it, or back up to cover it. It takes 120–200 ms, longer for a longer way. |
+| A step arrives in Activity | It fades in, 200 ms. |
 | A message arrives | It fades in while the list above is carried up, 200 ms. |
 | Work state, a request for approval or a recovery button appears | It fades in, 200 ms. A request also rises 8 px. |
 | The theme changes | The old and new window crossfade, 200 ms. |
@@ -101,7 +103,7 @@ Motion shows where something came from or went. It never delays input: a control
 | Hover and press | The fill changes in 160 ms, or 100 ms for a press. An icon shrinks to 90% while pressed. |
 
 - **Curve.** Movement uses `cubic-bezier(0.23, 1, 0.32, 1)`. Hover uses `ease`.
-- **None.** Switching bots, sheets, panes and menus opened or closed from the keyboard, minimizing and maximizing, changing words and counts, and the rows inside a sheet.
+- **None.** Switching bots, sheets, panes and menus opened or closed from the keyboard, minimizing and maximizing, changing words and counts, the rows inside a sheet and the steps in Activity when it opens.
 - **Reduced motion.** With the desktop’s animations off, every change is immediate.
 
 ## Keyboard

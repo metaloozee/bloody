@@ -19,9 +19,10 @@ extern service Window {
     fn note(face: u64, text: [u8]) = "window_note"
     fn unsent(index: u64, text: [u8]) = "window_unsent"
     fn files(paths: [u8], count: u64) = "window_files"
-    fn command(line: [u8], output: [u8], state: [u8], exit: [u8]) = "window_command"
+    fn work(id: u64, title: [u8], at: u64, busy: bool) = "window_work"
+    fn step(id: [u8], icon: u64, label: [u8], object: [u8], detail: [u8], result: [u8], at: u64) = "window_step"
     fn card(index: u64, face: u64, author: u64, title: [u8], detail: [u8], waiting: bool, open: bool) = "window_card"
-    fn activity(command: [u8], status: [u8], state: [u8], token: [u8], action: [u8], can_answer: bool, fresh: bool, can_recover: bool, retry: bool) = "window_activity"
+    fn activity(status: [u8], state: [u8], token: [u8], action: [u8], can_answer: bool, fresh: bool, can_recover: bool, retry: bool) = "window_activity"
     fn end(has_side: bool, can_reconnect: bool, stops_work: bool) = "window_end"
 }
 
@@ -122,14 +123,17 @@ priv fn draw(w: bots.Workspace, t: bots.Thread, index: u64, pending: bool, open:
     } else if !enabled && !t.busy && !bots.reachable(w,t) {
         bots.blocker(w,t)
     } else { "" }
-    for c in t.commands { Window.command(c.line,c.output,c.state,c.exit) }
-    // A command already lists itself above.
-    let details = if t.commands.any({ c => c.line == t.activity }) { "" } else { t.activity.clone() }
-    for decision in t.decisions {
-        if !details.is_empty() { details.push("\n") }
-        details.push("${decision.tool} · ${decision.outcome}")
+    for work in t.work {
+        Window.work(work.id,work.title,work.at,work.outcome.is_empty() && work.id > 0)
+        for s in work.steps {
+            let line = step_line(s)
+            Window.step(s.id,line.icon,line.label,line.object,line.detail,line.result,s.at)
+        }
+        if work.outcome.is_empty() { continue }
+        let line = ending_line(work)
+        Window.step("end",line.icon,line.label,line.object,line.detail,line.result,work.ended)
     }
-    Window.activity(details,status,if ended { "" } else { t.state.clone() },t.approval,t.action,(w.connected || t.provider == .Claude) && !t.stopping && !pending,t.fresh_required,enabled && available,t.retry_pending)
+    Window.activity(status,if ended { "" } else { t.state.clone() },t.approval,t.action,(w.connected || t.provider == .Claude) && !t.stopping && !pending,t.fresh_required,enabled && available,t.retry_pending)
 }
 
 @export("bloody_desktop")

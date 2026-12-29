@@ -235,7 +235,7 @@ priv fn claude_permission(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c
     let input = raw(request.field("input") ?? std.json.Cursor.new("{}"))
     let asks_user = request.bool_or("requires_user_interaction",false) ?? true
     if w.threads[i].stopping || held(w,i) || asks_user || action.is_empty() || action.len() > 16384 {
-        w.threads[i].decisions.push(bots.ApprovalRecord { tool: tool.clone(), outcome: "unavailable" })
+        bots.decide(mut w.threads[i],tool,"unavailable",action)
         if !w.threads[i].stopping { w.threads[i].activity = "Claude requested an action Bloody couldn’t present for approval." }
         send(mut runtime,i,claude.deny(id,"Bloody couldn’t show this request to the user, so it was not approved."))
         return
@@ -308,6 +308,18 @@ priv fn claude_text(mut content: std.json.Cursor) -> str {
     out
 }
 
+priv fn claude_step(id: str, tool: str, input: std.json.Cursor) -> bots.Step {
+    let path = val(input,"file_path")
+    if path.is_empty() { path = val(input,"notebook_path") }
+    if tool == "Bash" { return bots.Step { id: id.clone(), line: val(input,"command") } }
+    if tool == "Read" { return bots.Step { id: id.clone(), kind: .Read, line: path } }
+    if tool == "Glob" || tool == "Grep" { return bots.Step { id: id.clone(), kind: .Search, line: val(input,"pattern") } }
+    if tool == "Write" || tool == "Edit" || tool == "NotebookEdit" { return bots.Step { id: id.clone(), kind: .Edit, line: path } }
+    if tool == "WebFetch" { return bots.Step { id: id.clone(), kind: .Web, line: val(input,"url") } }
+    if tool == "WebSearch" { return bots.Step { id: id.clone(), kind: .Web, line: val(input,"query") } }
+    bots.Step { id: id.clone(), kind: .Tool, line: tool.replace("mcp__bloody__","") }
+}
+
 /// Claude said something or used a tool. Words before a tool are progress, not the reply.
 priv fn claude_spoke(mut t: bots.Thread, mut run: Run, message: std.json.Cursor) {
     let content = message.field("content") ?? { return }
@@ -316,12 +328,14 @@ priv fn claude_spoke(mut t: bots.Thread, mut run: Run, message: std.json.Cursor)
         let id = val(block,"id")
         let tool = val(block,"name")
         let input = block.field("input") ?? std.json.Cursor.new("{}")
+        bots.note(mut t,t.draft.clone())
         t.draft = ""
+        let step = claude_step(id,tool,input)
+        if !id.is_empty() && !step.line.is_empty() { bots.record_step(mut t,step) }
         if tool != "Read" && tool != "Glob" && tool != "Grep" && !tool.starts_with("mcp__bloody__") { run.acted = true }
         if tool == "Bash" {
             let line = val(input,"command")
-            t.activity = line.clone()
-            if !id.is_empty() && !line.is_empty() { bots.record_command(mut t,bots.Command { id: id, line: line }) }
+            t.activity = move line
             continue
         }
         let path = val(input,"file_path")
@@ -351,20 +365,24 @@ priv fn claude_results(mut t: bots.Thread, mut run: Run, c: std.json.Cursor) {
         let path = run.proposals.lookup(id) ?? ""
         if !path.is_empty() {
             if !failed && path.starts_with("/") { bots.note_file(mut run.files,path,false) }
-            continue
         }
-        if !t.commands.any({ command => command.id == id }) { continue }
+        let .Some(step) = bots.step_of(t,id) else { continue }
         let said = block.field("content") ?? std.json.Cursor.new("[]")
         let output = claude_text(mut said)
         // It says this instead of leaving the output empty.
         if refused || output == "(Bash completed with no output)" { output = "" }
-        let exit = if failed { "" } else { "0" }
+        let shows_only_why_it_failed = step.kind != .Command
+        if shows_only_why_it_failed && !failed { output = "" }
+        let exit = if failed || step.kind != .Command { "" } else { "0" }
         if failed && output.starts_with("Exit code ") {
             let end = output.find("\n") ?? output.len()
             exit = output["Exit code ".len()..end].clone()
             output = if end < output.len() { output[end + 1..output.len()].clone() } else { "" }
         }
-        bots.record_command(mut t,bots.Command { id: id, line: bots.command_line(t,id), output: output, state: if refused { "declined" } else if failed { "failed" } else { "completed" }, exit: exit })
+        step.output = output
+        step.exit = exit
+        step.state = if refused { "declined" } else if failed { "failed" } else { "completed" }
+        bots.record_step(mut t,step)
     }
 }
 

@@ -108,6 +108,7 @@ pub fn serve() -> i32 needs { Host } {
     bots.restore_memory(mut w)
     w.protocol = 1
     let runtime = Runtime {}
+    for i in 0..w.threads.len() { bots.adopt_history(mut w.threads[i]) }
     for t in w.threads { runtime.runs.push(Run { cause: bots.cause_of(t), acted: true }) }
     let running = before(w,runtime)
     disconnected(mut w,mut runtime,"Codex disconnected. Check the CLI and reconnect.")
@@ -115,6 +116,7 @@ pub fn serve() -> i32 needs { Host } {
     claude_down(mut w,"")
     let initialize = reconnect(mut w,mut runtime)
     check_claude(mut w,mut runtime,false)
+    bots.date_work(mut w,Host.now())
     let startup = std.json.encode(w)
     if Host.save(startup) == 0 { return 4 }
     tell_news(w,runtime,running)
@@ -161,6 +163,7 @@ pub fn serve() -> i32 needs { Host } {
             for i in 0..w.threads.len() { bots.settle_schedule(mut w,i) }
             append(mut rpc,tick(mut w,mut runtime))
         }
+        bots.date_work(mut w,Host.now())
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }
         if !streamed && Host.save(state) == 0 { return 4 }

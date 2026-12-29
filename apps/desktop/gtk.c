@@ -322,6 +322,14 @@ static gboolean whole_notches(GdkEventScroll *event, double *notches) {
   *notches = event->direction == GDK_SCROLL_UP ? -1 : 1;
   return event->direction == GDK_SCROLL_UP || event->direction == GDK_SCROLL_DOWN;
 }
+static void glide_to(Widget *scroll, double to) {
+  Glide *g = g_object_get_data(G_OBJECT(scroll), "glide");
+  g->from = gtk_adjustment_get_value(g->across);
+  g->to = to;
+  g->started = 0;
+  if (!g->tick)
+    g->tick = gtk_widget_add_tick_callback(scroll, glide_on, g, NULL);
+}
 static gboolean wheel_turned(Widget *scroll, GdkEventScroll *event, Glide *g) {
   double notches, page = gtk_adjustment_get_page_size(g->across), now = gtk_adjustment_get_value(g->across);
   if (!whole_notches(event, &notches) || !desktop_animates()) {
@@ -332,11 +340,7 @@ static gboolean wheel_turned(Widget *scroll, GdkEventScroll *event, Glide *g) {
                     gtk_adjustment_get_lower(g->across), gtk_adjustment_get_upper(g->across) - page);
   if (to == now && !g->tick)
     return FALSE;
-  g->from = now;
-  g->to = to;
-  g->started = 0;
-  if (!g->tick)
-    g->tick = gtk_widget_add_tick_callback(scroll, glide_on, g, NULL);
+  glide_to(scroll, to);
   return TRUE;
 }
 static void glide_wheel(Widget *scroll) {
@@ -430,6 +434,14 @@ static Widget *scroller(const char *name) {
   g_signal_connect(a, "changed", G_CALLBACK(scroll_stop), w);
   g_signal_connect(w, "key-press-event", G_CALLBACK(scroll_key), NULL);
   glide_wheel(w);
+  return w;
+}
+static Widget *wrapped(const char *text, const char *css, int width) {
+  Widget *w = label(text, css);
+  gtk_label_set_line_wrap(GTK_LABEL(w), TRUE);
+  gtk_label_set_line_wrap_mode(GTK_LABEL(w), PANGO_WRAP_WORD_CHAR);
+  gtk_label_set_max_width_chars(GTK_LABEL(w), width);
+  gtk_label_set_xalign(GTK_LABEL(w), 0);
   return w;
 }
 static Widget *button(const char *text, GCallback cb, void *data) {
@@ -619,7 +631,6 @@ static struct {
   guint owner;
   char *path, *shown;
   gint64 changed, size;
-  GString *output;
 } viewer;
 static guint show_anyway;
 static void show_new_size(void) {
@@ -1072,9 +1083,10 @@ static void view_text(const char *text) {
   GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(viewer.text));
   gtk_text_buffer_set_text(buffer, text, -1);
 }
+static Widget *timeline_view(void);
 static void view_only(Widget *shown) {
   gboolean inside = gtk_container_get_focus_child(GTK_CONTAINER(viewer.box)) != NULL;
-  Widget *all[] = {viewer.text, viewer.image, viewer.note};
+  Widget *all[] = {viewer.text, viewer.image, viewer.note, timeline_view()};
   for (guint i = 0; i < G_N_ELEMENTS(all); i++)
     gtk_widget_set_visible(all[i], all[i] == shown);
   if (inside && !gtk_window_get_focus(GTK_WINDOW(window)))
@@ -1131,24 +1143,311 @@ static void load_preview(void) {
     view_only(viewer.text);
   }
 }
-static void view_commands(void) {
-  replace(&viewer.shown, "", 0);
-  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(viewer.text));
-  g_autofree char *text = g_utf8_make_valid(viewer.output->str, viewer.output->len);
-  g_autofree char *before = buffer_text(buffer);
-  view_only(viewer.text);
-  if (!strcmp(before, text))
-    return;
-  GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(viewer.scroll));
-  gboolean follow = gtk_adjustment_get_value(a) + gtk_adjustment_get_page_size(a) >=
-                    gtk_adjustment_get_upper(a) - 24;
-  view_text(text);
-  if (follow) {
-    GtkTextIter end;
-    gtk_text_buffer_get_end_iter(buffer, &end);
-    gtk_text_buffer_place_cursor(buffer, &end);
-    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(viewer.text), gtk_text_buffer_get_insert(buffer), 0, TRUE, 0, 1);
+typedef struct {
+  char *id;
+  gint64 at;
+  Widget *box, *button, *icon, *label, *result, *when, *detail;
+} Step;
+typedef struct {
+  guint64 id;
+  gint64 at;
+  Widget *box, *button, *title, *when, *steps;
+  GPtrArray *rows;
+  guint filled;
+  gboolean busy;
+} Work;
+enum { REFRESH_AGES_S = 30, SHORTEST_UNFOLD_MS = 120, ROOM_BELOW = 8 };
+static struct {
+  Widget *list, *scroll;
+  GPtrArray *work;
+  Work *now;
+  guint filled, clock;
+  gboolean follows, settled;
+} timeline;
+static struct {
+  Widget *body;
+  cairo_surface_t *leaving;
+  double gap, from, scrolled;
+  int left, top, height, length;
+  gint64 started;
+  guint tick;
+  gboolean opening;
+} fold;
+static void end_fold(void) {
+  if (fold.tick)
+    gtk_widget_remove_tick_callback(timeline.list, fold.tick);
+  fold.tick = 0;
+  g_clear_pointer(&fold.leaving, cairo_surface_destroy);
+  g_clear_weak_pointer(&fold.body);
+  gtk_widget_queue_draw(timeline.list);
+}
+static gboolean draw_fold(Widget *list, cairo_t *cr, gpointer unused) {
+  int top = fold.top, left, width = gtk_widget_get_allocated_width(list), height = gtk_widget_get_allocated_height(list);
+  if (!fold.tick || !fold.body ||
+      (fold.opening && !gtk_widget_translate_coordinates(fold.body, list, 0, 0, &left, &top)))
+    return FALSE;
+  double offset = fold.opening ? fold.gap - fold.height : fold.gap;
+  double seam = top + (fold.opening ? fold.height : 0);
+  void (*draw)(Widget *, cairo_t *) = (void *)GTK_WIDGET_GET_CLASS(list)->draw;
+  if (!fold.opening && fold.from > 0)
+    cairo_translate(cr, 0, -round(fold.scrolled * fold.gap / fold.from));
+  cairo_save(cr);
+  cairo_rectangle(cr, 0, 0, width, MIN(seam, seam + offset));
+  cairo_clip(cr);
+  draw(list, cr);
+  cairo_restore(cr);
+  if (fold.leaving) {
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, top, width, fold.gap);
+    cairo_clip(cr);
+    cairo_set_source_surface(cr, fold.leaving, fold.left, top);
+    cairo_paint(cr);
+    cairo_restore(cr);
   }
+  cairo_save(cr);
+  cairo_rectangle(cr, 0, seam + offset, width, height - seam + fabs(offset));
+  cairo_clip(cr);
+  cairo_translate(cr, 0, round(offset));
+  draw(list, cr);
+  cairo_restore(cr);
+  return TRUE;
+}
+static gboolean advance_fold(Widget *list, GdkFrameClock *clock, gpointer unused) {
+  double t = progress_at(&fold.started, clock, fold.length);
+  if (!fold.body || t >= 1) {
+    fold.tick = 0;
+    end_fold();
+    return G_SOURCE_REMOVE;
+  }
+  if (fold.opening)
+    fold.height = gtk_widget_get_allocated_height(fold.body);
+  fold.gap = fold.from + ((fold.opening ? fold.height : 0) - fold.from) * ease_out(t);
+  gtk_widget_queue_draw(list);
+  return G_SOURCE_CONTINUE;
+}
+static void picture_leaving(Widget *body) {
+  int width = gtk_widget_get_allocated_width(body), scale = gtk_widget_get_scale_factor(body);
+  int seen = MIN(fold.height, gtk_widget_get_allocated_height(timeline.scroll));
+  fold.leaving = gdk_window_create_similar_image_surface(
+      gtk_widget_get_window(window), CAIRO_FORMAT_ARGB32, width * scale, MAX(1, seen) * scale, scale);
+  cairo_t *cr = cairo_create(fold.leaving);
+  gtk_widget_draw(body, cr);
+  cairo_destroy(cr);
+}
+static void show_all_of(Widget *body, Widget *heading, gboolean animate) {
+  GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(timeline.scroll));
+  int left, top, heading_top;
+  if (!gtk_widget_translate_coordinates(body, timeline.list, 0, 0, &left, &top) ||
+      !gtk_widget_translate_coordinates(heading, timeline.list, 0, 0, &left, &heading_top))
+    return;
+  double at = gtk_adjustment_get_value(a), page = gtk_adjustment_get_page_size(a);
+  double below = top + gtk_widget_get_allocated_height(body) + ROOM_BELOW - at - page;
+  double to = at + MIN(below, heading_top - at);
+  if (to <= at)
+    return;
+  if (animate)
+    glide_to(timeline.scroll, to);
+  else
+    gtk_adjustment_set_value(a, to);
+}
+static void unfold(Widget *body, Widget *heading, gboolean open) {
+  if (gtk_widget_get_visible(body) == open)
+    return;
+  gboolean turned_back = fold.tick && fold.body == body, animate = lively();
+  double gap = turned_back ? fold.gap : open ? 0 : gtk_widget_get_allocated_height(body);
+  end_fold();
+  timeline.follows = FALSE;
+  fold.opening = open;
+  if (!open) {
+    fold.height = gtk_widget_get_allocated_height(body);
+    gtk_widget_translate_coordinates(body, timeline.list, 0, 0, &fold.left, &fold.top);
+    if (animate)
+      picture_leaving(body);
+  }
+  GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(timeline.scroll));
+  double before = gtk_adjustment_get_value(a);
+  gtk_widget_set_visible(body, open);
+  finish_layout();
+  fold.scrolled = before - gtk_adjustment_get_value(a);
+  if (open) {
+    fold.height = gtk_widget_get_allocated_height(body);
+    show_all_of(body, heading, animate);
+  }
+  if (!animate)
+    return;
+  g_set_weak_pointer(&fold.body, body);
+  fold.gap = fold.from = gap;
+  fold.started = 0;
+  fold.length = CLAMP(fabs((open ? fold.height : 0) - gap), SHORTEST_UNFOLD_MS, ENTER_MS);
+  fold.tick = gtk_widget_add_tick_callback(timeline.list, advance_fold, NULL, NULL);
+}
+static void tell_expanded(Widget *button, gboolean open) {
+  atk_object_notify_state_change(gtk_widget_get_accessible(button), ATK_STATE_EXPANDED, open);
+}
+static void toggle_step(Widget *w, Step *step) {
+  gboolean open = !gtk_widget_get_visible(step->detail);
+  unfold(step->detail, step->button, open);
+  tell_expanded(w, open);
+}
+static void toggle_work(Widget *w, Work *work) {
+  gboolean open = !gtk_widget_get_visible(work->steps);
+  set_class(work->button, "closed", !open);
+  unfold(work->steps, work->button, open);
+  tell_expanded(w, open);
+}
+static char *age(gint64 at) {
+  gint64 now = g_get_real_time() / G_USEC_PER_SEC, minutes = MAX(0, now - at) / 60;
+  if (at <= 0)
+    return g_strdup("");
+  if (minutes < 1)
+    return g_strdup("now");
+  if (minutes < 60)
+    return g_strdup_printf("%dm", (int)minutes);
+  if (minutes < 24 * 60)
+    return g_strdup_printf("%dh", (int)(minutes / 60));
+  if (minutes < 7 * 24 * 60)
+    return g_strdup_printf("%dd", (int)(minutes / (24 * 60)));
+  g_autoptr(GDateTime) then = g_date_time_new_from_unix_local(at);
+  return g_date_time_format(then, "%-d %b");
+}
+static void set_age(Widget *when, gint64 at) {
+  g_autofree char *text = age(at);
+  set(when, text, strlen(text));
+  g_autoptr(GDateTime) then = at > 0 ? g_date_time_new_from_unix_local(at) : NULL;
+  g_autofree char *exact = then ? g_date_time_format(then, "%-d %B, %H:%M") : NULL;
+  gtk_widget_set_tooltip_text(when, exact);
+}
+static void show_work_age(Work *work) {
+  if (work->busy)
+    set(work->when, "Working…", strlen("Working…"));
+  else
+    set_age(work->when, work->at);
+  g_autofree char *above = age(work->busy ? 0 : work->at);
+  for (guint i = 0; i < work->rows->len; i++) {
+    Step *step = g_ptr_array_index(work->rows, i);
+    g_autofree char *now = age(step->at);
+    set_age(step->when, step->at);
+    gtk_widget_set_visible(step->when, strcmp(above, now) != 0);
+    replace(&above, now, strlen(now));
+  }
+}
+static gboolean refresh_ages(gpointer unused) {
+  if (viewer.kind != ACTIVITY) {
+    timeline.clock = 0;
+    return G_SOURCE_REMOVE;
+  }
+  for (guint i = 0; i < timeline.work->len; i++)
+    show_work_age(g_ptr_array_index(timeline.work, i));
+  return G_SOURCE_CONTINUE;
+}
+static void free_step(gpointer data) {
+  Step *step = data;
+  gtk_widget_destroy(step->box);
+  g_free(step->id);
+  g_free(step);
+}
+static void free_work(gpointer data) {
+  Work *work = data;
+  g_ptr_array_unref(work->rows);
+  gtk_widget_destroy(work->box);
+  g_free(work);
+}
+static Widget *timeline_button(Widget *icon, Widget *name, Widget *result, Widget *when) {
+  Widget *w = gtk_button_new(), *line = box(GTK_ORIENTATION_HORIZONTAL, 8);
+  style(w, "step");
+  gtk_label_set_xalign(GTK_LABEL(name), 0);
+  gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+  gtk_label_set_single_line_mode(GTK_LABEL(name), TRUE);
+  add(line, icon, 0);
+  add(line, name, 1);
+  if (result)
+    add(line, result, 0);
+  add(line, when, 0);
+  gtk_container_add(GTK_CONTAINER(w), line);
+  return w;
+}
+static Work *new_work(guint64 id) {
+  Work *work = g_new0(Work, 1);
+  work->id = id;
+  work->rows = g_ptr_array_new_with_free_func(free_step);
+  work->box = box(GTK_ORIENTATION_VERTICAL, 0);
+  Widget *caret = gtk_image_new_from_icon_name("bloody-caret-symbolic", GTK_ICON_SIZE_BUTTON);
+  style(caret, "caret");
+  work->title = label("", "label");
+  work->when = label("", "muted");
+  work->button = timeline_button(caret, work->title, NULL, work->when);
+  style(work->button, "group");
+  g_signal_connect(work->button, "clicked", G_CALLBACK(toggle_work), work);
+  work->steps = box(GTK_ORIENTATION_VERTICAL, 0);
+  style(work->steps, "steps");
+  add(work->box, work->button, 0);
+  add(work->box, work->steps, 0);
+  add(timeline.list, work->box, 0);
+  gtk_widget_show_all(work->box);
+  return work;
+}
+static Step *new_step(Work *work, const char *id, size_t n) {
+  Step *step = g_new0(Step, 1);
+  step->id = g_strndup(id, n);
+  step->box = box(GTK_ORIENTATION_VERTICAL, 0);
+  step->icon = gtk_image_new();
+  step->label = label("", "label");
+  step->result = label("", "result");
+  step->when = label("", "muted");
+  step->button = timeline_button(step->icon, step->label, step->result, step->when);
+  g_signal_connect(step->button, "clicked", G_CALLBACK(toggle_step), step);
+  step->detail = selectable(wrapped("", "detail", -1));
+  add(step->box, step->button, 0);
+  add(step->box, step->detail, 0);
+  add(work->steps, step->box, 0);
+  gtk_widget_show_all(step->box);
+  gtk_widget_hide(step->detail);
+  if (timeline.settled && desktop_animates())
+    enter_from(step->box, (Pose){0, 0, 0}, ENTER_MS);
+  return step;
+}
+static gboolean shows_activity(void) {
+  return viewer.kind == ACTIVITY && viewer.owner == current->index;
+}
+static void clear_timeline(void) {
+  end_fold();
+  timeline.now = NULL;
+  timeline.settled = FALSE;
+  g_ptr_array_set_size(timeline.work, 0);
+}
+static void finish_timeline(void) {
+  if (timeline.filled < timeline.work->len)
+    g_ptr_array_set_size(timeline.work, timeline.filled);
+  for (guint i = 0; i < timeline.work->len; i++) {
+    Work *work = g_ptr_array_index(timeline.work, i);
+    if (work->filled < work->rows->len)
+      g_ptr_array_set_size(work->rows, work->filled);
+    show_work_age(work);
+  }
+  timeline.settled = TRUE;
+}
+static void timeline_bounds(GtkAdjustment *a, gpointer unused) {
+  if (timeline.follows)
+    gtk_adjustment_set_value(a, gtk_adjustment_get_upper(a) - gtk_adjustment_get_page_size(a));
+}
+static void timeline_moved(GtkAdjustment *a, gpointer unused) {
+  timeline.follows = !fold.tick &&
+      gtk_adjustment_get_upper(a) - gtk_adjustment_get_page_size(a) - gtk_adjustment_get_value(a) <= 24;
+}
+static void build_timeline(Widget *parent) {
+  timeline.work = g_ptr_array_new_with_free_func(free_work);
+  timeline.list = box(GTK_ORIENTATION_VERTICAL, 24);
+  style(timeline.list, "timeline");
+  g_signal_connect(timeline.list, "draw", G_CALLBACK(draw_fold), NULL);
+  timeline.scroll = scroller("Activity");
+  gtk_container_add(GTK_CONTAINER(timeline.scroll), timeline.list);
+  GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(timeline.scroll));
+  g_signal_connect(a, "changed", G_CALLBACK(timeline_bounds), NULL);
+  g_signal_connect(a, "value-changed", G_CALLBACK(timeline_moved), NULL);
+  add(parent, timeline.scroll, 1);
+}
+static Widget *timeline_view(void) {
+  return timeline.scroll;
 }
 static void open_view(Widget *opener, guint owner, const char *path) {
   viewer.kind = path ? PREVIEW : ACTIVITY;
@@ -1162,12 +1461,18 @@ static void open_view(Widget *opener, guint owner, const char *path) {
     gtk_label_set_text(GTK_LABEL(viewer.title), name);
   } else {
     gtk_label_set_text(GTK_LABEL(viewer.title), "Activity");
+    clear_timeline();
+    timeline.follows = TRUE;
+    view_only(timeline.scroll);
+    if (!timeline.clock)
+      timeline.clock = g_timeout_add_seconds(REFRESH_AGES_S, refresh_ages, NULL);
   }
   accessible_name(viewer.text, gtk_label_get_text(GTK_LABEL(viewer.title)));
   leave_sidebar();
   update_layout();
   redraw();
-  gtk_widget_grab_focus(gtk_widget_get_mapped(viewer.text) ? viewer.text : viewer.close);
+  Widget *content = viewer.kind == ACTIVITY ? timeline.scroll : viewer.text;
+  gtk_widget_grab_focus(gtk_widget_get_mapped(content) && gtk_widget_get_can_focus(content) ? content : viewer.close);
 }
 static void open_activity(Widget *w, Panel *p) {
   open_view(w, p->index, NULL);
@@ -1274,14 +1579,6 @@ static gboolean composer_key(Widget *w, GdkEventKey *key, Panel *p) {
   if (!p->busy)
     send_message(p);
   return TRUE;
-}
-static Widget *wrapped(const char *text, const char *css, int width) {
-  Widget *w = label(text, css);
-  gtk_label_set_line_wrap(GTK_LABEL(w), TRUE);
-  gtk_label_set_line_wrap_mode(GTK_LABEL(w), PANGO_WRAP_WORD_CHAR);
-  gtk_label_set_max_width_chars(GTK_LABEL(w), width);
-  gtk_label_set_xalign(GTK_LABEL(w), 0);
-  return w;
 }
 /* Sheets are cards inside the window. Only the newest one shows. */
 static Widget *shade;
@@ -2307,7 +2604,6 @@ static void reveal(Panel *p, Widget *w, gboolean on, double rise) {
     enter_from(w, (Pose){0, rise, 0}, ENTER_MS);
 }
 static void build_viewer(void) {
-  viewer.output = g_string_new(NULL);
   viewer.box = box(GTK_ORIENTATION_VERTICAL, 0);
   style(viewer.box, "pane");
   Widget *bar = header(viewer.box, 3);
@@ -2342,6 +2638,7 @@ static void build_viewer(void) {
   add(body, viewer.scroll, 1);
   add(body, pictures, 1);
   add(body, viewer.note, 0);
+  build_timeline(body);
   g_object_bind_property(viewer.text, "visible", viewer.scroll, "visible", G_BINDING_SYNC_CREATE);
   g_object_bind_property(viewer.image, "visible", pictures, "visible", G_BINDING_SYNC_CREATE);
   add(viewer.box, body, 1);
@@ -2483,7 +2780,8 @@ void window_begin(const char *user, size_t n, uint64_t reserved) {
   bot_count = 0;
   memory_count = 0;
   g_ptr_array_set_size(schedules, 0);
-  g_string_truncate(viewer.output, 0);
+  timeline.filled = 0;
+  timeline.now = NULL;
   GHashTableIter it;
   gpointer value;
   g_hash_table_iter_init(&it, conversations);
@@ -2874,24 +3172,70 @@ void window_files(const char *paths, size_t n, uint64_t count) {
   accessible_name(w, names->str);
   place(p, w, FALSE, 0);
 }
-void window_command(const char *line, size_t n, const char *output, size_t on, const char *work_state,
-                    size_t sn, const char *code, size_t cn) {
+void window_work(uint64_t id, const char *title, size_t n, uint64_t at, bool busy) {
   current->worked = TRUE;
-  if (viewer.kind != ACTIVITY || viewer.owner != current->index)
+  timeline.now = NULL;
+  if (!shows_activity())
     return;
-  GString *out = viewer.output;
-  if (out->len)
-    g_string_append_c(out, '\n');
-  g_string_append(out, "$ ");
-  add_plain(out, line, n);
-  g_string_append_c(out, '\n');
-  add_plain(out, output, on);
-  if (out->str[out->len - 1] != '\n')
-    g_string_append_c(out, '\n');
-  if (cn && !same("0", code, cn))
-    g_string_append_printf(out, "Exit code %.*s\n", (int)cn, code);
-  else if (same("declined", work_state, sn) || same("interrupted", work_state, sn))
-    g_string_append_printf(out, "%s\n", *work_state == 'd' ? "Declined" : "Interrupted");
+  Work *work = NULL;
+  while (timeline.filled < timeline.work->len &&
+         (work = g_ptr_array_index(timeline.work, timeline.filled))->id != id)
+    g_ptr_array_remove_index(timeline.work, timeline.filled);
+  if (timeline.filled == timeline.work->len)
+    g_ptr_array_add(timeline.work, work = new_work(id));
+  timeline.filled++;
+  timeline.now = work;
+  work->filled = 0;
+  work->at = at;
+  work->busy = busy;
+  set(work->title, title, n);
+  g_autofree char *when = busy ? g_strdup("working") : age(at);
+  g_autofree char *spoken = g_strdup_printf("%.*s, %s", (int)n, title, when);
+  accessible_name(work->button, spoken);
+}
+void window_step(const char *id, size_t in, uint64_t icon, const char *line, size_t ln, const char *object,
+                 size_t on, const char *detail, size_t dn, const char *result, size_t rn, uint64_t at) {
+  static const char *const icons[] = {"terminal", "file", "search", "edit", "web", "tool", "note", "decision",
+                                      "done", "problem"};
+  enum { NOTE = 6, ENDED_WELL = 8, ENDED_BADLY = 9 };
+  Work *work = timeline.now;
+  if (!work)
+    return;
+  Step *step = NULL;
+  while (work->filled < work->rows->len && !same((step = g_ptr_array_index(work->rows, work->filled))->id, id, in))
+    g_ptr_array_remove_index(work->rows, work->filled);
+  if (work->filled == work->rows->len)
+    g_ptr_array_add(work->rows, step = new_step(work, id, in));
+  work->filled++;
+  step->at = at;
+  g_autofree char *name = g_strdup_printf("bloody-%s-symbolic", icons[MIN(icon, G_N_ELEMENTS(icons) - 1)]);
+  gtk_image_set_from_icon_name(GTK_IMAGE(step->icon), name, GTK_ICON_SIZE_BUTTON);
+  g_autoptr(GString) shown = g_string_new(NULL), under = g_string_new(NULL);
+  add_plain(shown, line, ln);
+  if (ln && on)
+    g_string_append_c(shown, ' ');
+  gsize typed_from = shown->len;
+  add_plain(shown, object, on);
+  g_strdelimit(shown->str, "\n\t", ' ');
+  add_plain(under, detail, dn);
+  set(step->label, shown->str, shown->len);
+  g_autoptr(PangoAttrList) look = pango_attr_list_new();
+  PangoAttribute *typed = pango_attr_family_new("Geist Mono");
+  typed->start_index = typed_from;
+  pango_attr_list_insert(look, typed);
+  gtk_label_set_attributes(GTK_LABEL(step->label), look);
+  set_class(step->button, "last", icon >= ENDED_WELL);
+  set_class(step->button, "bad", icon == ENDED_BADLY || same("Failed", result, rn) || (rn > 9 && !memcmp(result, "Exit code", 9)));
+  set(step->detail, under->str, under->len);
+  set_class(step->detail, "command", icon != NOTE);
+  set(step->result, result, rn);
+  gtk_widget_set_visible(step->result, rn > 0);
+  gtk_widget_set_sensitive(step->button, dn > 0);
+  if (!dn)
+    gtk_widget_hide(step->detail);
+  g_autofree char *when = age(at);
+  g_autofree char *spoken = g_strdup_printf("%s%s%.*s, %s", shown->str, rn ? ", " : "", (int)rn, result, when);
+  accessible_name(step->button, spoken);
 }
 static Widget *new_schedule_card(void) {
   Widget *face = gtk_image_new(), *w = card_with_face(face);
@@ -2964,16 +3308,13 @@ void window_note(uint64_t bot, const char *s, size_t n) {
   gtk_widget_set_margin_start(w, bot ? 40 : 0);
   place(p, w, FALSE, bot);
 }
-void window_activity(const char *activity, size_t n, const char *status,
-                     size_t sn, const char *work_state, size_t wn,
+void window_activity(const char *status, size_t sn, const char *work_state, size_t wn,
                      const char *token, size_t tn, const char *action,
                      size_t an, bool can_answer, bool fresh, bool can_recover, bool retry) {
   Panel *p = current;
   while (p->bubbles->len > p->rendered)
     gtk_widget_destroy(g_ptr_array_remove_index(p->bubbles, p->bubbles->len - 1));
-  gtk_widget_set_visible(p->activity, n || p->worked);
-  if (n && viewer.kind == ACTIVITY && viewer.owner == p->index)
-    g_string_append_printf(viewer.output, "%s%.*s\n", p->worked ? "\n" : "", (int)n, activity);
+  gtk_widget_set_visible(p->activity, p->worked);
   /* The approval block and a finished reply already say what happened. */
   g_autofree char *text = NULL;
   if (tn || (!sn && same("completed", work_state, wn))) {
@@ -3020,7 +3361,7 @@ void window_end(bool second_visible, bool can_reconnect, bool would_stop) {
   if (viewer.kind == PREVIEW)
     load_preview();
   else if (viewer.kind == ACTIVITY)
-    view_commands();
+    finish_timeline();
   update_layout();
 }
 /* Sheets belong to the conversation they were opened from, so they go first. */

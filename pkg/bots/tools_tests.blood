@@ -1,21 +1,77 @@
 namespace bots
 
-test "commands keep the end of their output and the latest ten" {
+priv fn working(title: str) -> Thread {
     let t = Thread { name: "Bloody", instructions: "Chief" }
-    record_command(mut t,Command { id: "a", line: "make" })
+    open_work(mut t,title)
+    t
+}
+
+test "a step is updated in place and keeps the end of its output" {
+    let t = working("Build it\nplease")
+    assert t.work[0].title == "Build it"
+    record_step(mut t,Step { id: "a", line: "make", at: 7 })
     add_output(mut t,"a","one\n")
     add_output(mut t,"b","elsewhere")
-    assert t.commands.len() == 1 && t.commands[0].output == "one\n"
+    assert t.work[0].steps.len() == 1 && t.work[0].steps[0].output == "one\n"
     for i in 0..2000 { add_output(mut t,"a","line é $i\n") }
-    assert t.commands[0].output.len() <= 4096 && t.commands[0].output.starts_with("line é ") && t.commands[0].output.ends_with("1999\n")
-    record_command(mut t,Command { id: "a", line: "make", state: "failed", exit: "2" })
-    assert t.commands[0].output.ends_with("1999\n") && t.commands[0].exit == "2"
+    assert t.work[0].steps[0].output.len() <= 4096 && t.work[0].steps[0].output.starts_with("line é ") && t.work[0].steps[0].output.ends_with("1999\n")
+    record_step(mut t,Step { id: "a", line: "make", state: "failed", exit: "2" })
+    let done = t.work[0].steps[0]
+    assert done.output.ends_with("1999\n") && done.shortened && done.exit == "2" && done.at == 7
     add_output(mut t,"a","late")
-    assert !t.commands[0].output.ends_with("late")
-    for i in 0..12 { record_command(mut t,Command { id: "n$i", line: "x" }) }
-    assert t.commands.len() == 10 && t.commands[0].id == "n2"
+    assert !t.work[0].steps[0].output.ends_with("late")
+    record_step(mut t,Step { id: "b", line: "x" })
     interrupt(mut t,"Stopped")
-    assert t.commands[9].state == "interrupted"
+    assert t.work[0].steps[0].state == "failed" && t.work[0].steps[1].state == "interrupted"
+}
+
+test "the same step ID in later work is another step" {
+    let t = working("first")
+    record_step(mut t,Step { id: "a", line: "one", state: "completed" })
+    close_work(mut t,"completed","")
+    open_work(mut t,"second")
+    record_step(mut t,Step { id: "a", line: "two" })
+    assert t.work[0].steps[0].line == "one" && t.work[1].steps[0].line == "two" && t.work[1].id == 2
+}
+
+test "old work goes first and the running work keeps its latest steps" {
+    let t = working("old")
+    for i in 0..60 { record_step(mut t,Step { id: "o$i", line: "x" }) }
+    open_work(mut t,"new")
+    for i in 0..40 { record_step(mut t,Step { id: "n$i", line: "x" }) }
+    assert t.work.len() == 2
+    for i in 40..130 { record_step(mut t,Step { id: "n$i", line: "x" }) }
+    assert t.work.len() == 1 && t.work[0].title == "new" && t.work[0].steps.len() == 100 && t.work[0].steps[0].id == "n30"
+    for i in 0..30 { open_work(mut t,"w$i") }
+    assert t.work.len() == 20 && t.work[19].title == "w29"
+}
+
+test "old output is dropped before any step is" {
+    let t = working("noisy")
+    let long = "x".repeat(4096)
+    for i in 0..20 { record_step(mut t,Step { id: "s$i", line: "x", output: long.clone(), state: "completed" }) }
+    let steps = t.work[0].steps
+    assert steps.len() == 20 && steps[3].output.is_empty() && steps[3].shortened && steps[4].output.len() == 4096
+}
+
+test "steps are dated once and an older workspace keeps its commands" {
+    let w = fresh()
+    let t = Thread { name: "Bloody", instructions: "Chief" }
+    t.commands.push(Step { id: "a", line: "make", state: "completed" })
+    t.decisions.push(ApprovalRecord { tool: "Bash", outcome: "approved" })
+    adopt_history(mut t)
+    adopt_history(mut t)
+    assert t.commands.is_empty() && t.work.len() == 1 && t.work[0].steps.len() == 2
+    w.threads = [move t]
+    date_work(mut w,50)
+    assert w.threads[0].work[0].steps[0].at == 0
+    open_work(mut w.threads[0],"now")
+    record_step(mut w.threads[0],Step { id: "b", line: "x" })
+    date_work(mut w,60)
+    close_work(mut w.threads[0],"completed","")
+    date_work(mut w,70)
+    let latest = w.threads[0].work[1]
+    assert latest.at == 60 && latest.steps[0].at == 60 && latest.ended == 70
 }
 
 test "a changed file is listed once and not after it is gone" {

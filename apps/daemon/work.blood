@@ -63,7 +63,9 @@ priv fn depends(w: bots.Workspace, i: u64, bot: u64) -> bool {
 
 priv fn clear_approval(mut t: bots.Thread, mut run: Run, outcome: str) {
     if !run.approval_kind.is_empty() {
-        t.decisions.push(bots.ApprovalRecord { tool: run.approval_kind.clone(), outcome: outcome.clone() })
+        let shown = t.action.clone()
+        let line = shown.find("\n") ?? shown.len()
+        bots.decide(mut t,run.approval_kind,outcome,if line < shown.len() { shown[line + 1..shown.len()].clone() } else { "" })
     }
     run.approval_id = ""
     run.approval_kind = ""
@@ -110,11 +112,12 @@ priv fn finish(mut t: bots.Thread, mut run: Run, state: str, reason: str) {
     bots.interrupt(mut t,reason)
     t.state = state.clone()
     t.draft = ""
+    let outcome = if stopped { "stopped" } else { state.clone() }
     if state != "completed" && !continues(t,run) {
-        let outcome = if stopped { "stopped" } else { state.clone() }
         let why = if !stopped { reason.clone() } else if run.acted { check_first } else { "" }
         bots.leave_ending(mut t,run.cause,outcome,why,partial)
     }
+    bots.close_work(mut t,outcome,if state == "completed" { "" } else { t.status.clone() })
     run = Run {}
 }
 
@@ -158,6 +161,7 @@ priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, cause: bots.C
     w.threads[i].state = "running"
     w.threads[i].activity = ""
     w.threads[i].draft = ""
+    bots.open_work(mut w.threads[i],bots.work_title(w.threads[i],cause))
     w.threads[i].status = "Preparing ${bots.provider_name(w.threads[i].provider)}…"
     if w.threads[i].provider == .Claude {
         begin_claude(mut w,mut runtime,i)
@@ -259,6 +263,7 @@ priv fn start_problem(w: bots.Workspace, i: u64, title: str, request: str) -> st
 priv fn tool_call(mut w: bots.Workspace, mut runtime: Runtime, i: u64, name: str, args: std.json.Cursor, token: str) -> str {
     if !runtime.runs[i].seen_requests.insert(token.clone()) { return "" }
     let title = val(args,"title").trim()
+    if w.threads[i].provider == .Codex { bots.record_step(mut w.threads[i],bots.Step { id: "call $token", kind: .Tool, line: name.clone(), state: "completed" }) }
     if name == "list_bots" { return tool_result(mut runtime,w.threads[i],i,token,true,list_bots(w,i)) }
     if name == "start_thread" && w.threads[i].parent == 0 {
         let task = val(args,"task").trim()

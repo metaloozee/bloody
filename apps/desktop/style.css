@@ -81,6 +81,17 @@ label { border-radius: 8px; }
 .composer scrollbar slider { min-height: 0; }
 .placeholder { color: @muted; }
 .viewer { padding: 0 8px 8px; }
+.timeline { padding: 8px 8px 16px 0; }
+.steps { margin-left: 16px; padding: 4px 0 0 4px; border-left: 1px solid mix(@surface, @ink, 0.12); }
+button.step { padding: 0 8px; color: @muted; }
+button.step.group, button.step.last, button.step .result { color: @ink; }
+button.step.group .label { font-weight: 600; }
+.caret { color: @muted; }
+button.step.bad image { color: @accent; }
+.caret { transition: -gtk-icon-transform 160ms cubic-bezier(0.23, 1, 0.32, 1); }
+.keys .caret { transition: none; }
+.closed .caret { -gtk-icon-transform: rotate(-90deg); }
+.detail { margin: 4px 8px 8px 32px; padding: 8px 12px; background-color: @surface; }
 .viewer textview, .command { font-family: "Geist Mono", monospace; }
 
 .limit { padding: 4px 0; }

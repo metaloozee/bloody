@@ -128,7 +128,7 @@ priv fn approval(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.jso
     let proposal = proposed(p,method,token,item)
     if !w.connected || w.threads[i].stopping || held(w,i) || !w.threads[i].approval.is_empty() || proposal.action.is_empty() || proposal.action.len() > 16384 {
         let tool = if proposal.tool.is_empty() { method.clone() } else { proposal.tool.clone() }
-        w.threads[i].decisions.push(bots.ApprovalRecord { tool: move tool, outcome: "unavailable" })
+        bots.decide(mut w.threads[i],tool,"unavailable",proposal.action)
         if w.threads[i].approval.is_empty() && !w.threads[i].stopping {
             w.threads[i].activity = "Codex requested an action Bloody couldn’t present for approval."
         }
@@ -200,6 +200,34 @@ priv fn changed_files(mut run: Run, item: std.json.Cursor) fails { std.json.Bad 
     }
 }
 
+priv fn plain_step(item: std.json.Cursor, command: str) -> bots.Step {
+    let actions = item.field("commandActions") ?? std.json.Cursor.new("[]")
+    let only = actions.index(0) ?? std.json.Cursor.new("{}")
+    let kind = val(only,"type")
+    let more = raw(actions.index(1) ?? std.json.Cursor.new("null")) != "null"
+    let path = val(only,"path")
+    if path.is_empty() { path = val(only,"name") }
+    if !more && kind == "read" && !path.is_empty() { return bots.Step { id: "", kind: .Read, line: path, ran: command.clone() } }
+    if !more && kind == "search" && !val(only,"query").is_empty() { return bots.Step { id: "", kind: .Search, line: val(only,"query"), ran: command.clone() } }
+    bots.Step { id: "", line: command.clone() }
+}
+
+priv fn item_state(item: std.json.Cursor, started: bool) -> str {
+    let state = val(item,"status")
+    if !state.is_empty() { state } else if started { "inProgress" } else { "completed" }
+}
+
+priv fn changed_paths(item: std.json.Cursor) -> str {
+    let changes = item.field("changes") ?? { return "" }
+    let paths: Vec<str> = []
+    while (changes.next_elem() ?? .None) is .Some(change) {
+        let kind = change.field("kind") ?? std.json.Cursor.new("{}")
+        let target = val(kind,"move_path")
+        bots.note_file(mut paths,if target.is_empty() { val(change,"path") } else { target },false)
+    }
+    bots.joined(paths,"\n")
+}
+
 priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, started: bool) {
     let kind = val(item,"type")
     let id = val(item,"id")
@@ -212,6 +240,7 @@ priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, starte
             if !commentary { t.draft = "" }
         } else if commentary {
             t.activity = val(item,"text")
+            bots.note(mut t,t.activity.clone())
             t.commentary = false
         } else {
             let text = val(item,"text")
@@ -229,8 +258,12 @@ priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, starte
             let code = item.field("exitCode") ?? std.json.Cursor.new("null")
             let exit = raw(code)
             if exit == "null" { exit = "" }
-            let state = val(item,"status")
-            bots.record_command(mut t,bots.Command { id: id, line: command, output: val(item,"aggregatedOutput"), state: move state, exit: move exit })
+            let step = plain_step(item,command)
+            step.id = id
+            step.output = val(item,"aggregatedOutput")
+            step.state = item_state(item,started)
+            step.exit = move exit
+            bots.record_step(mut t,step)
         }
     } else if kind == "fileChange" {
         if started && !id.is_empty() {
@@ -239,9 +272,14 @@ priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, starte
             if data != "[]" && !data.is_empty() && data.len() <= 16384 { run.proposals.insert(id.clone(),data.clone()) }
         }
         t.activity = "File changes · ${val(item,"status")}"
+        let paths = changed_paths(item)
+        if !id.is_empty() && !paths.is_empty() { bots.record_step(mut t,bots.Step { id: id.clone(), kind: .Edit, line: paths, state: item_state(item,started) }) }
         if !started && val(item,"status") == "completed" { changed_files(mut run,item) ?? {} }
     } else if kind == "mcpToolCall" {
         t.activity = "${val(item,"server")} / ${val(item,"tool")} · ${val(item,"status")}"
+        bots.record_step(mut t,bots.Step { id: id, kind: .Tool, line: "${val(item,"server")} / ${val(item,"tool")}", state: item_state(item,started) })
+    } else if kind == "webSearch" && !val(item,"query").is_empty() {
+        bots.record_step(mut t,bots.Step { id: id, kind: .Web, line: val(item,"query"), state: item_state(item,started) })
     }
 }
 

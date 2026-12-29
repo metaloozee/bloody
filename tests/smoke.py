@@ -315,6 +315,11 @@ def provider(root):
                 if message == "build slowly":
                     continue
                 item("commandExecution", "failed", True, **dict(command, aggregatedOutput="compiling\nno rule\n", exitCode=2))
+                item_event("completed", session, turn_id,
+                           item=dict(type="commandExecution", id=f"read-{turn_id}", status="completed",
+                                     command="/bin/bash -lc 'cat notes.md'", cwd=os.getcwd(), aggregatedOutput="notes",
+                                     exitCode=0, commandActions=[{"type": "read", "command": "cat notes.md",
+                                                                 "name": "notes.md", "path": "/work/notes.md"}]))
                 changes = [{"path": path, "kind": kind, "diff": ""} for path, kind in (
                     ("/work/notes.md", {"type": "add"}), ("/work/old.txt", {"type": "delete"}),
                     ("/work/a.txt", {"type": "update", "move_path": "/work/b.txt"}),
@@ -1158,8 +1163,15 @@ def tool_views(root, env):
         done = reply(client, "build it")
         assert [m["files"] for m in done["history"][-2:]] == [["/work/b.txt", "/work/notes.md"], []]
         assert done["history"][-1]["text"] == "Reply to build it", "The files came after the reply"
-        ran, = done["commands"]
-        assert (ran["output"], ran["state"], ran["exit"]) == ("compiling\nno rule\n", "failed", "2")
+        steps = lambda t, at=-1: [(x["kind"], x["line"], x["state"]) for x in t["work"][at]["steps"]]
+        make = ("Command", "/bin/bash -lc 'make'", "failed")
+        assert steps(done) == [("Note", "Checking elsewhere", "completed"), make,
+                               ("Read", "/work/notes.md", "completed"),
+                               ("Edit", "/work/old.txt\n/work/b.txt\n/work/notes.md", "completed")]
+        work = done["work"][-1]
+        assert (work["title"], work["outcome"]) == ("build it", "completed") and work["ended"] >= work["at"] > 0
+        ran = work["steps"][1]
+        assert (ran["output"], ran["exit"]) == ("compiling\nno rule\n", "2") and ran["at"] >= work["at"]
         cards = lambda t: sum(bool(m["files"]) for m in t["history"])
         assert cards(reply(client, "build declined")) == 1, "A declined change was shown"
         client.command("send", "build broken")
@@ -1167,12 +1179,13 @@ def tool_views(root, env):
         assert cards(broken) == 2, "Files changed before a failure are missing"
         # Output is live, and stopping doesn't leave a command running.
         client.command("send", "build slowly")
-        client.thread(0, "live output", lambda t: t["busy"] and t["commands"][-1]["output"] == "compiling\n")
+        client.thread(0, "live output", lambda t: t["busy"] and [s["output"] for s in t["work"][-1]["steps"][-1:]] == ["compiling\n"])
         client.command("stop")
         stopped = client.thread(0, "a stopped command", lambda t: not t["busy"])
-        assert stopped["commands"][-1]["state"] == "interrupted" and len(stopped["commands"]) == 4
+        assert steps(stopped)[-1] == (make[0], make[1], "interrupted")
+        assert [x["outcome"] for x in stopped["work"][-4:]] == ["completed", "completed", "failed", "stopped"]
     with Service(root, env) as service, service.connect() as client:
-        assert len(connected(client)["threads"][0]["commands"]) == 4
+        assert connected(client)["threads"][0]["work"] == stopped["work"], "The timeline changed in a restart"
 
 
 def usage(root, env):
@@ -1242,9 +1255,13 @@ def claude_turns(root, env):
             assert "Notes" in answered(client, 0, "notes.md", "accept")
             answered(client, 0, "missing.md", "accept")
             built = client.thread(0, "build", lambda t: not t["busy"])
-            shown = [(c["line"], c["output"], c["state"], c["exit"]) for c in built["commands"]]
-            assert shown[0] == ("make", "compiling\nno rule", "failed", "2")
-            assert shown[1][0] == "make all" and shown[1][2] == "declined"
+            steps = [s for s in built["work"][-1]["steps"] if s["kind"] != "Decision"]
+            shown = [(s["kind"], s["line"], s["output"], s["state"], s["exit"]) for s in steps]
+            assert shown == [("Note", "Building now", "", "completed", ""),
+                             ("Command", "make", "compiling\nno rule", "failed", "2"),
+                             ("Command", "make all", "", "declined", ""),
+                             ("Edit", str(root / "notes.md"), "", "completed", ""),
+                             ("Edit", str(root / "missing.md"), "Not found", "failed", "")]
             assert [m["files"] for m in built["history"] if m.get("files")] == [[str(root / "notes.md")]]
             assert built["history"][-1]["text"] == "Reply to build"
 
@@ -1632,7 +1649,7 @@ def ended_work(root, env):
                            ("build slowly", "Stopped. Check the last action before trying again.")):
             client.command("send", text)
             client.thread(0, "work to stop", lambda t: t["busy"] and t["draft"] == "Draft"
-                          and (text == "hold normal" or t["commands"]))
+                          and (text == "hold normal" or [s["kind"] for s in t["work"][-1]["steps"][-1:]] == ["Command"]))
             client.command("stop")
             stopped = client.thread(0, "stopped work", lambda t: not t["busy"] and t["state"] == "interrupted")
             assert endings(stopped)[-1] == ("stopped", line)
