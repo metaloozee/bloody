@@ -353,6 +353,7 @@ struct State {
     touched: bool = true
     aged: bool = true
     tip_due: u64 = 0
+    tip_left: u64 = 0
     unkept: bool = false
     moving_imps: bool = false
     pressed: ui.Id = ui.Id.none()

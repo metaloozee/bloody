@@ -1,6 +1,7 @@
 namespace desktop
 
 const TIP_WAIT: u64 = 500
+const TIP_LINGERS: u64 = 300
 const TALLEST_PICTURE: f32 = 4096.0
 
 struct Seen {
@@ -282,6 +283,8 @@ fn State.tip_for(s: State, id: ui.Id) -> str {
     ""
 }
 
+fn State.tip_wait(s: State) -> u64 { if s.tip_left > 0 && s.now - s.tip_left < TIP_LINGERS * MS { 0 } else { TIP_WAIT * MS } }
+
 fn State.absorb(mut s: State, seen: Seen) -> bool {
     let changed = false
     let shown = !s.talks[0].items.is_empty() || !s.w.threads.is_empty()
@@ -313,10 +316,14 @@ fn State.absorb(mut s: State, seen: Seen) -> bool {
         s.hovered = seen.hovered
         s.hovered_at = s.now
         if s.pointed.is_none() || !seen.pressed.is_none() {
-            if !s.tip.is_empty() { changed = true }
+            if !s.tip.is_empty() {
+                changed = true
+                s.tip_left = s.now
+            }
             s.tip = ""
         }
-        s.tip_due = if seen.pressed.is_none() && !s.tip_for(s.hovered).is_empty() { s.now + TIP_WAIT * MS } else { 0 }
+        if !seen.pressed.is_none() { s.tip_left = 0 }
+        s.tip_due = if seen.pressed.is_none() && !s.tip_for(s.hovered).is_empty() { s.now + s.tip_wait() } else { 0 }
     }
     if s.tip_due > 0 && s.now >= s.tip_due {
         s.tip_due = 0
@@ -483,4 +490,14 @@ test "the way back to the latest message shows only from far up, and goes once t
     assert s.tracks[area.slot()].is_far_up()
     s.scroll(area, 1500.0, true)
     assert !s.tracks[area.slot()].is_far_up() && s.tracks[area.slot()].follows
+}
+
+test "the next tooltip shows at once after another, and waits again after a pause" {
+    let s = State { now: 1000 * MS }
+    assert s.tip_wait() == TIP_WAIT * MS
+    s.tip_left = s.now
+    s.now += 100 * MS
+    assert s.tip_wait() == 0
+    s.now += TIP_LINGERS * MS
+    assert s.tip_wait() == TIP_WAIT * MS
 }
