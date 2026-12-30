@@ -26,6 +26,14 @@ Then open **Bloody** from the application menu. Opening it again brings the open
 
 Use the pinned Blood toolchain alongside Codex CLI or Claude Code, Clang 19 or newer, Make and the development packages for GLib, SQLite, json-c and Blood’s UI toolkit. On Ubuntu, besides Clang, the packages are `make pkg-config curl unzip libglib2.0-dev libsqlite3-dev libjson-c-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev`. The first build downloads a pinned [wgpu-native](https://github.com/gfx-rs/wgpu-native) for x86-64 or ARM64 into `build/` and checks it. Use SQLite 3.38 or newer with JSON support. To open the desktop you need a Linux display or WSLg and a Vulkan driver, such as `mesa-vulkan-drivers`. [Blood toolchain](https://github.com/anomalyco/blood#readme)
 
+On WSL, Ubuntu’s Mesa can’t reach the GPU, so the processor draws the window, slowly and without animations. Mesa’s `dzn` driver fixes that. The third-party [kisak-mesa](https://launchpad.net/~kisak/+archive/ubuntu/kisak-mesa) PPA has it, and replaces Mesa for the whole system:
+
+```sh
+sudo add-apt-repository ppa:kisak/kisak-mesa && sudo apt upgrade
+```
+
+`dzn` isn’t a certified Vulkan driver, and with it the window takes 2–3 seconds to open.
+
 - `make check` builds both programs, runs the tests, then checks and lints the workspace. The tests in `tests/` run the built daemon with stand-ins for Codex CLI and Claude Code, each in a temporary directory. After `make build/bloodyd build/stand-in build/notifications`, `blood test tests -k TEXT` runs only the ones whose name has that text.
 - After `make build build/stand-in`, run `blood run e2e.live.main -- codex --run` to verify two streamed replies and session resumption across a service restart. This sends two synthetic prompts from a temporary workspace using your signed-in ChatGPT subscription.
 - `blood run e2e.live.main -- codex --run --threads` checks side threads the same way. The model starts two threads, one is interrupted by a service restart, and the bot has to report on both by itself. It takes about six model turns and prints the bot’s conclusions and your remaining usage.
