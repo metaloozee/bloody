@@ -455,11 +455,16 @@ fn State.touch(mut s: State, id: ui.Id, face: u64, size: u64, touch: Touch) {
 
 const GAZE: f32 = 160.0
 
-fn State.watch(mut s: State, x: f32, y: f32, over: Option<ui.Rect>) {
+fn holds(area: Option<ui.Rect>, x: f32, y: f32) -> bool {
+    let .Some(r) = area else { return false }
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+fn State.watch(mut s: State, x: f32, y: f32, over: Option<ui.Rect>, header: Option<ui.Rect>) {
     let id = banner_face()
     let at = s.live_at(id)
     let known = at < s.live.len()
-    let seen = s.desktop_moves && x >= 0.0 && y >= 0.0 && s.selected < s.w.threads.len()
+    let seen = s.desktop_moves && holds(header, x, y) && s.selected < s.w.threads.len()
     let shown: Option<ui.Rect> = if seen { over } else { .None }
     let .Some(rect) = shown else {
         if known && s.live[at].watching {
@@ -709,16 +714,19 @@ fn Scheme.slot(scheme: Scheme) -> u64 {
     }
 }
 
-test "the portrait in the header looks toward the pointer anywhere in the window and back when it leaves" {
+test "the portrait in the header looks toward the pointer in the header and rests while it is elsewhere" {
     let s = State { desktop_moves: true, now: 1000 * MS }
     s.w.threads.push(bots.Thread { name: "Bloody", instructions: "" })
     let rect: Option<ui.Rect> = .Some(ui.Rect { x: 500.0, y: 8.0, w: 64.0, h: 64.0 })
-    s.watch(20.0, 700.0, rect)
+    let header: Option<ui.Rect> = .Some(ui.Rect { x: 96.0, y: 0.0, w: 984.0, h: 88.0 })
+    s.watch(500.0, 400.0, rect, header)
+    assert s.live.is_empty()
+    s.watch(120.0, 80.0, rect, header)
     assert s.live.len() == 1 && s.live[0].portrait.moving
     let left = s.live[0].portrait.target[imp.YAW]
     assert left < 0.0 && s.live[0].portrait.target[imp.PITCH] < 0.0
-    s.watch(1100.0, 700.0, rect)
+    s.watch(1000.0, 80.0, rect, header)
     assert s.live[0].portrait.target[imp.YAW] > 0.0
-    s.watch(-1.0, -1.0, rect)
+    s.watch(500.0, 400.0, rect, header)
     assert !s.live[0].watching && s.live[0].portrait.target == imp.RESTING
 }

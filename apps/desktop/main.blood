@@ -226,7 +226,7 @@ fn run() -> u8 needs { ui.WindowHost, Host, std.sys.Env, std.sys.Fs, std.sys.Net
                 r.restore_slot(ix, move slot)
             }
         }
-        s.watch(seen.x, seen.y, seen.banner)
+        s.watch(seen.x, seen.y, seen.banner, seen.header)
         let errands = std.mem.take(mut s.errands)
         r.with_window(ui.app.MAIN, { mut window =>
             if shown_scale != s.scale {

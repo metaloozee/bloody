@@ -15,6 +15,7 @@ struct Seen {
     x: f32 = -1.0
     y: f32 = -1.0
     banner: Option<ui.Rect> = .None
+    header: Option<ui.Rect> = .None
 }
 
 fn seen_in(scene: ui.Scene<Msg>) -> Seen {
@@ -23,6 +24,7 @@ fn seen_in(scene: ui.Scene<Msg>) -> Seen {
     seen.x = scene.eph.pointer_x
     seen.y = scene.eph.pointer_y
     seen.banner = scene.rect_of(banner_face())
+    seen.header = scene.rect_of(Pane.Main.header())
     for area in EVERY_AREA {
         seen.area.push(scene.rect_of(area.id()))
         seen.all.push(scene.rect_of(area.id().child("view").child("all")))
