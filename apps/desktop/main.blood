@@ -46,7 +46,7 @@ fn State.follow_desktop(mut s: State) needs { std.sys.Fs } {
         match heard.byte(i) {
             'd' => s.desktop_dark = true
             'l' => s.desktop_dark = false
-            'm' => s.desktop_moves = true
+            'm' => s.desktop_moves = !s.software_drawing
             's' => s.desktop_moves = false
             _ => {}
         }
@@ -190,6 +190,8 @@ fn run() -> u8 needs { ui.WindowHost, Host, std.sys.Env, std.sys.Fs, std.sys.Net
         if !s.joined {
             s.joined = true
             s.framed = Host.join_window()
+            s.software_drawing = Host.draws_in_software()
+            if s.software_drawing { s.desktop_moves = false }
             changed = true
         }
         if r.window(ui.app.MAIN) is .Some(info) {

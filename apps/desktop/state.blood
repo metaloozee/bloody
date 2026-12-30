@@ -292,6 +292,7 @@ struct State {
     scheme: Scheme = .System
     desktop_dark: bool = false
     desktop_moves: bool = true
+    software_drawing: bool = false
     colors: Palette = palette(false)
     icons: Icons = Icons {}
     faces: Map<u64, ui.ImageId> = Map.new<u64, ui.ImageId>()

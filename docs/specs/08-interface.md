@@ -118,7 +118,7 @@ Motion shows where something came from or went. It never delays input: a control
 
 - **Curve.** Movement uses `cubic-bezier(0.23, 1, 0.32, 1)`, and the edge of a pane `cubic-bezier(0.32, 0.72, 0, 1)`. Hover uses `ease`.
 - **None.** Switching bots, sheets, panes and menus opened or closed from the keyboard, resizing, minimizing and maximizing the window, changing words and counts, a chart’s tooltip and the line that follows the pointer, suggestions that go away, the rows inside a sheet and the steps in Activity when it opens.
-- **Reduced motion.** With the desktop’s animations off, every change is immediate.
+- **Reduced motion.** With the desktop’s animations off, or when the processor draws the window because no graphics driver can, every change is immediate.
 
 ## Keyboard
 

@@ -9,6 +9,7 @@ extern service Host {
     fn follow_desktop() -> i32 = "bloody_follow_desktop"
     fn meet_desktop(maximized: bool) = "bloody_meet_desktop"
     fn join_window() -> bool = "bloody_join_window"
+    fn draws_in_software() -> bool = "bloody_draws_in_software"
     fn point(look: u64, scale: f32) -> bool = "bloody_point"
     fn window_maximized(width: f32, height: f32) -> bool = "bloody_window_maximized"
     fn open(address: [u8]) -> bool = "bloody_open"

@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <webgpu/wgpu.h>
 #include <wayland-cursor.h>
 
 typedef struct {
@@ -273,6 +274,35 @@ int bloody_follow_desktop(void) {
   g_thread_unref(g_thread_new("desktop-settings", follow, NULL));
   return ends[0];
 }
+
+static bool software_drawing;
+
+static bool only_uncertified_drivers_reach_the_gpu(void) { return !access("/dev/dxg", F_OK); }
+
+WGPUInstance wgpuCreateInstance(const WGPUInstanceDescriptor *wanted) {
+  WGPUInstance (*create)(const WGPUInstanceDescriptor *) = dlsym(RTLD_NEXT, "wgpuCreateInstance");
+  if (!only_uncertified_drivers_reach_the_gpu())
+    return create(wanted);
+  WGPUInstanceDescriptor allowing = *wanted;
+  WGPUInstanceExtras extras = {.chain = {.next = wanted->nextInChain, .sType = (WGPUSType)WGPUSType_InstanceExtras},
+                               .backends = WGPUInstanceBackend_Vulkan,
+                               .flags = WGPUInstanceFlag_AllowUnderlyingNoncompliantAdapter};
+  allowing.nextInChain = &extras.chain;
+  return create(&allowing);
+}
+
+WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor *wanted, WGPURequestDeviceCallbackInfo then) {
+  WGPUFuture (*request)(WGPUAdapter, const WGPUDeviceDescriptor *, WGPURequestDeviceCallbackInfo) =
+      dlsym(RTLD_NEXT, "wgpuAdapterRequestDevice");
+  WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+  if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
+    software_drawing = info.adapterType == WGPUAdapterType_CPU;
+    wgpuAdapterInfoFreeMembers(info);
+  }
+  return request(adapter, wanted, then);
+}
+
+bool bloody_draws_in_software(void) { return software_drawing; }
 
 enum { SHOW_WINDOW_MENU = 4, MOVE = 5, RESIZE = 6, SET_MAXIMIZED = 9, UNSET_MAXIMIZED = 10, SET_MINIMIZED = 13 };
 enum { STATE_MAXIMIZED = 1, POINTER_SIZE = 24 };
