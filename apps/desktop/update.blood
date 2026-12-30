@@ -453,6 +453,34 @@ fn State.touch(mut s: State, id: ui.Id, face: u64, size: u64, touch: Touch) {
     }
 }
 
+const GAZE: f32 = 160.0
+
+fn State.watch(mut s: State, x: f32, y: f32, over: Option<ui.Rect>) {
+    let id = banner_face()
+    let at = s.live_at(id)
+    let known = at < s.live.len()
+    let seen = s.desktop_moves && x >= 0.0 && y >= 0.0 && s.selected < s.w.threads.len()
+    let shown: Option<ui.Rect> = if seen { over } else { .None }
+    let .Some(rect) = shown else {
+        if known && s.live[at].watching {
+            s.live[at].watching = false
+            s.live[at].portrait.release(s.now)
+        }
+        return
+    }
+    let face = s.face_of(s.selected)
+    if !known { s.live.push(Live { id, face, size: BANNER_FACE, portrait: imp.Portrait.of(face), image: ui.ImageId.none(), x: 0.0, y: 0.0, pulled: false }) }
+    s.live[at].watching = true
+    if s.live[at].face != face {
+        s.live[at].face = face
+        s.live[at].portrait.become(face, s.now)
+    }
+    let dx = x - rect.x - rect.w / 2.0
+    let dy = y - rect.y - rect.h / 2.0
+    let reach = 2.0 * (std.f32.sqrt(dx * dx + dy * dy) + GAZE)
+    s.live[at].portrait.follow(dx / reach, dy / reach, s.now)
+}
+
 fn State.release_imps(mut s: State) {
     for i in 0..s.live.len() { if s.live[i].portrait.grabbed { s.live[i].portrait.release(s.now) } }
 }
@@ -679,4 +707,18 @@ fn Scheme.slot(scheme: Scheme) -> u64 {
         .Dark => 1,
         .System => 2,
     }
+}
+
+test "the portrait in the header looks toward the pointer anywhere in the window and back when it leaves" {
+    let s = State { desktop_moves: true, now: 1000 * MS }
+    s.w.threads.push(bots.Thread { name: "Bloody", instructions: "" })
+    let rect: Option<ui.Rect> = .Some(ui.Rect { x: 500.0, y: 8.0, w: 64.0, h: 64.0 })
+    s.watch(20.0, 700.0, rect)
+    assert s.live.len() == 1 && s.live[0].portrait.moving
+    let left = s.live[0].portrait.target[imp.YAW]
+    assert left < 0.0 && s.live[0].portrait.target[imp.PITCH] < 0.0
+    s.watch(1100.0, 700.0, rect)
+    assert s.live[0].portrait.target[imp.YAW] > 0.0
+    s.watch(-1.0, -1.0, rect)
+    assert !s.live[0].watching && s.live[0].portrait.target == imp.RESTING
 }

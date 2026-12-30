@@ -6,12 +6,12 @@ fn appearance_menu(mut v: ui.View<Msg>, s: State) {
     let c = s.colors
     let layer = v.style(ui.Style { overlay: true })
     let look = v.style(ui.Style { bg: .Some(c.ground), radius: ROUND, border_w: 1.0, border: .Some(c.surface), fade_enter: s.lively(), enter_dy: 4.0 })
-    let width = s.plan().sidebar - 16.0
+    let width: f32 = 144.0
     v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Menu(false))
         v.stack("around", ui.Box { w: .Fill, h: .Fill }) { mut v => v.spacer("fill", .Fill, .Fill) }
         v.on_click(.Menu(false))
-        v.col("place", ui.Box { w: pt(width + 8.0), h: .Fill, justify: .End, pad: insets(8.0, 0.0, 0.0, 52.0) }) { mut v =>
+        v.col("place", ui.Box { w: pt(width + 8.0), h: .Fill, justify: .End, pad: insets(8.0, 0.0, 0.0, 48.0) }) { mut v =>
             v.col("box", ui.Box { w: .Fill, pad: ui.Insets.all(5.0), style: look }) { mut v =>
                 for scheme in [Scheme.Light, Scheme.Dark, Scheme.System] {
                     let id = place("app/menu/place/box").child("choice").index(scheme.slot())

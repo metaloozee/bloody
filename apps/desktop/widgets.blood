@@ -18,7 +18,7 @@ fn say(mut v: ui.View<Msg>, key: str, text: str, t: Face, color: ui.Color) {
 }
 
 fn State.picture(s: State, id: ui.Id, face: u64, size: u64) -> ui.ImageId {
-    for l in s.live { if l.id == id && !l.image.is_none() { return l.image } }
+    for l in s.live { if l.id == id && l.face == face && !l.image.is_none() { return l.image } }
     s.faces.lookup(face * 1000 + size) ?? ui.ImageId.none()
 }
 
@@ -281,10 +281,10 @@ fn open_area(mut v: ui.View<Msg>, s: State, key: str, area: Area, h: ui.Sizing, 
 
 const EDGE_FADE: f32 = 32.0
 
-fn faded_edge(mut v: ui.View<Msg>, s: State, key: str, at: f32, inset: f32, hidden: f32, top: bool) {
+fn faded_edge(mut v: ui.View<Msg>, key: str, at: f32, inset: f32, hidden: f32, top: bool, behind: ui.Color) {
     if hidden <= 0.0 { return }
-    let solid = s.colors.ground.with_alpha(least(1.0, hidden / EDGE_FADE))
-    let clear = s.colors.ground.with_alpha(0.0)
+    let solid = behind.with_alpha(least(1.0, hidden / EDGE_FADE))
+    let clear = behind.with_alpha(0.0)
     let look = v.style(ui.Style { blocks_input: false, gradient: .Some(ui.Gradient { from: if top { solid } else { clear }, to: if top { clear } else { solid }, vertical: true }) })
     v.col(key, ui.Box { w: .Fill, h: .Hug, pad: insets(inset, at, inset, 0.0) }) { mut v => v.rect("veil", ui.Box { w: .Fill, h: pt(EDGE_FADE), style: look }) }
 }
@@ -294,10 +294,11 @@ fn close_area(mut v: ui.View<Msg>, s: State, area: Area, move groups: (ui.Group,
     v.end(move all)
     v.end(move list)
     let t = s.tracks[area.slot()]
-    if area is .Talk(_) && t.overflows() {
+    if (area is .Talk(_) || area == .Bots) && t.overflows() {
+        let behind = if area == .Bots { s.rail() } else { s.colors.ground }
         let ring = if area.id() == s.ring { 2.0 } else { 0.0 }
-        faded_edge(mut v, s, "above", ring, ring, t.offset, true)
-        faded_edge(mut v, s, "below", t.view - EDGE_FADE - ring, ring, t.content - t.view - t.offset, false)
+        faded_edge(mut v, "above", ring, ring, t.offset, true, behind)
+        faded_edge(mut v, "below", t.view - EDGE_FADE - ring, ring, t.content - t.view - t.offset, false, behind)
     }
     let hovered = v.hover_within(area.id()) || t.since > 0
     if hovered && t.overflows() {

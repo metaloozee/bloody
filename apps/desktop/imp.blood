@@ -528,6 +528,22 @@ pub fn Portrait.hover(mut p: Portrait, x: f32, y: f32, now_ns: u64) {
     p.wake(now_ns)
 }
 
+pub fn Portrait.follow(mut p: Portrait, x: f32, y: f32, now_ns: u64) {
+    if p.grabbed { return }
+    let yaw = 1.28 * x
+    let pitch = 0.0 - 0.77 * y
+    if (p.target[YAW] - yaw).abs() < 0.001 && (p.target[PITCH] - pitch).abs() < 0.001 { return }
+    p.target[YAW] = yaw
+    p.target[PITCH] = pitch
+    p.wake(now_ns)
+}
+
+pub fn Portrait.become(mut p: Portrait, face: u64, now_ns: u64) {
+    p.face = face
+    p.reaction_ns = now_ns
+    p.wake(now_ns)
+}
+
 pub fn Portrait.grab(mut p: Portrait, now_ns: u64) {
     p.grabbed = true
     p.reaction_ns = now_ns

@@ -118,7 +118,7 @@ test "the conversation takes up exactly what the sidebar gives up, all the way" 
     let s = staged(1000.0)
     s.turn(.Closed)
     let widest = s.sight().main
-    assert widest == 760.0
+    assert widest == 1000.0 - SIDEBAR
     for _ in 0..12 {
         s.now += 16 * MS
         let _ = s.move_panes()
@@ -138,7 +138,7 @@ test "a sidebar turned around halfway goes on from where it is" {
     s.now += 60 * MS
     let _ = s.move_panes()
     let halfway = s.stage.left
-    assert halfway > 0.0 && halfway < 240.0
+    assert halfway > 0.0 && halfway < SIDEBAR
     s.turn(.Open)
     assert s.stage.left == halfway
     s.now += 16 * MS

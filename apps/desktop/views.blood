@@ -29,7 +29,7 @@ fn sidebar_toggle(mut v: ui.View<Msg>, s: State) {
     let ready = !s.w.threads.is_empty()
     if s.stage.left <= 0.0 && (!ready || s.width - s.stage.right < 48.0) { return }
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
-    let x = 8.0 + std.f32.round(8.0 * s.stage.left / s.sight().bots_room * s.scale) / s.scale
+    let x = 8.0 + std.f32.round((if s.plan().narrow { 8.0 } else { (SIDEBAR - CONTROL) / 2.0 - 8.0 }) * s.stage.left / s.sight().bots_room * s.scale) / s.scale
     v.row("bar", ui.Box { w: .Fill, h: pt(48.0), pad: insets(x, 8.0, 0.0, 8.0), style: layer }) { mut v =>
         icon_button(mut v, s, "bots", s.toggle_name(), .Sidebar, .Plain, ready, .ToggleSidebar)
     }
@@ -131,69 +131,119 @@ fn header(mut v: ui.View<Msg>, s: State, title: str, room: f32, before: f32, aft
 fn State.kept_for_frame(s: State, side: bool) -> f32 { if !s.framed { 0.0 } else if side || s.plan().narrow { CONTROLS } else { most(0.0, CONTROLS - s.stage.right) } }
 
 fn waiting(mut v: ui.View<Msg>, s: State, width: f32) {
-    v.col("main", ui.Box { w: pt(width), h: .Fill }) { mut v => header(mut v, s, "Bloody", width, 16.0, 16.0, s.kept_for_frame(false), { mut _v => () }, { mut _v => () }) }
+    v.col("main", ui.Box { w: pt(width), h: .Fill }) { mut v =>
+        header(mut v, s, "Bloody", width, 16.0, 16.0, s.kept_for_frame(false), { mut _v => () }, { mut _v => () })
+        v.space()
+        v.row("news", ui.Box { w: .Fill, justify: .Center, pad: insets(0.0, 0.0, 0.0, 16.0) }) { mut v => notice(mut v, s, column_width(width)) }
+    }
 }
 
 fn sidebar(mut v: ui.View<Msg>, s: State, width: f32, narrow: bool) {
-    let look = v.style(ui.Style { bg: if narrow { .None } else { .Some(mix(s.colors.ground, s.colors.surface, 0.5)) }, clip_children: true })
+    let look = v.style(ui.Style { bg: if narrow { .None } else { .Some(s.rail()) }, clip_children: true })
     let room = s.sight().bots_room
     let edge = v.style(ui.Style { bg: .Some(s.colors.surface) })
     v.stack("sidebar", ui.Box { w: pt(width), h: .Fill, style: look }) { mut v =>
-        v.col("column", ui.Box { w: pt(room), h: .Fill }) { mut v => sidebar_body(mut v, s, room) }
+        v.col("column", ui.Box { w: pt(room), h: .Fill }) { mut v => sidebar_body(mut v, s) }
         if width < s.width { v.row("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => v.rect("line", ui.Box { w: pt(1.0), h: .Fill, style: edge }) } }
     }
 }
 
-fn sidebar_body(mut v: ui.View<Msg>, s: State, width: f32) {
+fn sidebar_body(mut v: ui.View<Msg>, s: State) {
     v.row("header", ui.Box { w: .Fill, h: pt(48.0) }) { mut v => v.space() }
     carries_window(mut v, s)
     let area = open_area(mut v, s, "bots", .Bots, .Fill, 0.0)
-    v.col("rows", ui.Box { w: .Fill, gap: 4.0, pad: insets(8.0, 0.0, 8.0, 16.0) }) { mut v =>
-        for i in 0..s.w.threads.len() { if s.w.threads[i].parent == 0 { bot_row(mut v, s, i, width - 16.0) } }
+    v.col("rows", ui.Box { w: .Fill, align: .Center, gap: 4.0, pad: insets(0.0, 4.0, 0.0, 8.0) }) { mut v =>
+        for i in 0..s.w.threads.len() { if s.w.threads[i].parent == 0 { bot_disc(mut v, s, i) } }
     }
     close_area(mut v, s, .Bots, move area)
-    if !s.notice.is_empty() {
-        let look = v.style(ui.Style { bg: .Some(s.colors.surface), radius: ROUND })
-        v.col("notice", ui.Box { w: .Fill, pad: insets(8.0, 0.0, 8.0, 8.0) }) { mut v =>
-            v.col("box", ui.Box { w: .Fill, style: look, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
-                let rows = s.ruler.wrap(s.notice, width - 40.0, .Body)
-                paragraph(mut v, "words", s.notice, rows, 0, rows.len(), .Body, s.colors.ink, 0, 0, s.colors.ink, s.colors.ink)
-            }
-        }
-    }
-    v.col("links", ui.Box { w: .Fill, gap: 4.0, pad: insets(8.0, 0.0, 8.0, 16.0) }) { mut v =>
-        sidebar_link(mut v, s, "new", .Add, "New bot", s.ready, .Show(.NewBot))
-        sidebar_link(mut v, s, "usage", .Usage, "Usage", s.ready, .Show(.Usage))
-        sidebar_link(mut v, s, "appearance", .Appearance, "Appearance", true, .Menu(!s.menu))
+    v.col("links", ui.Box { w: .Fill, align: .Center, gap: 4.0, pad: insets(0.0, 8.0, 0.0, 12.0) }) { mut v =>
+        icon_button(mut v, s, "new", "New bot", .Add, .Plain, s.ready, .Show(.NewBot))
+        icon_button(mut v, s, "usage", "Usage", .Usage, .Plain, s.ready, .Show(.Usage))
+        icon_button(mut v, s, "appearance", "Appearance", .Appearance, .Plain, true, .Menu(!s.menu))
     }
 }
 
-fn sidebar_link(mut v: ui.View<Msg>, s: State, key: str, icon: Icon, text: str, live: bool, move msg: Msg) {
-    let look = v.style(s.skin(v.scope_id().child(key), .Plain, live))
-    v.row(key, ui.Box { w: .Fill, h: pt(CONTROL), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: look }) { mut v =>
-        v.row("space", ui.Box { w: pt(32.0), h: pt(24.0), align: .Center, justify: .Center }) { mut v => glyph(mut v, s, icon, if live { .Ink } else { .Muted }) }
-        say(mut v, "words", text, .Body, if live { s.colors.ink } else { s.colors.muted })
+fn notice(mut v: ui.View<Msg>, s: State, width: f32) {
+    if s.notice.is_empty() { return }
+    let look = v.style(ui.Style { bg: .Some(s.colors.surface), radius: ROUND })
+    v.col("notice", ui.Box { w: pt(width), style: look, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+        let rows = s.ruler.wrap(s.notice, width - 24.0, .Body)
+        paragraph(mut v, "words", s.notice, rows, 0, rows.len(), .Body, s.colors.ink, 0, 0, s.colors.ink, s.colors.ink)
     }
-    if live { v.on_click(move msg) }
 }
 
-fn bot_row(mut v: ui.View<Msg>, s: State, bot: u64, width: f32) {
+const HALO: f32 = 4.0
+
+fn State.rail(s: State) -> ui.Color { if s.plan().narrow { s.colors.ground } else { mix(s.colors.ground, s.colors.surface, 0.5) } }
+
+fn State.plate(s: State, id: ui.Id, side: f32, open: bool, hovered: bool) -> ui.Style {
+    let c = s.colors
+    let bg: Option<ui.Color> = if open || s.pressed == id { .Some(mix(c.surface, c.ink, 0.12)) } else if hovered { .Some(c.surface) } else { .None }
+    let focused = id == s.ring
+    ui.Style { radius: side / 2.0 - HALO, bg, border_w: if focused { 2.0 } else { 0.0 }, border: if focused { .Some(c.ink) } else { .None } }
+}
+
+fn badge(mut v: ui.View<Msg>, s: State, key: str, side: f32, low: bool, inside: |mut ui.View<Msg>| -> ()) {
+    let rim = std.f32.floor(side / 2.0 - (side / 2.0 - HALO) * 0.707)
+    let cut = v.style(ui.Style { bg: .Some(s.rail()), radius: 10.0 })
+    v.row(key, ui.Box { w: .Fill, h: .Fill, justify: .End, align: if low { .End } else { .Start }, pad: insets(0.0, rim - 10.0, rim - 12.0, rim - 10.0) }) { mut v =>
+        v.row("cut", ui.Box { w: .Hug, h: pt(20.0), pad: ui.Insets.all(2.0), style: cut }) { mut v => inside(mut v) }
+    }
+}
+
+fn working(mut v: ui.View<Msg>, s: State) {
+    let pill = v.style(ui.Style { bg: .Some(s.colors.muted), radius: ROUND })
+    let dot = v.style(ui.Style { bg: .Some(s.colors.ground), radius: 1.5 })
+    v.row("busy", ui.Box { w: pt(20.0), h: pt(16.0), gap: 2.0, justify: .Center, align: .Center, style: pill }) { mut v =>
+        for key in ["first", "second", "third"] { v.rect(key, ui.Box { w: pt(3.0), h: pt(3.0), style: dot }) }
+    }
+}
+
+fn bot_disc(mut v: ui.View<Msg>, s: State, bot: u64) {
     let id = v.id_at("bot", bot)
-    let selected = bot == s.selected
-    let busy = s.bot_busy(bot)
-    let unread = s.unread(bot)
-    let t: Face = if selected { .Strong } else { .Body }
+    let size: u64 = if bot == 0 { 64 } else { 48 }
+    let side = size.to_f32() + 4.0 * HALO
     let face = s.face_of(bot)
-    let look = v.style(s.skin(id, if selected { .Chosen } else { .Plain }, true))
-    let room = width - 16.0 - 48.0 - (if busy { 20.0 } else { 0.0 }) - (if unread > 0 { 36.0 } else { 0.0 })
-    v.row_at("bot", bot, ui.Box { w: .Fill, h: pt(40.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: look }) { mut v =>
-        portrait(mut v, s, id, face, 32)
-        say(mut v, "name", s.ruler.elide(s.w.threads[bot].name, room, t), t, s.colors.ink)
-        v.space()
-        if busy { say(mut v, "busy", "…", .Body, s.colors.muted) }
-        count(mut v, s, unread)
+    let unread = s.unread(bot)
+    let fill = v.style(s.plate(id, side, bot == s.selected, v.is_hovered(id)))
+    v.stack_at("bot", bot, ui.Box { w: pt(side), h: pt(side) }) { mut v =>
+        v.row("plate", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(HALO) }) { mut v =>
+            v.row("disc", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: fill }) { mut v => portrait(mut v, s, id, face, size) }
+        }
+        if unread > 0 { badge(mut v, s, "news", side, false, { mut v => count(mut v, s, unread) }) }
+        if s.bot_busy(bot) { badge(mut v, s, "work", side, true, { mut v => working(mut v, s) }) }
     }
-    with_imp(mut v, s, id, face, 32, 8.0, 4.0, .Open(bot))
+    v.describe(0u8, s.w.threads[bot].name)
+    with_imp(mut v, s, id, face, size, 2.0 * HALO, 2.0 * HALO, .Open(bot))
+}
+
+fn banner_face() -> ui.Id { place("app/panes/main/header/bot/portrait") }
+
+const BANNER: f32 = 88.0
+const BANNER_FACE: u64 = 64
+const WIDEST_NAME: f32 = 240.0
+
+fn banner(mut v: ui.View<Msg>, s: State, bot: u64, room: f32, before: f32, after: f32, kept: f32, tools: |mut ui.View<Msg>| -> ()) {
+    let side = BANNER_FACE.to_f32()
+    let middle = most(before + side / 2.0, least(room - after - kept - side / 2.0, std.f32.floor(room / 2.0)))
+    let words = s.ruler.elide(s.w.threads[bot].name, most(24.0, least(WIDEST_NAME, 2.0 * (least(middle, room - middle) - 16.0) - 24.0)), .Strong)
+    let wide = std.f32.ceil(s.ruler.width(words, .Strong)) + 24.0
+    let face = s.face_of(bot)
+    let name = v.style(ui.Style { bg: .Some(s.colors.ink), radius: 12.0 })
+    v.stack("header", ui.Box { w: pt(room), h: pt(BANNER) }) { mut v =>
+        v.row("bot", ui.Box { w: .Fill, h: .Fill, pad: insets(middle - side / 2.0, 4.0, 0.0, 0.0) }) { mut v =>
+            let id = v.scope_id().child("portrait")
+            let look = v.style(if id == s.ring { ui.Style { radius: ROUNDER, border_w: 2.0, border: .Some(s.colors.ink) } } else { ui.Style {} })
+            v.row("portrait", ui.Box { w: pt(side), h: pt(side), style: look }) { mut v => portrait(mut v, s, id, face, BANNER_FACE) }
+            v.describe(0u8, "Settings")
+            with_imp(mut v, s, id, face, BANNER_FACE, 0.0, 0.0, .Show(.Settings))
+        }
+        v.row("title", ui.Box { w: .Fill, h: .Fill, pad: insets(middle - wide / 2.0, 55.0, 0.0, 0.0) }) { mut v =>
+            v.row("name", ui.Box { w: pt(wide), h: pt(24.0), align: .Center, justify: .Center, style: name }) { mut v => say(mut v, "words", words, .Strong, s.colors.ground) }
+        }
+        v.row("tools", ui.Box { w: .Fill, h: pt(48.0), align: .Center, justify: .End, gap: 8.0, pad: insets(8.0, 8.0, 8.0 + kept, 8.0) }) { mut v => tools(mut v) }
+    }
+    carries_window(mut v, s)
 }
 
 fn conversation(mut v: ui.View<Msg>, s: State, side: bool, visible: f32, width: f32) {
@@ -205,12 +255,19 @@ fn conversation(mut v: ui.View<Msg>, s: State, side: bool, visible: f32, width: 
     let after: f32 = 16.0 + (if worked { 40.0 } else { 0.0 }) + (if !side { 40.0 } else if f.can_share { s.ruler.width("Share result", .Body) + 32.0 } else { 0.0 })
     let look = v.style(if side { s.pane_style() } else { ui.Style { clip_children: visible < width } })
     v.col(if side { "side" } else { "main" }, ui.Box { w: pt(visible), h: .Fill, align: if s.stage.left > 0.0 { .End } else { .Start }, style: look }) { mut v =>
-        header(mut v, s, t.name, width, before, after, s.kept_for_frame(side), { mut v =>
-            if side { icon_button(mut v, s, "back", if f.back > 0 { "Back" } else { "Close thread" }, .Back, .Plain, true, .LeaveThread) }
-        }, { mut v =>
-            if worked { icon_button(mut v, s, "activity", "Activity", .Terminal, .Plain, true, .Activity(index)) }
-            if side { if f.can_share { button(mut v, s, "share", "Share result", .Plain, true, .Share) } } else { icon_button(mut v, s, "settings", "Settings", .Settings, .Plain, s.ready, .Show(.Settings)) }
-        })
+        if side {
+            header(mut v, s, t.name, width, before, after, s.kept_for_frame(true), { mut v =>
+                icon_button(mut v, s, "back", if f.back > 0 { "Back" } else { "Close thread" }, .Back, .Plain, true, .LeaveThread)
+            }, { mut v =>
+                if worked { icon_button(mut v, s, "activity", "Activity", .Terminal, .Plain, true, .Activity(index)) }
+                if f.can_share { button(mut v, s, "share", "Share result", .Plain, true, .Share) }
+            })
+        } else {
+            banner(mut v, s, index, width, before, after, s.kept_for_frame(false), { mut v =>
+                if worked { icon_button(mut v, s, "activity", "Activity", .Terminal, .Plain, true, .Activity(index)) }
+                icon_button(mut v, s, "settings", "Settings", .Settings, .Plain, s.ready, .Show(.Settings))
+            })
+        }
         v.col("body", ui.Box { w: pt(width), h: .Fill }) { mut v =>
             talk(mut v, s, side, width)
             dock(mut v, s, side, index, f, width)
@@ -288,6 +345,7 @@ fn dock(mut v: ui.View<Msg>, s: State, side: bool, index: u64, f: Facts, room: f
     let left = most(MARGIN, std.f32.floor((room - width) / 2.0))
     let c = s.colors
     v.col("dock", ui.Box { w: .Fill, gap: 8.0, pad: insets(left, 0.0, room - left - width, 16.0) }) { mut v =>
+        if !side || s.plan().narrow { notice(mut v, s, width) }
         if !f.status.is_empty() {
             let rows = s.ruler.wrap(f.status, width, .Body)
             paragraph(mut v, "status", f.status, rows, 0, rows.len(), .Body, c.muted, 0, 0, c.ink, c.ink)
@@ -486,9 +544,10 @@ fn divider(mut v: ui.View<Msg>, s: State, width: f32) {
 fn tooltip(mut v: ui.View<Msg>, s: State) {
     let c = s.colors
     let w = s.ruler.width(s.tip, .Body) + 16.0
-    let x = most(4.0, least(s.width - w - 4.0, s.tip_at.x + s.tip_at.w / 2.0 - w / 2.0))
+    let beside = !s.plan().narrow && s.tip_at.x + s.tip_at.w <= s.stage.left
+    let x = if beside { s.tip_at.x + s.tip_at.w + 4.0 } else { most(4.0, least(s.width - w - 4.0, s.tip_at.x + s.tip_at.w / 2.0 - w / 2.0)) }
     let below = s.tip_at.y + s.tip_at.h + 4.0
-    let y = if below + 28.0 > s.height { s.tip_at.y - 32.0 } else { below }
+    let y = if beside { s.tip_at.y + s.tip_at.h / 2.0 - 14.0 } else if below + 28.0 > s.height { s.tip_at.y - 32.0 } else { below }
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     let look = v.style(ui.Style { bg: .Some(c.ink), radius: ROUND, fade_enter: s.desktop_moves })
     v.col("tip", ui.Box { w: .Fill, h: .Fill, pad: insets(x, y, 0.0, 0.0), style: layer }) { mut v =>

@@ -12,11 +12,17 @@ struct Seen {
     focused: ui.Id = ui.Id.none()
     keys: bool = false
     pressed: ui.Id = ui.Id.none()
+    x: f32 = -1.0
+    y: f32 = -1.0
+    banner: Option<ui.Rect> = .None
 }
 
 fn seen_in(scene: ui.Scene<Msg>) -> Seen {
     let seen = Seen { card: scene.rect_of(place("app/sheet/middle/card")), hovered: scene.hovered(), focused: scene.focused(), keys: scene.focus_visible(), pressed: scene.pressed() }
     seen.hovered_rect = scene.rect_of(seen.hovered)
+    seen.x = scene.eph.pointer_x
+    seen.y = scene.eph.pointer_y
+    seen.banner = scene.rect_of(banner_face())
     for area in EVERY_AREA {
         seen.area.push(scene.rect_of(area.id()))
         seen.all.push(scene.rect_of(area.id().child("view").child("all")))
@@ -223,7 +229,7 @@ fn State.address_of(s: State, id: ui.Id) -> str {
 
 fn State.tip_for(s: State, id: ui.Id) -> str {
     for side in [false, true] { if id == Area.Talk(side).id().child("jump").child("ground").child("button") { return "Jump to latest" } }
-    let named: [(str, str); 10] = [
+    let named: [(str, str); 14] = [
         ("app/panes/main/header/tools/activity", "Activity"),
         ("app/panes/aux/side/header/tools/activity", "Activity"),
         ("app/panes/main/header/tools/settings", "Settings"),
@@ -232,6 +238,10 @@ fn State.tip_for(s: State, id: ui.Id) -> str {
         ("app/panes/main/body/dock/composer/send", "Send message"),
         ("app/panes/aux/side/body/dock/composer/send", "Send message"),
         ("app/panes/divider", ""),
+        ("app/panes/main/header/bot/portrait", "Settings"),
+        ("app/panes/sidebar/column/links/new", "New bot"),
+        ("app/panes/sidebar/column/links/usage", "Usage"),
+        ("app/panes/sidebar/column/links/appearance", "Appearance"),
         ("app/panes/main/body/dock/recover", ""),
         ("app/panes/aux/side/header/tools/share", ""),
     ]
@@ -255,7 +265,7 @@ fn State.tip_for(s: State, id: ui.Id) -> str {
     }
     let bots_list = place("app/panes/sidebar/column/bots/view/all/rows")
     for i in 0..s.w.threads.len() {
-        if s.w.threads[i].parent == 0 && s.w.threads[i].name.len() > 20 && bots_list.child("bot").index(i) == id { return s.w.threads[i].name.clone() }
+        if s.w.threads[i].parent == 0 && bots_list.child("bot").index(i) == id { return s.w.threads[i].name.clone() }
     }
     for face in 1..=imp.COUNT {
         if place("app/sheet/middle/card/imps").child("row").index((face - 1) / IMPS_IN_ROW).child("imp").index(face) == id { return imp.NAMES[face - 1].clone() }
@@ -335,7 +345,7 @@ fn State.show_imps(mut s: State, mut window: ui.Window) -> bool needs { ui.Windo
     for l in s.live {
         let mine = l.clone()
         mine.portrait.advance(s.now)
-        if !mine.portrait.moving && !mine.portrait.grabbed && !mine.portrait.hovering {
+        if !mine.portrait.moving && !mine.portrait.grabbed && !mine.portrait.hovering && !mine.watching {
             window.release_image(mine.image)
             moved = true
             continue
@@ -354,7 +364,7 @@ fn State.show_imps(mut s: State, mut window: ui.Window) -> bool needs { ui.Windo
 }
 
 fn State.draw_faces(mut s: State, mut window: ui.Window) needs { ui.WindowHost } {
-    for size in [32u64, 48u64] {
+    for size in [32u64, 48u64, 64u64] {
         let side = (size.to_f32() * s.scale + 0.5).to_u64()
         for face in 1..=imp.COUNT {
             let pixels = imp.render(face, imp.at_rest(), side)

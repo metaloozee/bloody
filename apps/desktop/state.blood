@@ -246,7 +246,7 @@ struct Form {
     agreed_full: bool = false
 }
 
-struct Live { id: ui.Id, face: u64, size: u64, portrait: imp.Portrait, image: ui.ImageId, x: f32, y: f32, pulled: bool }
+struct Live { id: ui.Id, face: u64, size: u64, portrait: imp.Portrait, image: ui.ImageId, x: f32, y: f32, pulled: bool, watching: bool = false }
 
 @derive(Copy, Eq)
 struct Picked { area: Area = .Viewer, item: u64 = 0, from: u64 = 0, to: u64 = 0, held: bool = false }
@@ -364,7 +364,7 @@ struct State {
 
 const MS: u64 = 1000000
 const NARROW: f32 = 640.0
-const SIDEBAR: f32 = 240.0
+const SIDEBAR: f32 = 96.0
 const COLUMN: f32 = 720.0
 const MARGIN: f32 = 16.0
 const PULL: f32 = 25.0
@@ -404,7 +404,7 @@ fn State.index_of(s: State, side: bool) -> u64 { if !side { s.selected } else if
 fn State.plan(s: State) -> Plan {
     let narrow = s.width < NARROW
     let two = s.has_side() || s.viewer.kind != .Nothing
-    let open = (s.w.threads.is_empty() && !s.notice.is_empty()) || s.sidebar == .Open || (s.sidebar == .Auto && !narrow && (!two || s.width > 1180.0))
+    let open = s.sidebar == .Open || (s.sidebar == .Auto && !narrow && (!two || s.width > 1180.0))
     if narrow {
         return if open { Plan { sidebar: s.width, narrow: true } } else if two { Plan { aux: s.width, narrow: true } } else { Plan { main: s.width, narrow: true } }
     }
