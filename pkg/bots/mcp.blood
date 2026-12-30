@@ -1,0 +1,49 @@
+namespace bots
+
+/// Provider configuration uses the generated key, never the display name.
+@derive(std.Json)
+pub struct McpServer {
+    pub key: str
+    pub name: str
+    pub command: str
+    pub url: str = ""
+    pub auth_root: str = ""
+    pub args: Vec<str> = []
+    pub enabled: Vec<u64> = []
+}
+
+pub fn mcp_servers(w: Workspace, index: u64) -> Vec<str> {
+    let chain = chain(w,index)
+    let keys: Vec<str> = []
+    for server in w.servers {
+        if chain.all({ bot => server.enabled.contains(bot) }) { keys.push(server.key.clone()) }
+    }
+    keys
+}
+
+/// Browser sign-in runs through a stdio bridge with a separate cache per definition.
+pub fn mcp_config(w: Workspace, keys: Vec<str>, provider: Provider, browser_env: str = "") -> str {
+    let entries = ""
+    for server in w.servers {
+        if !keys.contains(server.key) { continue }
+        if !entries.is_empty() { entries.push(",") }
+        let prefix = if provider == .Codex { "mcp_servers." } else { "" }
+        if !server.url.is_empty() && server.auth_root.is_empty() {
+            let kind = if provider == .Claude { "\"type\":\"http\"," } else { "" }
+            entries.push("\"$prefix${server.key}\":{$kind\"url\":${std.json.encode(server.url)}}")
+            continue
+        }
+        let auth = ""
+        if !server.auth_root.is_empty() {
+            let cache = std.json.encode("${server.auth_root}/${server.key}")
+            let desktop = if browser_env.is_empty() { "" } else { ",$browser_env" }
+            auth = "\"env\":{\"MCP_REMOTE_CONFIG_DIR\":$cache$desktop},"
+            if provider == .Codex { auth.push("\"startup_timeout_sec\":130,") }
+        }
+        let transport = if provider == .Claude { "\"type\":\"stdio\"," } else { "" }
+        entries.push("\"$prefix${server.key}\":{$auth$transport\"command\":${std.json.encode(server.command)},\"args\":${std.json.encode(server.args)}}")
+    }
+    if entries.is_empty() { return "" }
+    let field = if provider == .Codex { "config" } else { "mcpServers" }
+    ",\"$field\":{$entries}"
+}

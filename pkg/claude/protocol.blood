@@ -31,9 +31,9 @@ pub fn request(id: str, body: str) -> str {
     "{\"type\":\"control_request\",\"request_id\":${std.json.encode(id)},\"request\":$body}"
 }
 
-pub fn initialize(brief: str) -> str {
+pub fn initialize(brief: str, config: str) -> str {
     let tools = if brief.is_empty() { "" } else { ",\"sdkMcpServers\":[\"$server\"],\"appendSystemPrompt\":${std.json.encode(brief)}" }
-    request("initialize","{\"subtype\":\"initialize\"$tools}")
+    request("initialize","{\"subtype\":\"initialize\"$tools$config}")
 }
 
 pub fn usage() -> str { request("usage","{\"subtype\":\"get_usage\",\"skip_behaviors\":true}") }

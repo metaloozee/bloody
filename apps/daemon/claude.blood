@@ -45,7 +45,7 @@ priv fn check_claude(mut w: bots.Workspace, mut runtime: Runtime, usage: bool) {
     order(mut runtime,hub,"kill","")
     order(mut runtime,hub,"start",claude.check())
     order(mut runtime,hub,"expire long","")
-    send(mut runtime,hub,claude.initialize(""))
+    send(mut runtime,hub,claude.initialize("",""))
 }
 
 priv fn claude_down(mut w: bots.Workspace, reason: str) {
@@ -138,8 +138,11 @@ priv fn hub_ended(mut w: bots.Workspace, mut runtime: Runtime, code: str) {
 /// Starts a turn's process. The message follows once the process has shown its account.
 priv fn begin_claude(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
     runtime.runs[i].bind_id = request_id(mut runtime)
-    order(mut runtime,i,"start",claude.turn(w.threads[i]))
-    send(mut runtime,i,claude.initialize(bots.brief(w,i)))
+    let config = bots.mcp_config(w,w.threads[i].bound_servers,.Claude,runtime.browser_env)
+    let args = claude.turn(w.threads[i])
+    if !config.is_empty() { args.push("\n--await-initialize") }
+    order(mut runtime,i,"start",args)
+    send(mut runtime,i,claude.initialize(bots.brief(w,i),config))
 }
 
 /// Ends a turn at once. The process can't do anything more.
@@ -147,7 +150,7 @@ priv fn abandon(mut w: bots.Workspace, mut runtime: Runtime, i: u64, state: str,
     let early = runtime.runs[i].bind_id != 0 && runtime.runs[i].cause != .Schedule
     order(mut runtime,i,"kill","")
     // Nothing is left to wait for, so another try would only fail again.
-    if early && !held(w,i) && bots.available(w,w.threads[i]) { w.threads[i].wake = false }
+    if early && !w.threads[i].fresh_required && !held(w,i) && bots.available(w,w.threads[i]) { w.threads[i].wake = false }
     finish(mut w.threads[i],mut runtime.runs[i],state,reason)
 }
 
@@ -169,7 +172,13 @@ priv fn claude_ready(mut w: bots.Workspace, mut runtime: Runtime, i: u64, respon
         abandon(mut w,mut runtime,i,"waiting",problem)
         return
     }
-    send(mut runtime,i,claude.say(start_message(mut w,mut runtime,i)))
+    if runtime.runs[i].discovery.active {
+        if !(reply.bool_or("mcp_servers_applied",false) ?? false) {
+            fail_discovery(mut w,mut runtime,i,"Update Claude Code to load the configured MCP servers.")
+            return
+        }
+        let _ = verify_servers(mut w,mut runtime,i)
+    } else { send(mut runtime,i,claude.say(start_message(mut w,mut runtime,i))) }
 }
 
 /// The turn is about to run. Checks that it runs as the user chose.
@@ -230,7 +239,8 @@ priv fn claude_permission(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c
         return
     }
     let title = val(request,"display_name")
-    let tool = if title.is_empty() { val(request,"tool_name") } else { title }
+    let name = val(request,"tool_name")
+    let tool = if title.is_empty() || name.starts_with("mcp__ext_") { name } else { title }
     let action = claude_action(request)
     let input = raw(request.field("input") ?? std.json.Cursor.new("{}"))
     let asks_user = request.bool_or("requires_user_interaction",false) ?? true
@@ -333,6 +343,10 @@ priv fn claude_spoke(mut t: bots.Thread, mut run: Run, message: std.json.Cursor)
         let step = claude_step(id,tool,input)
         if !id.is_empty() && !step.line.is_empty() { bots.record_step(mut t,step) }
         if tool != "Read" && tool != "Glob" && tool != "Grep" && !tool.starts_with("mcp__bloody__") { run.acted = true }
+        if tool.starts_with("mcp__ext_") {
+            t.activity = tool.clone()
+            continue
+        }
         if tool == "Bash" {
             let line = val(input,"command")
             t.activity = move line
@@ -371,6 +385,10 @@ priv fn claude_results(mut t: bots.Thread, mut run: Run, c: std.json.Cursor) {
         let output = claude_text(mut said)
         // It says this instead of leaving the output empty.
         if refused || output == "(Bash completed with no output)" { output = "" }
+        // Server diagnostics may echo sensitive arguments. Keep only a local explanation.
+        if step.line.starts_with("mcp__ext_") && failed && !refused {
+            output = "The MCP tool reported an error. Check the arguments and test the server in Settings."
+        }
         let shows_only_why_it_failed = step.kind != .Command
         if shows_only_why_it_failed && !failed { output = "" }
         let exit = if failed || step.kind != .Command { "" } else { "0" }
@@ -482,13 +500,20 @@ priv fn claude_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std
     let kind = val(c,"type")
     if kind == "control_response" {
         let response = c.field("response") ?? { return }
-        if val(response,"request_id") == "initialize" { claude_ready(mut w,mut runtime,i,response) }
+        let id = val(response,"request_id")
+        let expected = runtime.runs[i].discovery.request
+        if id == "initialize" && expected == 0 { claude_ready(mut w,mut runtime,i,response) }
+        if expected != 0 && id == "servers-$expected" {
+            let _ = server_status(mut w,mut runtime,i,response.field("response") ?? std.json.Cursor.new("{}"))
+        }
     } else if kind == "control_request" {
         let id = val(c,"request_id")
         let request = c.field("request") ?? { return }
         match val(request,"subtype") {
             "can_use_tool" => claude_permission(mut w,mut runtime,i,c),
-            "mcp_message" => claude_tools(mut w,mut runtime,i,id,request.field("message") ?? std.json.Cursor.new("{}")),
+            "mcp_message" => if val(request,"server_name") == "bloody" {
+                claude_tools(mut w,mut runtime,i,id,request.field("message") ?? std.json.Cursor.new("{}"))
+            } else { send(mut runtime,i,claude.refuse(id)) },
             _ => send(mut runtime,i,claude.refuse(id)),
         }
     } else if kind == "control_cancel_request" {
@@ -523,7 +548,9 @@ priv fn claude_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std
 
 /// Handles one event of a Claude process: `A` with a line it wrote, or `E` with its exit code.
 priv fn agent(mut w: bots.Workspace, mut runtime: Runtime, channel: u64, line: str, ended: bool) needs { Host } {
-    if channel == hub {
+    if channel == test_channel {
+        test_event(mut w,mut runtime,line,ended)
+    } else if channel == hub {
         if ended { hub_ended(mut w,mut runtime,line) } else { hub_event(mut w,mut runtime,std.json.Cursor.new(line)) }
     } else if channel < w.threads.len() {
         if ended { claude_ended(mut w,mut runtime,channel,line) } else { claude_event(mut w,mut runtime,channel,std.json.Cursor.new(line)) }

@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
+#include <json-c/json.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -74,6 +75,155 @@ static int64_t clock_offset(void) {
     text[0] = 0;
   close(from);
   return strtoll(text, NULL, 10);
+}
+
+int32_t host_executable(const char *path, size_t n) {
+  if (!n || path[0] != '/' || memchr(path, 0, n))
+    return 0;
+  char *name = g_strndup(path, n);
+  int ok = g_file_test(name, G_FILE_TEST_IS_REGULAR) && access(name, X_OK) == 0;
+  g_free(name);
+  return ok;
+}
+
+// Providers can filter desktop variables when spawning stdio tools. Forward
+// just the browser launch context to the OAuth bridge, never to the registry.
+int32_t host_browser_env(char *out, size_t capacity) {
+  const char *names[] = {"DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY",
+                         "DBUS_SESSION_BUS_ADDRESS", "BROWSER"};
+  struct json_object *env = json_object_new_object();
+  for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
+    const char *value = g_getenv(names[i]);
+    if (value && *value && g_utf8_validate(value, -1, NULL))
+      json_object_object_add(env, names[i], json_object_new_string(value));
+  }
+  const char *json = json_object_to_json_string_ext(env, JSON_C_TO_STRING_PLAIN);
+  size_t len = strlen(json);
+  if (len > capacity) len = 0;
+  memcpy(out, json, len);
+  json_object_put(env);
+  return (int32_t)len;
+}
+
+static const char *server_text(struct json_object *value) {
+  if (!json_object_is_type(value, json_type_string)) return NULL;
+  const char *text = json_object_get_string(value);
+  return strlen(text) == (size_t)json_object_get_string_len(value) ? text : NULL;
+}
+
+static gboolean server_url(const char *url) {
+  if (!url || strpbrk(url, " \t\r\n\\?#")) return FALSE;
+  g_autoptr(GUri) uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+  if (!uri || g_uri_get_userinfo(uri)) return FALSE;
+  const char *host = g_uri_get_host(uri);
+  if (!host || !*host) return FALSE;
+  if (g_str_has_prefix(url, "https://")) return TRUE;
+  return g_str_has_prefix(url, "http://") &&
+         (!strcmp(host, "localhost") || !strcmp(host, "127.0.0.1") || !strcmp(host, "::1"));
+}
+
+static int server_program(struct json_object *result, const char *program) {
+  if (!program || !*program) return -3;
+  g_autofree char *path = g_find_program_in_path(program);
+  if (!path || !g_file_test(path, G_FILE_TEST_IS_REGULAR) || access(path, X_OK)) return -3;
+  g_autofree char *absolute = g_canonicalize_filename(path, NULL);
+  json_object_object_add(result, "command", json_object_new_string(absolute));
+  return 0;
+}
+
+static int remote_server(struct json_object *result, const char *url, int oauth) {
+  if (!server_url(url)) return -6;
+  json_object_object_add(result, "url", json_object_new_string(url));
+  if (!oauth) return 0;
+  if (server_program(result, "mcp-remote")) return -7;
+  g_autofree char *cache = g_build_filename(g_get_user_data_dir(), "bloody", "mcp-auth", NULL);
+  json_object_object_add(result, "auth_root", json_object_new_string(cache));
+  return 0;
+}
+
+static int import_server(struct json_object *result, struct json_object *server, int oauth) {
+  if (!json_object_is_type(server, json_type_object)) return -5;
+  struct json_object *servers;
+  if (json_object_object_get_ex(server, "mcpServers", &servers) ||
+      json_object_object_get_ex(server, "servers", &servers)) {
+    if (json_object_object_length(server) != 1 || !json_object_is_type(servers, json_type_object) ||
+        json_object_object_length(servers) != 1) return -5;
+    json_object_object_foreach(servers, name, item) {
+      json_object_object_add(result, "name", json_object_new_string(name));
+      server = item;
+    }
+    if (!json_object_is_type(server, json_type_object)) return -5;
+  }
+  struct json_object *url;
+  gboolean remote = json_object_object_get_ex(server, "url", &url);
+  json_object_object_foreach(server, key, value) {
+    if (!strcmp(key, "type")) {
+      const char *type = server_text(value);
+      if (!type || strcmp(type, remote ? "http" : "stdio")) return -5;
+    } else if (remote ? strcmp(key, "url") : (strcmp(key, "command") && strcmp(key, "args"))) {
+      return -5;
+    }
+  }
+  if (remote) return remote_server(result, server_text(url), oauth);
+  if (oauth) return -6;
+  const char *command = server_text(json_object_object_get(server, "command"));
+  if (!command) return -5;
+  struct json_object *args;
+  if (json_object_object_get_ex(server, "args", &args)) {
+    if (!json_object_is_type(args, json_type_array)) return -5;
+    for (size_t i = 0; i < json_object_array_length(args); i++) {
+      if (!server_text(json_object_array_get_idx(args, i))) return -5;
+    }
+    json_object_object_add(result, "args", json_object_get(args));
+  }
+  return server_program(result, command);
+}
+
+static int parse_server(struct json_object *result, char *input, int oauth) {
+  if (*input == '{') {
+    struct json_tokener *parser = json_tokener_new();
+    json_tokener_set_flags(parser, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+    struct json_object *server = json_tokener_parse_ex(parser, input, strlen(input) + 1);
+    int status = import_server(result, server, oauth);
+    json_object_put(server);
+    json_tokener_free(parser);
+    return status;
+  }
+  if (oauth || g_str_has_prefix(input, "https://") || g_str_has_prefix(input, "http://"))
+    return remote_server(result, input, oauth);
+  g_auto(GStrv) argv = NULL;
+  int argc = 0;
+  if (!g_shell_parse_argv(input, &argc, &argv, NULL)) return -2;
+  struct json_object *args = json_object_new_array();
+  for (int i = 1; i < argc; ++i)
+    json_object_array_add(args, json_object_new_string(argv[i]));
+  json_object_object_add(result, "args", args);
+  return server_program(result, argv[0]);
+}
+
+int32_t host_server_command(const char *line, size_t n, int32_t oauth, char *out, size_t capacity) {
+  if (!n || memchr(line, 0, n)) return -1;
+  if (n > capacity) return -4;
+  g_autofree char *input = g_strndup(line, n);
+  struct json_object *root = json_object_new_object();
+  int32_t result = parse_server(root, g_strstrip(input), oauth);
+  if (!result) {
+    const char *json = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
+    size_t len = strlen(json);
+    result = len < capacity ? (int32_t)len : -4;
+    if (result > 0) memcpy(out, json, len);
+  }
+  json_object_put(root);
+  return result;
+}
+
+void host_server_key(char *data, size_t n) {
+  char *uuid = g_uuid_string_random();
+  size_t j = 0;
+  for (size_t i = 0; uuid[i] && j < n; i++)
+    if (uuid[i] != '-')
+      data[j++] = uuid[i];
+  g_free(uuid);
 }
 
 uint64_t host_now(void) { return time(NULL) + clock_offset(); }

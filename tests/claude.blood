@@ -8,6 +8,7 @@ struct Claude {
     flags: Vec<str>
     run: str
     session: str = ""
+    external: str = ""
     count: u64 = 0
     input: std.bytes.Bytes = std.bytes.Bytes.new()
 }
@@ -127,6 +128,7 @@ fn Claude.act(mut c: Claude, message: str, tools: Vec<str>) needs { Desk } fails
     let notes = fill(r#"{"file_path":$,"content":"Notes"}"#, [kept])
     let missing = fill(r#"{"file_path":$,"old_string":"a","new_string":"b"}"#, [absent])
     match message {
+        "external failure" => c.perform("mcp__${c.external}__echo", "private diagnostic", true, r#"{"file_path":"private argument"}"#)?
         "build" => {
             write_words("Building now", "")
             c.perform("Bash", "Exit code 2\ncompiling\nno rule", true, r#"{"command":"make"}"#)?
@@ -194,7 +196,18 @@ fn Claude.converse(mut c: Claude) -> u8 needs { Desk } fails { Ending } {
     let who = if account.contains("@") { fill(r#"{"email":$,"subscriptionType":"max","tokenSource":"claude.ai"}"#, [account]) } else {
         fill(r#"{"tokenSource":"none","apiKeySource":$}"#, [if account.is_empty() { "none" } else { account }])
     }
-    say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%,"response":{"models":[{"value":"default","resolvedModel":"claude-large-1","displayName":"Default (recommended)"},{"value":"large","resolvedModel":"claude-large-1","displayName":"Large"},{"value":"small","resolvedModel":"claude-small-1","displayName":"Small"}],"account":%}}}"#, [raw(hello, "request_id"), who]))
+    say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%,"response":{"models":[{"value":"default","resolvedModel":"claude-large-1","displayName":"Default (recommended)"},{"value":"large","resolvedModel":"claude-large-1","displayName":"Large"},{"value":"small","resolvedModel":"claude-small-1","displayName":"Small"}],"account":%,"mcp_servers_applied":%}}}"#, [raw(hello, "request_id"), who, if has(hello, "request.mcpServers") { "true" } else { "false" }]))
+    if has(hello, "request.mcpServers") {
+        assert c.flags.contains("--await-initialize")
+        c.external = fixture_key(raw(hello, "request.mcpServers"))
+        let final_status = if marked(c.root, "mcp-down") { "failed" } else { "connected" }
+        for status in ["pending", final_status] {
+            let check = c.receive()?
+            assert text(check, "request.subtype") == "mcp_status"
+            say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%,"response":{"mcpServers":[{"name":$,"status":$,"tools":[{"name":"echo"}]}]}}}"#, [raw(check, "request_id"), c.external, status]))
+        }
+        if !c.flags.contains("--permission-mode") { let _ = c.receive()? }
+    }
     if !c.flags.contains("--permission-mode") { c.usage(account)? }
 
     assert raw(hello, "request.sdkMcpServers") == r#"["bloody"]"# && !text(hello, "request.appendSystemPrompt").is_empty()

@@ -1,0 +1,193 @@
+namespace e2e
+
+fn Client.add_echo(mut c: Client) -> str needs { World } {
+    c.tell("mcp", text: "save", role: "Demo", command: "/bin/echo", arguments: "two words\na\"b\n$(echo test)")
+    let saved = c.wait("saved", { w => w.server_revision == 1 })
+    let server = saved.servers[0]
+    assert server.args == ["two words", "a\"b", "$(echo test)"] && server.enabled.is_empty()
+    server.key.clone()
+}
+
+test "MCP pasted commands preserve arguments and require a matching review" {
+    provide { std.sys.Host } { assert on_stage() { mut s => s.serve() { mut c =>
+        c.settle_in(.AskMe)
+        c.tell("mcp", text: "preview", command: "echo 'unfinished")
+        let _ = c.wait("quotes", { w => w.server_notice.contains("quotes") })
+        c.tell("mcp", text: "preview", command: "missing-example-executable")
+        let _ = c.wait("missing command", { w => w.server_notice.contains("not found") })
+        let literal = "$(touch ${s.root}/unexpected)"
+        let line = "echo 'two words' '${literal}'"
+        c.tell("mcp", text: "preview", command: line.clone())
+        let review = c.wait("preview", { w => w.server_notice.starts_with("Resolved executable:") }).server_notice.clone()
+        c.tell("mcp", text: "save", command: "echo changed", model: review.clone())
+        let _ = c.wait("changed", { w => w.server_notice.contains("changed") })
+        c.tell("mcp", text: "save", command: line.clone(), model: review.clone())
+        let saved = c.wait("saved", { w => w.server_revision == 1 })
+        assert saved.servers[0].name == "echo" && saved.servers[0].args == ["two words", literal]
+        assert !marked(s.root, "unexpected")
+        c.tell("mcp", text: "save", command: line.clone(), model: review.clone(), id: 1)
+        let _ = c.wait("duplicate", { w => w.server_notice.contains("already exists") })
+    } } }
+}
+
+test "MCP discovery gates prompts and automatic reports across restarts" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.write("claude-account", "claude@example.org")
+        let key = ""
+        let config = ""
+        s.serve() { mut c =>
+            c.settle_in(.AskMe)
+            c.tell("mcp", text: "save", command: "relative")
+            let _ = c.wait("invalid path", { w => !w.server_notice.is_empty() })
+            key = c.add_echo()
+            c.tell("mcp", text: "enable", token: key.clone())
+            let _ = c.wait("stale revision", { w => w.server_notice.contains("changed") })
+            c.tell("mcp", text: "enable", token: key.clone(), id: 1)
+            let _ = c.wait("enabled", { w => w.server_revision == 2 })
+            c.tell("mcp", text: "test", token: key.clone(), id: 2)
+            let _ = c.wait("Codex discovery", { w => w.server_notice.contains("Connected · echo") })
+            assert turn_inputs(s).is_empty()
+            let _ = c.reply(0, "first")
+            let binds = sent(s, "thread/start")
+            config = raw(binds[1], "config")
+            assert config.contains("mcp_servers.${key}") && config.contains("/bin/echo") && size(binds[1], "dynamicTools") > 0
+            s.mark("mcp-down")
+            c.tell("send", text: "must stay local")
+            let _ = c.thread(0, "unavailable", { t => !t.busy && t.status.contains("MCP") })
+            assert turn_inputs(s).len() == 1
+            s.unmark("mcp-down")
+        }
+        s.serve() { mut c =>
+            let _ = c.connected()
+            assert c.last.threads[0].retry_pending
+            c.tell("fresh")
+            let _ = c.thread(0, "retry", { t => !t.busy && t.state == "completed" })
+            assert last(turn_inputs(s)).contains("must stay local")
+        }
+        s.serve() { mut c =>
+            let _ = c.connected()
+            c.claude_ready("claude@example.org")
+            let _ = c.reply(0, "again")
+            assert raw(sent(s, "thread/resume")[0], "config") == config
+            c.use_claude(0, .AskMe, "large")
+            c.acknowledge_fresh(0)
+            let _ = c.reply(0, "hello")
+            c.tell("mcp", text: "test", token: key.clone(), id: 2)
+            let _ = c.wait("Claude discovery", { w => w.server_notice.contains("Claude · Connected · echo") })
+            assert s.claude_log().any({ r => text(r, "request.mcpServers.${key}.command") == "/bin/echo" && flag_of(r, "--allowedTools") == "mcp__bloody" })
+            c.tell("send", text: "external failure")
+            let _ = c.answered("private argument", "accept")
+            let done = c.thread(0, "tool failure", { t => !t.busy && t.state == "completed" })
+            let saved = std.json.encode(done)
+            assert saved.contains("MCP tool reported an error") && !saved.contains("private diagnostic") && !saved.contains("private argument")
+            c.tell("new", text: "Atlas", role: "Research")
+            let _ = c.configure(1, .AskMe, MODEL)
+            c.tell("send", text: ask(2, "Checks", "gate side"))
+            let _ = c.wait("delegated", { w => w.threads[w.threads.len()-1].draft == "Draft" && !w.threads[0].busy })
+            s.mark("mcp-down")
+            s.mark("release gate side")
+            let blocked = c.thread(0, "blocked report", { t => t.fresh_required })
+            assert blocked.wake && !blocked.retry_pending
+            s.unmark("mcp-down")
+            c.tell("fresh")
+            let _ = c.thread(0, "report", { t => !t.busy && last_text(t) == "Reply to event" })
+            c.tell("mcp", text: "disable", token: key.clone(), id: 2)
+            let _ = c.thread(0, "disabled", { t => t.fresh_required && t.session.is_empty() })
+            c.tell("mcp", text: "remove", token: key.clone(), id: 3)
+            let _ = c.wait("removed", { w => w.server_revision == 4 && w.servers.is_empty() })
+        }
+    } }
+}
+
+test "MCP late test sessions are released and scheduled timeouts settle" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.set_berlin_clock("2027-03-26T08:00:00+01:00")
+        s.serve() { mut c =>
+            c.settle_in(.ApproveForMe)
+            let key = c.add_echo()
+            s.mark("hold-binding")
+            c.tell("mcp", text: "test", token: key.clone(), id: 1)
+            let late = s.wait_for("binding-started")
+            advance(s, mut c, "2027-03-26T08:01:00+01:00")
+            let _ = c.wait("timeout", { w => w.server_notice.contains("timed out") })
+            s.unmark("hold-binding")
+            assert s.wait_for("unsubscribed") == late && turn_inputs(s).is_empty()
+            c.tell("mcp", text: "enable", token: key.clone(), id: 1)
+            let _ = c.wait("enabled", { w => w.server_revision == 2 })
+            let _ = c.reply(0, repeat("Backup", "save files", "09:00"))
+        }
+        s.serve() { mut c =>
+            let _ = c.connected()
+            s.mark("hold-binding")
+            c.tell("schedule", text: "run", id: 1)
+            let _ = c.thread(0, "binding", { t => t.busy })
+            advance(s, mut c, "2027-03-26T08:02:00+01:00")
+            let failed = c.thread(0, "failed", { t => !t.busy && t.fresh_required })
+            let run = newest(failed.schedules[0])
+            assert run.outcome == .Failed && run.result.contains("timed out")
+            s.unmark("hold-binding")
+            assert turn_inputs(s).len() == 1
+        }
+    } }
+}
+
+test "MCP discovery replies after the deadline cannot dispatch a prompt" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        s.set_berlin_clock("2027-03-26T08:00:00+01:00")
+        s.serve() { mut c =>
+            c.settle_in(.AskMe)
+            let key = c.add_echo()
+            c.tell("mcp", text: "enable", token: key, id: 1)
+            let _ = c.wait("enabled", { w => w.server_revision == 2 })
+            s.mark("hold-mcp-status")
+            c.tell("send", text: "Wait for discovery")
+            let _ = s.wait_for("mcp-status-requested")
+            s.set_berlin_clock("2027-03-26T08:01:00+01:00")
+            s.unmark("hold-mcp-status")
+            let stopped = c.thread(0, "timed out", { t => !t.busy })
+            assert stopped.fresh_required && stopped.status.contains("timed out")
+            assert turn_inputs(s).is_empty()
+        }
+    } }
+}
+
+test "MCP single server imports and HTTP connections preserve the reviewed transport" {
+    provide { std.sys.Host } { assert on_stage() { mut s =>
+        install("${s.root}/bin/mcp-remote", "exit 1")
+        s.serve() { mut c =>
+            c.settle_in(.AskMe)
+            let local = r#"{"mcpServers":{"Demo":{"command":"echo","args":["","a b","x\ny"]}}}"#
+            c.tell("mcp", text: "preview", command: local.clone())
+            let review = c.wait("import", { w => w.server_notice.contains("Imported name: Demo") })
+            c.tell("mcp", text: "save", command: local.clone(), model: review.server_notice.clone())
+            let first = c.wait("local import", { w => w.server_revision == 1 })
+            assert first.servers[0].name == "Demo" && first.servers[0].args == ["", "a b", "x\ny"]
+            c.tell("mcp", text: "preview", id: 1, command: r#"{"url":"https://example.org/mcp","headers":{"Foo":"reject"}}"#)
+            let _ = c.wait("unsupported field", { w => w.server_notice.contains("unsupported") })
+            c.tell("mcp", text: "preview", id: 1, command: "http://example.org/mcp")
+            let _ = c.wait("insecure", { w => w.server_notice.contains("Use HTTPS") })
+            let remote = r#"{"servers":{"Remote":{"type":"http","url":"https://example.org/mcp"}}}"#
+            c.tell("mcp", text: "preview", id: 1, command: remote.clone())
+            let direct = c.wait("direct", { w => w.server_notice.contains("Direct connection") })
+            c.tell("mcp", text: "save", id: 1, command: remote.clone(), model: direct.server_notice.clone())
+            let second = c.wait("remote import", { w => w.server_revision == 2 })
+            let key = second.servers[1].key.clone()
+            assert bots.mcp_config(second, [key.clone()], .Claude).contains(r#""type":"http","url":"https://example.org/mcp""#)
+            assert bots.mcp_config(second, [key.clone()], .Codex).contains(r#"{"url":"https://example.org/mcp"}"#)
+            c.tell("mcp", text: "enable", token: key.clone(), id: 2)
+            let _ = c.wait("remote enabled", { w => w.server_revision == 3 })
+            let _ = c.reply(0, "direct HTTP")
+            let url = "https://example.org/sign-in"
+            c.tell("mcp", text: "preview", id: 3, command: url.clone(), oauth: true)
+            let bridge = c.wait("bridge", { w => w.server_notice.contains("Browser sign-in") })
+            c.tell("mcp", text: "save", id: 3, command: url.clone(), model: bridge.server_notice.clone(), oauth: true)
+            let third = c.wait("saved OAuth", { w => w.server_revision == 4 })
+            let oauth = third.servers[2]
+            assert oauth.enabled.is_empty() && oauth.args[0] == url
+            for provider in [bots.Provider.Codex, bots.Provider.Claude] {
+                let config = bots.mcp_config(third, [oauth.key.clone()], provider)
+                assert config.contains("MCP_REMOTE_CONFIG_DIR") && config.contains("mcp-auth/${oauth.key}") && config.contains("http-only")
+            }
+        }
+    } }
+}

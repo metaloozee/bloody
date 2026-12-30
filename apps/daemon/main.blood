@@ -1,6 +1,10 @@
 namespace daemon
 
 extern service Host {
+    fn browser_env(mut output: [u8]) -> i32 = "host_browser_env"
+    fn server_command(line: [u8], oauth: i32, mut output: [u8]) -> i32 = "host_server_command"
+    fn executable(path: [u8]) -> i32 = "host_executable"
+    fn server_key(mut data: [u8]) = "host_server_key"
     fn save(data: [u8]) -> i32 = "host_save"
     fn load(mut data: [u8]) -> i32 = "host_load"
     fn next(mut data: [u8]) -> i32 = "host_next"
@@ -106,8 +110,13 @@ pub fn serve() -> i32 needs { Host } {
     if size < 0 { return 1 }
     let w = if size == 0 { bots.fresh() } else { std.json.Cursor.new(buffer.view_of()[0..size.to_u64()]).decode<bots.Workspace>() ?? { return 2 } }
     bots.restore_memory(mut w)
+    w.server_notice = ""
     w.protocol = 1
     let runtime = Runtime {}
+    let env_size = Host.browser_env(mut buffer.items.slice_mut(0,32768))
+    if env_size > 2 {
+        runtime.browser_env = std.text.from_utf8_slice(buffer.view_of()[1..env_size.to_u64() - 1]) ?? ""
+    }
     for i in 0..w.threads.len() { bots.adopt_history(mut w.threads[i]) }
     for t in w.threads { runtime.runs.push(Run { cause: bots.cause_of(t), acted: true }) }
     let running = before(w,runtime)
@@ -128,6 +137,7 @@ pub fn serve() -> i32 needs { Host } {
         let tag = buffer[0]
         let c = std.json.Cursor.new(buffer.view_of()[1..n.to_u64()])
         let seen = before(w,runtime)
+        runtime.now = Host.now()
         let streamed = tag == 80 && (val(c,"method").ends_with("/delta") || val(c,"method").ends_with("/outputDelta"))
         if tag == 67 { runtime.focused = false }
         let rpc = if tag == 85 && val(c,"op") == "focus" {
@@ -137,6 +147,8 @@ pub fn serve() -> i32 needs { Host } {
             relink(mut w,mut runtime,c)
         } else if tag == 85 && val(c,"op") == "schedule" {
             schedule_command(mut w,mut runtime,c)
+        } else if tag == 85 && val(c,"op") == "mcp" {
+            configure_server(mut w,mut runtime,c)
         } else if tag == 85 {
             handle(mut w,mut runtime,c) ?? ""
         } else if tag == 80 {
@@ -156,8 +168,20 @@ pub fn serve() -> i32 needs { Host } {
         }
         // Streamed text isn't saved, so it must not start or settle anything. The alarm is an event of its own.
         if !streamed {
+            // Settle timed-out runs before delivery, notifications and schedule history.
+            for i in 0..runtime.runs.len() {
+                if discovery_expired(runtime,i) { timeout_discovery(mut w,mut runtime,i) }
+            }
             for i in 0..w.threads.len() { bots.deliver(mut w,i) }
             apply_settings(mut w)
+            // Release retired managed sessions after settings, memory or a fresh start.
+            for i in 0..w.threads.len() {
+                let previous = runtime.loaded.lookup(i) ?? ""
+                if !previous.is_empty() && previous != w.threads[i].session && !w.threads[i].bound_servers.is_empty() {
+                    append(mut rpc,unsubscribe(mut runtime,previous))
+                    runtime.loaded.insert(i,"")
+                }
+            }
             tell_news(w,runtime,seen)
             append(mut rpc,report_back(mut w,mut runtime))
             for i in 0..w.threads.len() { bots.settle_schedule(mut w,i) }
