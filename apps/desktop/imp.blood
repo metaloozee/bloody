@@ -299,24 +299,33 @@ fn face(look: Look, pose: Pose, v: V3, painted: V3) -> V3 {
 
 fn channel(x: f32) -> u8 { (255.0 * unit(x)).to_u8() }
 
-fn pixel(s: Scene, from: V3) -> [u8; 4] {
+fn pixel(s: Scene, from: V3, wide: f32) -> [u8; 4] {
     let clear: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     let p = from
+    let nearest = from
+    let gap: f32 = 9.0
     for _ in 0..72u64 {
         let d = distance_to_imp(s, p)
+        if d < gap {
+            gap = d
+            nearest = p
+        }
         if d < 0.001 { break }
         p = v3(p.x, p.y, p.z - 0.87 * d)
-        if p.z < -1.2 { return clear }
+        if p.z < -1.2 { break }
     }
+    if gap > wide { return clear }
+    p = nearest
     let e: f32 = 0.002
-    let d = distance_to_imp(s, p)
-    if d > 0.004 { return clear }
+    let d = gap
     let n = v3(
         distance_to_imp(s, v3(p.x + e, p.y, p.z)) - d,
         distance_to_imp(s, v3(p.x, p.y + e, p.z)) - d,
         distance_to_imp(s, v3(p.x, p.y, p.z + e)) - d,
     )
     let norm = length(n)
+    let covered = if gap <= 0.004 { 1.0 } else if norm > 0.0 { unit(1.0 - gap * e / (norm * wide)) } else { 0.0 }
+    if covered <= 0.0 { return clear }
     if norm > 0.0 { n = v3(n.x / norm, n.y / norm, n.z / norm) }
     let r = offset(v3(0.0, 0.0, -1.0), n, 2.0 * n.z)
     let diffuse = unit(0.42 + 0.56 * (0.685 * n.y + 0.535 * n.z - 0.496 * n.x))
@@ -330,7 +339,7 @@ fn pixel(s: Scene, from: V3) -> [u8; 4] {
     color = offset(color, v3(1.0, 0.76, 0.74), 0.20 * light.pow(6.0) + 0.64 * light.pow(46.0) + 0.24 * light.pow(180.0))
     color = offset(color, v3(0.98, 0.46, 0.49), 0.87 * unit(0.75 * r.x + 0.45 * r.y - 0.49 * r.z).pow(14.0))
     color = face(s.look, s.pose, local(s, p), color)
-    [channel(color.x), channel(color.y), channel(color.z), 255u8]
+    [channel(color.x), channel(color.y), channel(color.z), channel(covered)]
 }
 
 pub fn render(face: u64, pose: Pose, size: u64) -> Vec<u8> {
@@ -340,7 +349,7 @@ pub fn render(face: u64, pose: Pose, size: u64) -> Vec<u8> {
     let half = (size / 2).to_f32()
     for y in 0..size {
         for x in 0..size {
-            let rgba = pixel(s, v3((x.to_f32() + 0.5 - half) * step, (half - y.to_f32() - 0.5) * step, 1.28))
+            let rgba = pixel(s, v3((x.to_f32() + 0.5 - half) * step, (half - y.to_f32() - 0.5) * step, 1.28), step)
             for k in 0..4u64 { out.push(rgba[k]) }
         }
     }
