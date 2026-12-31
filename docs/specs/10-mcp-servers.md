@@ -1,36 +1,46 @@
 # 10 · MCP servers
 
-Open a bot’s **Settings → MCP servers → Add server**. Paste one of the following and optionally supply a name. [ADR 0008](../adr/0008-provider-managed-mcp.md)
+**Tools** in the sidebar lists the servers all bots share, each with its state. A bot’s settings open the same list. [ADR 0008](../adr/0008-provider-managed-mcp.md)
 
-- **Local command** such as `npx -y @modelcontextprotocol/server-filesystem /home/me/projects`. Quotes group arguments. Bloody resolves the executable on the service PATH and passes arguments without shell expansion.
-- **Streamable HTTP URL** such as `https://example.com/mcp`. Plain HTTP works only with localhost, 127.0.0.1 or [::1]. Omit user credentials, query strings and fragments.
-- **One JSON definition** such as `{"command":"echo","args":["hello world"]}` or `{"mcpServers":{"Docs":{"type":"http","url":"https://example.com/mcp"}}}`. A single entry under `servers` also works. The map key supplies the default name. The optional type must match the transport (`stdio` or `http`). The importer rejects extra fields including headers and environment variables.
+## Add a server
 
-Review the resolved executable and arguments or the endpoint and sign-in method. Choose **Confirm & save** to create a shared, disabled definition. A rejected command or name stays in the editor. Existing command-plus-arguments clients still work.
+**Add server** asks for a command, URL or JSON in one field, then a name and any variables. Text that starts with `https://` or `http://` is a URL, anything else a command. A new server is on for every bot, including on scheduled runs. Open it to turn it off for one.
 
-## Browser sign-in
+- **Command** such as `npx -y @modelcontextprotocol/server-filesystem /home/me/projects`. Quotes group arguments. Bloody finds the program on the service’s PATH and passes arguments without a shell. The program runs as your Linux user, possibly more than once and before any tool approval.
+- **URL** of a Streamable HTTP server. Plain HTTP works only with localhost, 127.0.0.1 or [::1]. The older SSE transport isn’t supported.
+- **JSON** in the form other tools use, such as `{"mcpServers":{"Docs":{"command":"npx","args":["docs-mcp"],"env":{"KEY":"…"}}}}`. Pasting it fills in the form. Only the first server is read.
 
-For OAuth, install Node.js and make `mcp-remote` available on the service PATH (tested with `npm install -g mcp-remote@0.20.0`). Switch on **Browser sign-in (OAuth)** before review. Save, then **Test** and complete sign-in in the browser before enabling. Test allows 135 seconds for this flow. Regular turns still have a 15-second deadline.
+A command gets environment variables, a URL gets headers. A value can refer to the service’s own environment as `${NAME}` or `${NAME:-default}`. A server whose variable isn’t set doesn’t start and says which one is missing.
 
-The bridge stores credentials under `$XDG_DATA_HOME/bloody/mcp-auth/<server-key>` (default `~/.local/share/bloody/mcp-auth/<server-key>`). Both providers and all bots using that definition share the account. Create separate definitions for different accounts. Editing creates a new key and can require signing in again. To disconnect permanently, disable the server for all bots, revoke access at the remote service and remove its cache directory. Removing the definition alone leaves those credentials in place.
+## Found in your agents
 
-## Test and enable
+The list also shows servers in the user’s own Claude settings (`~/.claude.json`, for the user and each project) and Codex settings. **Add** opens the form with the definition filled in. Written-out values are left behind and must be entered again. Bloody never changes those settings. The provider keeps loading its own copy, so its bots see that server twice until it is removed there.
 
-Choose the saved server to review its connection and assignments. **Test** uses the bot’s selected provider to discover tools in a disposable session. The result appears in the server list. Testing sends no prompt. **Enable** gives the bot access, including its schedules and side threads. Work delegated between bots gets the servers enabled for every bot in the chain.
+## Secrets
 
-Only test or enable trusted servers. Discovery can contact a remote service or open a browser. The provider can run the executable as your Linux user during discovery, before any tool approval. It can start it more than once. The provider’s own tool rules and the bot’s permission mode apply to calls. Servers you configured independently in a CLI may also be available. Disable a managed server for all bots before editing or removing it.
+A value marked **Secret** goes to `mcp-secrets.json` in the data directory, in plain text, readable only by the Linux user. The desktop shows only that it is saved. Secrets are not in the workspace database, notifications or activity. The provider receives them when a session opens. Addresses, commands, arguments and other values are plain text in the workspace, so don’t put secrets there.
+
+## Sign-in
+
+A server that answers with a sign-in request shows **Sign in**, in the list and above the composer of a conversation that went without it. It opens the browser and allows 135 seconds. This needs `mcp-remote` on the service’s PATH (`npm install -g mcp-remote`, tested with 0.20.0).
+
+The bridge keeps credentials under `mcp-auth/<account>` in the data directory. All bots and both providers use that account. It survives an edit that leaves the address unchanged. **Sign out**, a new address or removing the server deletes them here. Access given at the remote service must be revoked there.
+
+## Checks
+
+After a server is saved, the service opens a disposable session with Codex, or Claude if Codex isn’t connected, and reads the server’s status and tool count. It sends no prompt. **Check again** repeats this. Every turn also updates the state.
 
 ## Sessions
 
-Changing an assignment stops affected work through the same settings flow as a model change. A conversation with an existing provider session needs confirmation to start fresh. Messages stay in Bloody. A provider must report every assigned server connected before it receives the prompt. Discovery has a 15-second deadline. If it fails, test the command, update the CLI or disable the server, then confirm a fresh session to retry a held message.
+A change applies to the next message, without confirmation. Codex can’t change a session’s servers, so the bot gets a new session with its recent messages. Claude keeps its session. Work passed between bots gets the servers that are on for every bot in the chain.
 
-- Codex receives a dotted `mcp_servers.<key>` configuration override per server at thread start or resume. The daemon checks `mcpServerStatus/list` with the thread ID before each turn and unsubscribes retired managed sessions.
-- Claude Code receives `--await-initialize` and the `mcpServers` map over stdin on every configured turn. The daemon checks `mcp_servers_applied` and polls `mcp_status` while pending. Only Bloody’s built-in server receives the internal automatic allow rule.
+A turn waits up to 15 seconds for its servers, then starts with those that connected. The thread records the missing ones. If the provider hasn’t opened the session by then, the turn fails and needs a fresh session.
 
-The reference versions are Codex CLI 0.180.0 and Claude Code 2.1.358. Older CLIs that lack these status or initialization fields can block configured turns.
+- Codex receives a dotted `mcp_servers.<key>` configuration override per server at thread start or resume. The daemon checks `mcpServerStatus/list` with the thread ID before each turn and unsubscribes retired sessions.
+- Claude Code receives `--await-initialize` and the `mcpServers` map over stdin on every turn with servers. The daemon checks `mcp_servers_applied` and polls `mcp_status` while pending. Only Bloody’s built-in server receives the internal automatic allow rule.
+
+The reference versions are Codex CLI 0.180.0 and Claude Code 2.1.358. Older CLIs that lack these fields can block turns with servers.
 
 ## Local data
 
-The daemon stores up to 32 definitions, their bot assignments and a shared revision in the existing SQLite workspace extra fields. Thread records keep the ordered keys associated with their provider sessions. A definition gets a fresh random key when saved. The daemon rejects stale revisions. Existing workspaces start with an empty registry.
-
-URLs, commands and arguments are plain text in the workspace and desktop connection. Leave out passwords and tokens. The editor limits each encoded definition to 16 KiB.
+The workspace holds up to 32 definitions of up to 16 KiB, with the bots each is off for and its last known state. Threads keep the keys their session was opened with. Saving gives a server a new key, so an old session can’t refer to a changed definition. Definitions from before servers were on by default stay off for the bots that had them off.

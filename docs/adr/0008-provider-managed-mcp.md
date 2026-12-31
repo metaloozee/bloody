@@ -16,15 +16,21 @@ At revision aeb0d6d, T3 resolves settings and thread overrides before handing a 
 
 ## Decision
 
-1. **Bloody owns configuration and assignment.** Store shared definitions in the daemon’s workspace. Require explicit opt-in per bot. Intersect grants across delegated work. Treat a changed effective set as a session change.
+1. **Bloody owns configuration and access.** Store shared definitions in the daemon’s workspace. A new server is on for every bot, and the user can turn it off for one. Work passed between bots gets only what every bot in the chain may use.
 2. **Delegate MCP client operations to the installed CLI.** Supply overrides on Codex thread binding and Claude stream initialization. Preserve Codex dynamicTools and Claude’s SDK-hosted bloody server for internal actions. Keep provider configuration files under user control.
-3. **Use native stdio and Streamable HTTP.** Normalize a pasted command, URL or single JSON definition into the same reviewed record. Supply an HTTP URL directly to Codex and an HTTP entry with an explicit type to Claude.
-4. **Delegate optional browser sign-in to mcp-remote.** Launch the installed bridge as a stdio server with HTTP-only transport. Pass the browser environment and a cache directory unique to the definition. This avoids global CLI registration and lets both providers and assigned bots use the same account. The bridge owns callback handling, token storage and refresh. A new definition key starts with an empty cache. Disabling or deleting a definition leaves the old cache and upstream grant in place.
-5. **Preserve provider permission behavior.** External tools receive no automatic Bloody allow rule. Explain local execution and remote contact at enablement. A provider may start a server during discovery before a model asks to use it.
+3. **Use native stdio and Streamable HTTP.** Normalize a command, URL or JSON definition into the same record. Supply an HTTP URL directly to Codex and an HTTP entry with an explicit type to Claude.
+4. **Keep secrets apart.** Hold secret values in an owner-only file that only the daemon reads. The desktop, the workspace and the activity log see names. Hand values to the provider in the session’s configuration, never as arguments.
+5. **Delegate browser sign-in to mcp-remote.** Launch the installed bridge as a stdio server with HTTP-only transport, a cache directory per server and the browser environment, which providers can filter out. Both providers and all bots share the account. The bridge owns callback handling, token storage and refresh.
+6. **A broken server doesn’t block work.** Start the turn with what connected within 15 seconds and show what is missing. A server without its sign-in stays out until it has one.
+7. **Preserve provider permission behavior.** External tools receive no automatic Bloody allow rule. The form says that every bot gets the server, including on scheduled runs. A provider may start a server before a model asks to use it.
+
+## Change from the first version
+
+The first version saved a server disabled and asked the user to review, test and enable it for each bot, confirming a fresh session each time. It held every message until all servers connected. That was the safer default, but it took too many steps to add one tool, and one broken server stopped a bot. Decisions 1 and 6 replace it. The cost is that a new server reaches bots that run unattended, so the form says so. Servers from the first version stay off for the bots that had them off.
 
 ## Consequences
 
-Only browser sign-in needs Node.js and mcp-remote, which opens a temporary callback listener. Provider updates can change control messages, status semantics or tool visibility. Each adapter needs independent compatibility tests. A per-turn Claude process can repeat startup costs and a shared Codex process needs verified thread cleanup. An assignment controls the configuration Bloody supplies. It cannot constrain every tool independently available to the user’s CLI.
+Only browser sign-in needs Node.js and mcp-remote, which opens a temporary callback listener. Provider updates can change control messages, status semantics or tool visibility. Each adapter needs independent compatibility tests. A per-turn Claude process can repeat startup costs and a shared Codex process needs verified thread cleanup. Turning a server off controls the configuration Bloody supplies. It cannot constrain every tool independently available to the user’s CLI, and a server added in both places reaches that provider’s bots twice.
 
 Direct resource browsing, uniform per-call enforcement, centrally managed sign-in or sharing a connection across providers would justify revisiting a daemon-owned MCP client or gateway.
 

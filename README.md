@@ -20,7 +20,7 @@ Then open **Bloody** from the application menu. Opening it again brings the open
 6. Close the window to leave active work running, then reopen Bloody to reconnect to the background service. A desktop notification tells you when a bot finishes, fails or needs a decision, and opens the right conversation. [Notifications](docs/specs/05-notifications.md) One desktop connection is active at a time.
 7. Click a file card to preview what a bot wrote. The terminal icon in the header shows the commands the bot ran, their output and what was approved. [Views](docs/specs/09-views.md)
 8. Choose light, dark or your system’s setting under **Appearance** in the sidebar.
-9. Open a bot’s **Settings → MCP servers** to add, test and enable local stdio tools. Commands and arguments are stored in plain text. [MCP servers](docs/specs/10-mcp-servers.md)
+9. Open **Tools** in the sidebar to give your bots MCP servers. Add one yourself, or take one Bloody found in your Claude or Codex settings. Every bot can use it until you turn it off for one. [MCP servers](docs/specs/10-mcp-servers.md)
 
 ## Build and verify
 
@@ -44,7 +44,7 @@ sudo add-apt-repository ppa:kisak/kisak-mesa && sudo apt upgrade
 
 ## Local data
 
-The service uses a SQLite database at `$XDG_DATA_HOME/bloody/workspace.sqlite`, defaulting to `~/.local/share/bloody/workspace.sqlite`. It contains conversations, bot profiles, saved memory, the end of recent command output, account identifiers and provider session references in plain text. Codex and Claude Code manage credentials and their own session files. All bots share the sibling `work/` directory as their working directory.
+The service uses a SQLite database at `$XDG_DATA_HOME/bloody/workspace.sqlite`, defaulting to `~/.local/share/bloody/workspace.sqlite`. It contains conversations, bot profiles, saved memory, the end of recent command output, account identifiers and provider session references in plain text. Secret values for MCP servers are in `mcp-secrets.json` beside it, also in plain text and readable only by your Linux user. Codex and Claude Code manage credentials and their own session files. All bots share the sibling `work/` directory as their working directory.
 
 If upgrading from the original Linux preview, stop the old background service before opening the new desktop. [Upgrade steps](docs/specs/04-persistence.md#upgrade-from-the-preview)
 

@@ -19,7 +19,7 @@ Reconnecting Claude checks the account and models and leaves its work running.
 
 ## MCP servers
 
-Both providers can also use local stdio servers the user enables for a bot in Bloody. The provider starts the programs and calls their tools. [MCP servers](10-mcp-servers.md)
+Both providers can also use the MCP servers the user adds in Bloody, local or remote. The provider connects to them and calls their tools. A call that needs approval shows the server’s name and the tool, whichever provider asks. Codex sends that request as an `mcpServer/elicitation/request` marked `mcp_tool_call`. Bloody declines any other elicitation, because it can’t show the form. [MCP servers](10-mcp-servers.md)
 
 ## Permissions
 

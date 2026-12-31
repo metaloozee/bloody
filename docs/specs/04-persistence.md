@@ -20,6 +20,10 @@ Two records use the `extra` column of `messages` and `threads`:
 
 The service commits each durable update before dispatching its provider request. SQLite uses write-ahead logging and foreign keys. Streamed reply fragments are provisional and never start work. The serialized workspace view has a 16 MiB service buffer.
 
+## Secrets
+
+Secret values for MCP servers are in `mcp-secrets.json` beside the database, in plain text with mode 0600. The database and the desktop hold only their names. The service writes the file before the server that needs it, and removes values no server uses once the workspace is saved. If the file can’t be read, the servers that need it stop working until the values are entered again. [MCP servers](10-mcp-servers.md)
+
 ## Upgrades
 
 The service upgrades the database when it starts, in one transaction, and leaves it untouched if anything fails. Version 2 rebuilds `threads` and `messages` so that two bots can write in one thread. Before upgrading a version 1 database the service copies it to `workspace.sqlite.v1` beside the original. The copy gets that name only once it is complete. The copy holds the same plain-text data. Delete it once you no longer need it. To go back, stop `bloodyd`, put the copy in place of `workspace.sqlite`, remove any `-wal` and `-shm` files and start the older binaries.
