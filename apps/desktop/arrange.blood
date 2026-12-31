@@ -262,7 +262,7 @@ fn State.arrange_marks(mut s: State, width: f32) needs { Host } {
 fn Edit.arrange(mut e: Edit, ruler: Ruler, width: f32, view: f32, t: Face) {
     if e.fitted && e.width == width { return }
     e.width = width
-    e.rows = ruler.wrap(e.text, width, t)
+    e.rows = ruler.wrap(e.shown(), width, t)
     e.fitted = true
     let line = t.line()
     let y = row_at(e.rows, e.caret).to_f32() * line

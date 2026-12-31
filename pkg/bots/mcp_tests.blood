@@ -1,16 +1,103 @@
 namespace bots
 
-test "managed MCP access follows the whole chain of bots" {
+priv fn no_values() -> Map<str,str> { Map.new<str,str>() }
+
+test "a server is on for every bot until one in the chain has it off" {
     let w = fresh()
     w.threads.push(Thread { name: "Scout", instructions: "" })
-    w.servers.push(McpServer { key: "ext_a", name: "A", command: "/bin/a", enabled: [0] })
-    w.servers.push(McpServer { key: "ext_b", name: "B", command: "/bin/b", enabled: [1] })
-    w.servers.push(McpServer { key: "ext_both", name: "Both", command: "/bin/c", enabled: [0,1] })
+    w.servers.push(McpServer { key: "ext_a", name: "A", command: "/bin/a", off: [1] })
+    w.servers.push(McpServer { key: "ext_b", name: "B", command: "/bin/b", off: [0] })
+    w.servers.push(McpServer { key: "ext_both", name: "Both", command: "/bin/c" })
     let side = open_side(mut w,0,"Research")
     let task = open_side(mut w,side,"Ask Scout")
     w.threads[task].owner = 2
-    assert mcp_servers(w,side) == mcp_servers(w,0)
-    assert mcp_servers(w,1).len() == 2
+    assert mcp_servers(w,side) == ["ext_a", "ext_both"]
+    assert mcp_servers(w,1) == ["ext_b", "ext_both"]
     assert mcp_servers(w,task) == ["ext_both"]
-    assert mcp_config(w,[],.Claude).is_empty()
+    assert mcp_config(w,[],.Claude,"",no_values()).is_empty()
+}
+
+test "servers saved before they were on for everyone stay off where they were off" {
+    let w = std.json.decode<Workspace>(r#"{"threads":[{"name":"Chief","instructions":""},{"name":"Scout","instructions":""}],"server_revision":3,"servers":[{"key":"ext_a","name":"A","command":"/bin/a","url":"","args":[],"auth_root":"","enabled":[1]}]}"#) ?? fresh()
+    adopt_servers(mut w)
+    adopt_servers(mut w)
+    assert mcp_servers(w,0).is_empty() && mcp_servers(w,1) == ["ext_a"]
+    w.servers.push(McpServer { key: "ext_new", name: "New", command: "/bin/b" })
+    adopt_servers(mut w)
+    assert mcp_servers(w,0) == ["ext_new"]
+}
+
+test "a server that needs a sign-in stays out of a session until it has one" {
+    let w = fresh()
+    w.servers.push(McpServer { key: "ext_a", name: "A", url: "https://example.org/mcp", state: .SignIn })
+    assert mcp_servers(w,0).is_empty() && mcp_allowed(w,0) == ["ext_a"]
+    w.servers[0].auth_root = "/auth"
+    w.servers[0].state = .Connected
+    assert mcp_servers(w,0).is_empty()
+    w.servers[0].signed_in = true
+    assert mcp_servers(w,0) == ["ext_a"]
+}
+
+test "each provider gets variables and headers under its own names" {
+    let w = fresh()
+    w.servers.push(McpServer { key: "ext_l", name: "Local", command: "/bin/a", variables: [McpVariable { name: "KEY", secret: true, saved: true }] })
+    w.servers.push(McpServer { key: "ext_r", name: "Remote", url: "https://example.org/mcp?team=1", variables: [McpVariable { name: "X-Team", value: "red" }] })
+    let values = no_values()
+    values.insert("ext_l/KEY","hush")
+    assert mcp_config(w,["ext_l"],.Claude,"",values) == r#","mcpServers":{"ext_l":{"type":"stdio","command":"/bin/a","args":[],"env":{"KEY":"hush"}}}"#
+    assert mcp_config(w,["ext_r"],.Codex,"",values) == r#","config":{"mcp_servers.ext_r":{"url":"https://example.org/mcp?team=1","http_headers":{"X-Team":"red"}}}"#
+    assert mcp_config(w,["ext_r"],.Claude,"",values).contains(r#""headers":{"X-Team":"red"}"#)
+}
+
+test "a signed-in server keeps its headers out of the bridge's arguments" {
+    let w = fresh()
+    w.servers.push(McpServer { key: "ext_r", name: "Remote", url: "https://example.org/mcp", command: "/bin/bridge", auth_root: "/auth", account: "ext_first", variables: [McpVariable { name: "X-Team", secret: true, saved: true }] })
+    let values = no_values()
+    values.insert("ext_r/X-Team","hush")
+    let config = mcp_config(w,["ext_r"],.Codex,"",values)
+    let c = std.json.Cursor.new("{${config[1..config.len()]}}")
+    let entry = (c.field("config") ?? c).field("mcp_servers.ext_r") ?? c
+    let args = std.text.from_utf8_slice((entry.field("args") ?? c).raw() ?? "") ?? ""
+    assert args.contains("https://example.org/mcp") && !args.contains("hush")
+    assert config.contains("/auth/ext_first") && config.contains("hush")
+}
+
+test "a pasted definition keeps its values and marks them secret" {
+    let .Some(found) = pasted_server(r#"{"mcpServers":{"GitHub":{"type":"http","url":"https://example.org/mcp","headers":{"Authorization":"Bearer abc","X-Team":"${TEAM}"}}}}"#) else {
+        assert false
+        return
+    }
+    assert found.name == "GitHub" && found.url == "https://example.org/mcp" && found.problem.is_empty()
+    assert found.variables == [McpVariable { name: "Authorization", value: "Bearer abc", secret: true }, McpVariable { name: "X-Team", value: "$${TEAM}" }]
+    assert pasted_server("{}") is .None && pasted_server("{ nonsense") is .None
+    let .Some(bare) = pasted_server(r#"{"command":"npx","args":["-y","a b"]}"#) else {
+        assert false
+        return
+    }
+    assert bare.command == "npx" && bare.args == ["-y", "a b"]
+}
+
+test "servers found in an agent's settings leave their secrets behind" {
+    let claude = found_servers(std.json.Cursor.new(r#"{"db":{"command":"db","env":{"KEY":"hush","HOST":"${HOST}"}},"old":{"type":"sse","url":"https://example.org/sse"}}"#),"Claude",.LeaveOut)
+    assert claude[0].variables == [McpVariable { name: "KEY", secret: true }, McpVariable { name: "HOST", value: "$${HOST}" }]
+    assert claude[1].problem == "SSE isn’t supported"
+    let codex = found_servers(std.json.Cursor.new(r#"{"db":{"command":"db","args":[],"env":{"KEY":"hush"}},"web":{"url":"https://example.org","bearer_token_env_var":"TOKEN","env_http_headers":{"X-Team":"TEAM"}}}"#),"Codex",.LeaveOut)
+    assert codex[1].variables == [McpVariable { name: "X-Team", value: "$${TEAM}" }, McpVariable { name: "Authorization", value: "Bearer $${TOKEN}" }]
+    let all = claude.clone()
+    merge_found(mut all,codex)
+    assert all.len() == 3 && all[0].from == "Claude and Codex"
+}
+
+test "references take their value from the environment, then their default" {
+    let environment = no_values()
+    environment.insert("TOKEN","abc")
+    assert expand("Bearer $${TOKEN}",environment).text == "Bearer abc"
+    assert expand("$${env:TOKEN}-$${PORT:-80}",environment).text == "abc-80"
+    assert expand("$${GONE}",no_values()).unset == "GONE"
+    assert expand("cost $$5 $${not a name}",no_values()).text == "cost $$5 $${not a name}"
+}
+
+test "names of variables and headers are checked" {
+    assert is_variable_name("API_KEY") && !is_variable_name("1KEY") && !is_variable_name("A-B") && !is_variable_name("")
+    assert is_header_name("X-Api-Key") && !is_header_name("X Key") && !is_header_name("Ключ") && !is_header_name("")
 }

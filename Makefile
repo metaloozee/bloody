@@ -42,7 +42,7 @@ build/bloody: $(wildcard apps/desktop/*.blood apps/desktop/*.c apps/desktop/icon
 	mkdir -p build
 	blood build desktop.main -o $@
 
-build/bloodyd: apps/daemon/host.c apps/daemon/agent.c apps/daemon/agent.h apps/daemon/child.c apps/daemon/child.h apps/daemon/notify.c apps/daemon/notify.h apps/daemon/workspace_store.c apps/daemon/workspace_store.h build/service.a
+build/bloodyd: apps/daemon/host.c apps/daemon/agent.c apps/daemon/agent.h apps/daemon/child.c apps/daemon/child.h apps/daemon/notify.c apps/daemon/notify.h apps/daemon/servers.c apps/daemon/servers.h apps/daemon/workspace_store.c apps/daemon/workspace_store.h build/service.a
 	$(CC) $(CFLAGS) $(filter-out %.h,$^) $(SYS_LIBS) $(LDLIBS) -o $@
 
 build/notifications: tests/notifications.c

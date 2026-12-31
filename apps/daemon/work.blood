@@ -3,6 +3,11 @@ namespace daemon
 priv struct Runtime {
     browser_env: str = ""
     probe: ServerTest = ServerTest {}
+    secrets: Vec<Secret> = []
+    environment: Map<str,str> = Map.new()
+    values: Map<str,str> = Map.new()
+    unset: Vec<str> = []
+    scan_id: u64 = 0
     now: u64 = 0
     runs: Vec<Run> = []
     loaded: Map<u64,str> = Map.new()
@@ -148,6 +153,8 @@ priv fn disconnected(mut w: bots.Workspace, mut runtime: Runtime, reason: str) {
     runtime.connection_id = 0
     runtime.phase = ""
     runtime.loaded = Map.new()
+    if runtime.probe.provider == .Codex { runtime.probe = ServerTest {} }
+    runtime.scan_id = 0
     cut_off(mut w,mut runtime,.Codex)
 }
 
@@ -158,8 +165,9 @@ priv fn can_dispatch(w: bots.Workspace, i: u64) -> bool {
 
 priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, cause: bots.Cause) -> str {
     // A session can't gain tools, so replace one that lacks them. The new one gets the recent messages.
-    let keys = bots.mcp_servers(w,i)
-    if w.threads[i].tools < bots.tool_version || w.threads[i].bound_servers != keys { w.threads[i].session = "" }
+    let keys = session_servers(w,runtime,i)
+    let rebinds = w.threads[i].provider == .Codex && w.threads[i].bound_servers != keys
+    if w.threads[i].tools < bots.tool_version || rebinds { w.threads[i].session = "" }
     w.threads[i].bound_servers = move keys
     runtime.runs[i] = Run { cause: cause, fresh: w.threads[i].session.is_empty() }
     if bots.on_task(w.threads[i]) || w.threads[i].report != .Settled { w.threads[i].report = .Due }
@@ -181,12 +189,13 @@ priv fn begin(mut w: bots.Workspace, mut runtime: Runtime, i: u64, cause: bots.C
     }
     let id = request_id(mut runtime)
     runtime.runs[i].bind_id = id
-    codex.bind(w.threads[i],bots.brief(w,i),id,bots.mcp_config(w,w.threads[i].bound_servers,.Codex,runtime.browser_env))
+    codex.bind(w.threads[i],bots.brief(w,i),id,bots.mcp_config(w,w.threads[i].bound_servers,.Codex,runtime.browser_env,runtime.values))
 }
 
 /// The message a turn sends, now that its session is open.
 priv fn start_message(mut w: bots.Workspace, mut runtime: Runtime, i: u64) -> str {
     runtime.runs[i].discovery = Discovery {}
+    w.threads[i].missing_servers = missing_servers(w,i)
     runtime.runs[i].bind_id = 0
     w.threads[i].status = "Working…"
     w.threads[i].reporting = w.threads[i].wake
@@ -432,7 +441,7 @@ priv fn apply_settings(mut w: bots.Workspace) {
             if bots.owner_of(w,j) == i {
                 w.threads[j].provider = provider
                 w.threads[j].model = model.clone()
-            } else if w.threads[j].permission == access && w.threads[j].bound_servers == bots.mcp_servers(w,j) { continue }
+            } else if w.threads[j].permission == access { continue }
             w.threads[j].permission = access
             if !w.threads[j].session.is_empty() {
                 w.threads[j].session = ""

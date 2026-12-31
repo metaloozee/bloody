@@ -107,7 +107,7 @@ fn State.read_lines(mut s: State, mut inbox: std.bytes.Bytes) needs { std.sys.Ne
         return
     }
     let c = std.json.Cursor.new(latest)
-    if (c.u64_or("protocol", 0) ?? 0u64) != 1 {
+    if (c.u64_or("protocol", 0) ?? 0u64) != 2 {
         s.cut_off(OLDER)
         return
     }

@@ -194,7 +194,11 @@ fn fields_shown(s: State) -> Vec<(Field, f32, FieldLook)> {
     }
     if s.top() is .Some(.EditServer) {
         all.push((.Name, card, s.box_look(32.0)))
-        all.push((.About, card, s.box_look(72.0)))
+        all.push((.About, card, s.box_look(52.0)))
+        for i in 0..s.form.variables.len() {
+            all.push((.VariableName(i), VARIABLE_NAME, s.box_look(32.0)))
+            all.push((.VariableValue(i), card - VARIABLE_NAME - CONTROL - 8.0, s.box_look(32.0)))
+        }
     }
     if s.top() is .Some(.Remember) { all.push((.Memory, card, s.box_look(104.0))) }
     all
@@ -208,7 +212,7 @@ fn State.arrange_fields(mut s: State) -> bool {
         let inner = width - look.left - look.right
         let old = (e.scroll, e.width, e.rows.len())
         if e.rows.is_empty() { e.fitted = false }
-        let rows = if e.fitted && e.width == inner { e.rows.len() } else { s.ruler.wrap(e.text, inner, t).len() }
+        let rows = if e.fitted && e.width == inner { e.rows.len() } else { s.ruler.wrap(e.shown(), inner, t).len() }
         let view = most(look.least - look.top - look.bottom, least(rows.to_f32() * t.line(), look.tallest - look.top - look.bottom))
         e.arrange(s.ruler, inner, view, t)
         e.settle(view, t)
@@ -219,6 +223,8 @@ fn State.arrange_fields(mut s: State) -> bool {
             .Name => s.form.name = move e
             .About => s.form.about = move e
             .Memory => s.form.memory = move e
+            .VariableName(i) => s.form.variables[i].name = move e
+            .VariableValue(i) => s.form.variables[i].value = move e
         }
     }
     changed
@@ -252,7 +258,7 @@ fn State.address_of(s: State, id: ui.Id) -> str {
 
 fn State.tip_for(s: State, id: ui.Id) -> str {
     for side in [false, true] { if id == Area.Talk(side).id().child("jump").child("ground").child("button") { return "Jump to latest" } }
-    let named: [(str, str); 14] = [
+    let named: [(str, str); 15] = [
         ("app/panes/main/header/tools/activity", "Activity"),
         ("app/panes/aux/side/header/tools/activity", "Activity"),
         ("app/panes/main/header/tools/settings", "Settings"),
@@ -265,6 +271,7 @@ fn State.tip_for(s: State, id: ui.Id) -> str {
         ("app/panes/sidebar/column/links/new", "New bot"),
         ("app/panes/sidebar/column/links/usage", "Usage"),
         ("app/panes/sidebar/column/links/appearance", "Appearance"),
+        ("app/panes/sidebar/column/links/tools", "Tools"),
         ("app/panes/main/body/dock/recover", ""),
         ("app/panes/aux/side/header/tools/share", ""),
     ]
@@ -372,6 +379,11 @@ fn State.look(s: State) -> Look {
     for path in ["app/sheet/middle/card/who/field/name", "app/sheet/middle/card/role/about", "app/sheet/middle/card/memory"] {
         if s.hovered == place(path) { return .Words }
     }
+    if s.top() is .Some(.EditServer) {
+        let form = Area.Upper.id().child("view").child("all")
+        if s.hovered == form.child("place").child("line") || s.hovered == form.child("title").child("name") { return .Words }
+        for i in 0..s.form.variables.len() { if s.hovered == variable_id(i).child("left").child("name") || s.hovered == variable_id(i).child("right").child("value") { return .Words } }
+    }
     if s.hovered.is_none() || is_backdrop(s.hovered) || ALL_AREAS.any({ area => area.id() == s.hovered }) { .Arrow } else { .Hand }
 }
 
@@ -420,6 +432,16 @@ fn State.learn(mut s: State, window: ui.Window, text: str) needs { ui.WindowHost
 }
 
 fn State.learn_workspace(mut s: State, window: ui.Window) needs { ui.WindowHost } {
+    for server in s.w.servers {
+        s.learn(window, "${server.name}${server.command}${server.url}${server.problem}")
+        for arg in server.args { s.learn(window, arg) }
+        for v in server.variables { s.learn(window, "${v.name}${v.value}") }
+    }
+    for found in s.w.found {
+        s.learn(window, "${found.name}${found.command}${found.url}${found.problem}")
+        for arg in found.args { s.learn(window, arg) }
+        for v in found.variables { s.learn(window, "${v.name}${v.value}") }
+    }
     for i in 0..s.w.threads.len() {
         let t = s.w.threads[i].clone()
         s.learn(window, "${t.name}${t.draft}${t.status}${t.action}${t.unsent}")

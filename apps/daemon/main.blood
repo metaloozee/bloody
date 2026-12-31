@@ -2,8 +2,14 @@ namespace daemon
 
 extern service Host {
     fn browser_env(mut output: [u8]) -> i32 = "host_browser_env"
-    fn server_command(line: [u8], oauth: i32, mut output: [u8]) -> i32 = "host_server_command"
-    fn executable(path: [u8]) -> i32 = "host_executable"
+    fn environment(mut output: [u8]) -> i32 = "host_environment"
+    fn server_command(line: [u8], mut output: [u8]) -> i32 = "host_server_command"
+    fn server_url(url: [u8]) -> i32 = "host_server_url"
+    fn load_secrets(mut output: [u8]) -> i32 = "host_load_secrets"
+    fn save_secrets(data: [u8]) -> i32 = "host_save_secrets"
+    fn account_root(mut output: [u8]) -> i32 = "host_account_root"
+    fn forget_account(name: [u8]) -> i32 = "host_forget_account"
+    fn claude_servers(mut output: [u8]) -> i32 = "host_claude_servers"
     fn server_key(mut data: [u8]) = "host_server_key"
     fn save(data: [u8]) -> i32 = "host_save"
     fn load(mut data: [u8]) -> i32 = "host_load"
@@ -110,9 +116,13 @@ pub fn serve() -> i32 needs { Host } {
     if size < 0 { return 1 }
     let w = if size == 0 { bots.fresh() } else { std.json.Cursor.new(buffer.view_of()[0..size.to_u64()]).decode<bots.Workspace>() ?? { return 2 } }
     bots.restore_memory(mut w)
+    bots.adopt_servers(mut w)
     w.server_notice = ""
-    w.protocol = 1
+    w.server_reply = 0
+    w.protocol = 2
     let runtime = Runtime {}
+    load_secrets(mut runtime)
+    fill_variables(mut w,mut runtime)
     let env_size = Host.browser_env(mut buffer.items.slice_mut(0,32768))
     if env_size > 2 {
         runtime.browser_env = std.text.from_utf8_slice(buffer.view_of()[1..env_size.to_u64() - 1]) ?? ""
@@ -128,6 +138,7 @@ pub fn serve() -> i32 needs { Host } {
     bots.date_work(mut w,Host.now())
     let startup = std.json.encode(w)
     if Host.save(startup) == 0 { return 4 }
+    drop_unused_secrets(w,mut runtime)
     tell_news(w,runtime,running)
     if !initialize.is_empty() { Host.rpc(initialize) }
     carry_out(mut runtime)
@@ -139,7 +150,10 @@ pub fn serve() -> i32 needs { Host } {
         let seen = before(w,runtime)
         runtime.now = Host.now()
         let streamed = tag == 80 && (val(c,"method").ends_with("/delta") || val(c,"method").ends_with("/outputDelta"))
-        if tag == 67 { runtime.focused = false }
+        if tag == 67 {
+            runtime.focused = false
+            w.found = []
+        }
         let rpc = if tag == 85 && val(c,"op") == "focus" {
             focus(w,mut runtime,c)
             continue
@@ -170,14 +184,14 @@ pub fn serve() -> i32 needs { Host } {
         if !streamed {
             // Settle timed-out runs before delivery, notifications and schedule history.
             for i in 0..runtime.runs.len() {
-                if discovery_expired(runtime,i) { timeout_discovery(mut w,mut runtime,i) }
+                if discovery_expired(runtime,i) { append(mut rpc,expire_discovery(mut w,mut runtime,i)) }
             }
             for i in 0..w.threads.len() { bots.deliver(mut w,i) }
             apply_settings(mut w)
             // Release retired managed sessions after settings, memory or a fresh start.
             for i in 0..w.threads.len() {
                 let previous = runtime.loaded.lookup(i) ?? ""
-                if !previous.is_empty() && previous != w.threads[i].session && !w.threads[i].bound_servers.is_empty() {
+                if !previous.is_empty() && previous != w.threads[i].session {
                     append(mut rpc,unsubscribe(mut runtime,previous))
                     runtime.loaded.insert(i,"")
                 }
@@ -188,9 +202,17 @@ pub fn serve() -> i32 needs { Host } {
             append(mut rpc,tick(mut w,mut runtime))
         }
         bots.date_work(mut w,Host.now())
+        let found = std.mem.take(mut w.found)
         let state = std.json.encode(w)
         if state.len() > buffer.len() { return 4 }
-        if !streamed && Host.save(state) == 0 { return 4 }
+        if !streamed {
+            if Host.save(state) == 0 { return 4 }
+            drop_unused_secrets(w,mut runtime)
+        }
+        if !found.is_empty() {
+            w.found = move found
+            state = std.json.encode(w)
+        }
         Host.publish(state)
         if !rpc.is_empty() { Host.rpc(rpc) }
         carry_out(mut runtime)

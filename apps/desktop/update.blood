@@ -82,25 +82,18 @@ fn State.view(mut s: State, kind: Viewing, owner: u64, path: str, mut cmds: ui.C
 }
 
 fn State.take(mut s: State, move w: bots.Workspace) {
-    let preview = w.server_notice.starts_with("Resolved executable:") || w.server_notice.starts_with("Streamable HTTP:")
-    if s.top() is .Some(.EditServer) {
-        if s.form.server_waiting && preview {
-            s.form.server_preview = w.server_notice.clone()
-            s.form.server_waiting = false
-        } else if s.form.server_saving && w.server_revision != s.form.server_revision && w.server_notice.is_empty() {
-            let _ = s.sheets.pop() ?? .EditServer
-            s.aimed = s.before.pop() ?? ui.Id.none()
-            if s.top() is .Some(.Server(_)) {
+    if s.top() is .Some(.EditServer) && s.form.server_attempt != 0 && w.server_reply == s.form.server_attempt {
+        s.form.server_attempt = 0
+        s.form.server_problem = w.server_notice.clone()
+        if w.server_notice.is_empty() {
+            s.form.variables.clear()
+            while s.sheets.len() > 1 && s.top() is .Some(sheet) && sheet != .Servers {
                 let _ = s.sheets.pop() ?? .EditServer
                 s.aimed = s.before.pop() ?? ui.Id.none()
             }
-        } else if !w.server_notice.is_empty() && !preview {
-            s.form.server_waiting = false
-            s.form.server_saving = false
         }
     }
     s.w = move w
-    if preview { s.w.server_notice = "" }
     s.ready = true
     s.notice = ""
     if s.selected >= s.w.threads.len() { s.selected = 0 }
@@ -133,6 +126,11 @@ fn State.take(mut s: State, move w: bots.Workspace) {
     }
     s.recovering = false
     for i in 0..s.sheets.len() {
+        if s.sheets[i] is .Server(key) && s.server(key) is .None {
+            s.sheets.truncate(i)
+            s.before.truncate(i)
+            break
+        }
         if s.sheets[i] is .Schedule(id) {
             if id == 0 || id > s.w.threads[s.selected].schedules.len() {
                 s.sheets.truncate(i)
@@ -173,7 +171,7 @@ fn State.top(s: State) -> Option<Sheet> { if s.sheets.is_empty() { .None } else 
 
 fn State.show(mut s: State, move sheet: Sheet, mut cmds: ui.Cmds<Msg>) {
     if !s.ready || (s.sheets.is_empty() && sheet == .Model) { return }
-    if sheet is .Server(at) && at >= s.w.servers.len() { return }
+    if sheet is .Server(key) && s.server(key) is .None { return }
     s.menu = false
     s.tip = ""
     s.before.push(s.focus)
@@ -183,27 +181,12 @@ fn State.show(mut s: State, move sheet: Sheet, mut cmds: ui.Cmds<Msg>) {
         s.form = Form { face: imp.automatic(s.w.threads.len()), provider: t.provider, model: if known { t.model.clone() } else { "" } }
     } else if sheet == .Settings {
         s.form = Form { face: s.face_of(s.selected), provider: t.provider, model: t.model.clone(), mode: t.permission }
-    } else if sheet is .Server(at) {
-        s.form.server_key = s.w.servers[at].key.clone()
-        s.form.server_revision = s.w.server_revision
+    } else if sheet is .Server(key) {
+        s.form.server_key = key.clone()
+    } else if sheet == .Servers {
+        s.ask(Request { op: "mcp", index: 0, text: "scan" })
     } else if sheet == .EditServer {
-        s.form.server_oauth = false
-        s.form.name = Edit { limit: 128 }
-        s.form.about = Edit { limit: 32768 }
-        s.form.server_preview = ""
-        s.form.server_waiting = false
-        s.form.server_saving = false
-        if s.top() is .Some(.Server(at)) {
-            let server = s.w.servers[at]
-            s.form.name.set(server.name)
-            let command = shell_word(server.command)
-            for arg in server.args { command.push(" ${shell_word(arg)}") }
-            s.form.server_oauth = !server.auth_root.is_empty()
-            s.form.about.set(if server.url.is_empty() { command } else { server.url.clone() })
-        } else {
-            s.form.server_key = ""
-            s.form.server_revision = s.w.server_revision
-        }
+        s.start_server_form()
     } else if sheet == .Remember {
         s.form.memory = Edit { limit: 2000 }
         s.form.always = false
@@ -221,7 +204,7 @@ fn State.first_focus(s: State) -> ui.Id {
     match sheet {
         .NewBot => place("app/sheet/middle/card/who/field/name")
         .Settings => place("app/sheet/middle/card/who/portrait")
-        .EditServer => place("app/sheet/middle/card/command")
+        .EditServer => place("app/sheet/middle/card/upper/view/all/place/line")
         .Remember => place("app/sheet/middle/card/memory")
         .Portrait => place("app/sheet/middle/card/imps").child("row").index((s.form.face - 1) / IMPS_IN_ROW).child("imp").index(s.form.face)
         .Model => place("app/sheet/middle/card/upper/view/all").child("model").index(s.chosen_model())
@@ -317,7 +300,7 @@ fn State.agree(mut s: State, mut cmds: ui.Cmds<Msg>) {
                 s.confirm(.Change, mut cmds)
             } else { s.save_settings(mut cmds) }
         }
-        .EditServer => s.server_request(if s.form.server_preview.is_empty() { "preview" } else { "save" }, mut cmds)
+        .EditServer => s.save_server()
         .Remember => {
             s.ask(Request { op: "remember", index: s.selected, text: s.form.memory.text.clone(), always: s.form.always })
             s.dismiss(mut cmds)
@@ -325,10 +308,10 @@ fn State.agree(mut s: State, mut cmds: ui.Cmds<Msg>) {
         .Confirm(ask) => {
             s.dismiss(mut cmds)
             match ask {
-                .EnableServer => s.server_request("enable", mut cmds)
-                .DisableServer => s.server_request("disable", mut cmds)
-                .RemoveServer => s.server_request("remove", mut cmds)
-                .TestServer => s.server_request("test", mut cmds)
+                .RemoveServer => {
+                    s.ask(Request { op: "mcp", index: 0, text: "remove", token: s.form.server_key.clone() })
+                    if s.top() is .Some(.Server(_)) { s.dismiss(mut cmds) }
+                }
                 .FullAccess => {
                     s.form.agreed_full = true
                     s.agree(mut cmds)
@@ -397,7 +380,7 @@ fn State.field(mut s: State, field: Field, change: Change) {
     let edit: Edit = s.edit(field).to_owned()
     let changed = edit.apply(change)
     if !(change is .Scroll(_)) { edit.fitted = false }
-    if changed { edit.rows = s.ruler.wrap(edit.text, edit.width, field.face()) }
+    if changed { edit.rows = s.ruler.wrap(edit.shown(), edit.width, field.face()) }
     match field {
         .Composer(i) => {
             s.chats[i].edit = move edit
@@ -406,13 +389,10 @@ fn State.field(mut s: State, field: Field, change: Change) {
         .Name => s.form.name = move edit
         .About => {
             s.form.about = move edit
-            if s.top() is .Some(.EditServer) && changed {
-                s.form.server_preview = ""
-                s.form.server_waiting = false
-                s.form.server_oauth = s.form.server_oauth && remote_input(s.form.about.text)
-                s.w.server_notice = ""
-            }
+            if s.top() is .Some(.EditServer) && changed { s.read_server_line() }
         }
+        .VariableName(i) => if i < s.form.variables.len() { s.form.variables[i].name = move edit }
+        .VariableValue(i) => if i < s.form.variables.len() { s.form.variables[i].value = move edit }
         .Memory => s.form.memory = move edit
     }
     if changed { s.rearranged = true }
@@ -549,13 +529,13 @@ fn State.answer(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Jump(area) => s.scroll(area, s.tracks[area.slot()].content, true)
         .Cut(field) => {
             let e = s.edit(field)
-            if e.caret != e.from {
+            if e.caret != e.from && !e.hidden {
                 s.errands.push(.Copy(e.selected()))
                 s.field(field, .Erase { unit: .Grapheme, right: false })
             }
         }
         .Paste(field) => s.errands.push(.Paste(field))
-        .Pasted { field, text } => s.field(field, .Insert(if field == .Name { one_line(text) } else { text }))
+        .Pasted { field, text } => s.field(field, .Insert(if field.one_line() { one_line(text) } else { text }))
         .Compose(index) => s.compose(index)
         .Recover(index) => if !s.recovering { s.confirm(.Fresh(index), mut cmds) }
         .Unblock(side) => {
@@ -618,10 +598,30 @@ fn State.answer(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.form.face = face
             s.dismiss(mut cmds)
         }
-        .ServerAuth => {
-            s.form.server_oauth = !s.form.server_oauth
-            s.form.server_preview = ""
-            s.w.server_notice = ""
+        .ServerDo { key, action, bot } => s.ask(Request { op: "mcp", index: bot, text: action, token: key })
+        .Import(at) => if at < s.w.found.len() {
+            let found = s.w.found[at].clone()
+            s.show(.EditServer, mut cmds)
+            s.fill_server(found)
+        }
+        .AddVariable => {
+            let at = s.form.variables.len()
+            s.form.variables.push(Variable { value: Edit { limit: 16384, hidden: true } })
+            s.rearranged = true
+            s.tracks[Area.Upper.slot()].follows = true
+            s.aim(mut cmds, variable_id(at).child("left").child("name"))
+        }
+        .DropVariable(at) => {
+            let _ = s.form.variables.try_remove(at)
+            s.rearranged = true
+            s.aim(mut cmds, place("app/sheet/middle/card/upper/view/all/variables/head/add"))
+        }
+        .Hide(at) => if at < s.form.variables.len() {
+            let secret = !s.form.variables[at].secret
+            s.form.variables[at].secret = secret
+            s.form.variables[at].value.hidden = secret
+            s.form.variables[at].value.fitted = false
+            s.rearranged = true
         }
         .Always => s.form.always = !s.form.always
         .Reconnect(provider) => {

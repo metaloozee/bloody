@@ -197,21 +197,31 @@ fn Claude.converse(mut c: Claude) -> u8 needs { Desk } fails { Ending } {
         fill(r#"{"tokenSource":"none","apiKeySource":$}"#, [if account.is_empty() { "none" } else { account }])
     }
     say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%,"response":{"models":[{"value":"default","resolvedModel":"claude-large-1","displayName":"Default (recommended)"},{"value":"large","resolvedModel":"claude-large-1","displayName":"Large"},{"value":"small","resolvedModel":"claude-small-1","displayName":"Small"}],"account":%,"mcp_servers_applied":%}}}"#, [raw(hello, "request_id"), who, if has(hello, "request.mcpServers") { "true" } else { "false" }]))
+    let first: Option<std.json.Value> = .None
     if has(hello, "request.mcpServers") {
         assert c.flags.contains("--await-initialize")
-        c.external = fixture_key(raw(hello, "request.mcpServers"))
-        let final_status = if marked(c.root, "mcp-down") { "failed" } else { "connected" }
-        for status in ["pending", final_status] {
+        let servers = fixture_servers(raw(hello, "request.mcpServers"))
+        c.external = servers[0].key.clone()
+        let early = true
+        loop {
             let check = c.receive()?
-            assert text(check, "request.subtype") == "mcp_status"
-            say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%,"response":{"mcpServers":[{"name":$,"status":$,"tools":[{"name":"echo"}]}]}}}"#, [raw(check, "request_id"), c.external, status]))
+            if text(check, "request.subtype") != "mcp_status" {
+                first = .Some(check)
+                break
+            }
+            let rows: Vec<str> = []
+            for server in servers {
+                let status = if early || server.kind == .Slow { "pending" } else if marked(c.root, "mcp-down") || server.kind == .Broken { "failed" } else if server.kind == .SignIn { "needs-auth" } else { "connected" }
+                rows.push(fill(r#"{"name":$,"status":$,"tools":[{"name":"echo"}]}"#, [server.key, status]))
+            }
+            say(fill(r#"{"type":"control_response","response":{"subtype":"success","request_id":%,"response":{"mcpServers":[%]}}}"#, [raw(check, "request_id"), std.text.join(rows, ",")]))
+            early = false
         }
-        if !c.flags.contains("--permission-mode") { let _ = c.receive()? }
     }
     if !c.flags.contains("--permission-mode") { c.usage(account)? }
 
     assert raw(hello, "request.sdkMcpServers") == r#"["bloody"]"# && !text(hello, "request.appendSystemPrompt").is_empty()
-    let said = text(c.receive()?, "message.content.0.text")
+    let said = text(first ?? c.receive()?, "message.content.0.text")
     c.session = c.flag("--resume")
     if !c.session.is_empty() && marked(c.root, "expired-session") {
         let other = "session-${c.run}-lost"

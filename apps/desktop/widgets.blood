@@ -375,6 +375,10 @@ fn close_area(mut v: ui.View<Msg>, s: State, area: Area, move groups: (ui.Group,
     })
 }
 
+fn Field.is_variable(field: Field) -> bool { field is .VariableName(_) || field is .VariableValue(_) }
+
+fn Field.one_line(field: Field) -> bool { field == .Name || field.is_variable() }
+
 fn Field.face(field: Field) -> Face { if field is .Composer(_) { .Large } else { .Body } }
 
 @derive(Copy)
@@ -383,6 +387,7 @@ struct FieldLook { left: f32, top: f32, right: f32, bottom: f32, least: f32, tal
 fn field(mut v: ui.View<Msg>, s: State, key: str, field: Field, placeholder: str, look: FieldLook) {
     let id = v.scope_id().child(key)
     let e: Edit = s.edit(field).to_owned()
+    if e.hidden { e.text = e.shown() }
     let t = look.face
     let line = t.line()
     let all = e.rows.len().to_f32() * line
@@ -439,7 +444,7 @@ fn field_key(s: State, field: Field, e: Edit, key: ui.KeyIn, mods: ui.Mods) -> u
     let t = field.face()
     match key {
         .Enter => {
-            if field == .Name { return .Send(.Agree) }
+            if field == .Name || field.is_variable() || (field == .About && s.top() is .Some(.EditServer)) { return .Send(.Agree) }
             if field is .Composer(index) {
                 if !mods.shift && !mods.cmd && !mods.ctrl && !mods.opt { return if s.w.threads[index].busy { .Take } else { .Send(.Compose(index)) } }
             }
@@ -463,7 +468,7 @@ fn field_key(s: State, field: Field, e: Edit, key: ui.KeyIn, mods: ui.Mods) -> u
             .Move { unit, right, extend } => .Send(.Edited { field, change: .Step { unit, right, extend } })
             .Delete { unit, right } => .Send(.Edited { field, change: .Erase { unit, right } })
             .SelectAll => .Send(.Edited { field, change: .Select { from: 0, to: e.text.len() } })
-            .Copy => if e.from != e.caret { .Send(.Copy(e.selected())) } else { .Take }
+            .Copy => if e.from != e.caret && !e.hidden { .Send(.Copy(e.selected())) } else { .Take }
             .Cut => .Send(.Cut(field))
             .Paste => .Send(.Paste(field))
             .Undo => .Send(.Edited { field, change: .Undo })

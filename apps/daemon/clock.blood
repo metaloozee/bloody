@@ -76,9 +76,10 @@ priv fn tick(mut w: bots.Workspace, mut runtime: Runtime) -> str needs { Host } 
         let next = if runtime.runs[i].discovery.retry > 0 { now + 1 } else { deadline }
         if alarm == 0 || next < alarm { alarm = next }
     }
+    append(mut rpc,next_check(mut w,mut runtime))
     if !runtime.probe.key.is_empty() {
         if now >= runtime.probe.deadline {
-            append(mut rpc,end_test(mut w,mut runtime,"Discovery timed out."))
+            append(mut rpc,fail_probe(mut w,mut runtime,"It took too long to start."))
         } else {
             if runtime.probe.retry > 0 && now >= runtime.probe.retry { append(mut rpc,inspect_test(mut runtime,"")) }
             let next = if runtime.probe.retry > 0 { runtime.probe.retry } else { runtime.probe.deadline }

@@ -1,49 +1,117 @@
 namespace bots
 
-/// Provider configuration uses the generated key, never the display name.
+@derive(std.Json, Eq)
+pub struct McpVariable {
+    pub name: str
+    pub value: str = ""
+    pub secret: bool = false
+    pub saved: bool = false
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum McpState { Unchecked, Checking, Connected, SignIn, SigningIn, Failed }
+
 @derive(std.Json)
 pub struct McpServer {
     pub key: str
     pub name: str
-    pub command: str
+    pub command: str = ""
     pub url: str = ""
-    pub auth_root: str = ""
     pub args: Vec<str> = []
+    @std.Json(omit_empty)
+    pub variables: Vec<McpVariable> = []
+    @std.Json(omit_empty)
+    pub off: Vec<u64> = []
+    @std.Json(omit_empty)
     pub enabled: Vec<u64> = []
+    pub auth_root: str = ""
+    pub account: str = ""
+    pub signed_in: bool = false
+    pub state: McpState = .Unchecked
+    pub tools: u64 = 0
+    pub problem: str = ""
 }
 
-pub fn mcp_servers(w: Workspace, index: u64) -> Vec<str> {
+pub const EXTERNAL_TOOL: str = "MCP: "
+
+pub fn external_tool(server: str, tool: str) -> str { "$EXTERNAL_TOOL$server / $tool" }
+
+pub fn McpServer.is_ready(s: McpServer) -> bool {
+    s.state != .SignIn && s.state != .SigningIn && (s.auth_root.is_empty() || s.signed_in)
+}
+
+pub fn McpServer.account_folder(s: McpServer) -> str { if s.account.is_empty() { s.key.clone() } else { s.account.clone() } }
+
+pub fn mcp_allowed(w: Workspace, index: u64) -> Vec<str> {
     let chain = chain(w,index)
     let keys: Vec<str> = []
     for server in w.servers {
-        if chain.all({ bot => server.enabled.contains(bot) }) { keys.push(server.key.clone()) }
+        if !chain.any({ bot => server.off.contains(bot) }) { keys.push(server.key.clone()) }
     }
     keys
 }
 
-/// Browser sign-in runs through a stdio bridge with a separate cache per definition.
-pub fn mcp_config(w: Workspace, keys: Vec<str>, provider: Provider, browser_env: str = "") -> str {
-    let entries = ""
+pub fn mcp_servers(w: Workspace, index: u64) -> Vec<str> {
+    let allowed = mcp_allowed(w,index)
+    [server.key.clone() for server in w.servers if allowed.contains(server.key) && server.is_ready()]
+}
+
+pub fn adopt_servers(mut w: Workspace) {
+    for at in 0..w.servers.len() {
+        if w.server_format == 0 {
+            let enabled = std.mem.take(mut w.servers[at].enabled)
+            for bot in 0..w.threads.len() {
+                if w.threads[bot].parent == 0 && !enabled.contains(bot) { w.servers[at].off.push(bot) }
+            }
+            if !w.servers[at].auth_root.is_empty() {
+                w.servers[at].args = []
+                w.servers[at].signed_in = !enabled.is_empty()
+            }
+        }
+        if w.servers[at].state == .Checking { w.servers[at].state = .Unchecked }
+        if w.servers[at].state == .SigningIn || !w.servers[at].is_ready() { w.servers[at].state = .SignIn }
+    }
+    w.server_format = 1
+}
+
+priv fn object(entries: Vec<str>) -> str { "{${std.text.join(entries,",")}}" }
+
+priv fn pair(name: str, value: str) -> str { "${std.json.encode(name)}:${std.json.encode(value)}" }
+
+pub fn mcp_config(w: Workspace, keys: Vec<str>, provider: Provider, browser_env: str, values: Map<str,str>) -> str {
+    let entries: Vec<str> = []
+    let codex = provider == .Codex
+    let prefix = if codex { "mcp_servers." } else { "" }
     for server in w.servers {
         if !keys.contains(server.key) { continue }
-        if !entries.is_empty() { entries.push(",") }
-        let prefix = if provider == .Codex { "mcp_servers." } else { "" }
+        let variables = [pair(v.name,values.lookup("${server.key}/${v.name}") ?? v.value) for v in server.variables]
+        let fields: Vec<str> = []
         if !server.url.is_empty() && server.auth_root.is_empty() {
-            let kind = if provider == .Claude { "\"type\":\"http\"," } else { "" }
-            entries.push("\"$prefix${server.key}\":{$kind\"url\":${std.json.encode(server.url)}}")
-            continue
+            if !codex { fields.push(pair("type","http")) }
+            fields.push(pair("url",server.url))
+            if !variables.is_empty() { fields.push("\"${if codex { "http_headers" } else { "headers" }}\":${object(variables)}") }
+        } else {
+            let args = server.args.clone()
+            let env = object(variables)
+            if !server.auth_root.is_empty() {
+                for arg in [server.url.clone(), "--transport", "http-only", "--auth-timeout", "120"] { args.push(arg.clone()) }
+                let own: Vec<str> = [pair("MCP_REMOTE_CONFIG_DIR","${server.auth_root}/${server.account_folder()}")]
+                if !browser_env.is_empty() { own.push(browser_env.clone()) }
+                if !variables.is_empty() {
+                    own.push(pair("BLOODY_HEADERS",env))
+                    args.push("--header-command")
+                    args.push("printenv BLOODY_HEADERS")
+                }
+                env = object(own)
+                if codex { fields.push("\"startup_timeout_sec\":130") }
+            }
+            if !codex { fields.push(pair("type","stdio")) }
+            fields.push(pair("command",server.command))
+            fields.push("\"args\":${std.json.encode(args)}")
+            if env != "{}" { fields.push("\"env\":$env") }
         }
-        let auth = ""
-        if !server.auth_root.is_empty() {
-            let cache = std.json.encode("${server.auth_root}/${server.key}")
-            let desktop = if browser_env.is_empty() { "" } else { ",$browser_env" }
-            auth = "\"env\":{\"MCP_REMOTE_CONFIG_DIR\":$cache$desktop},"
-            if provider == .Codex { auth.push("\"startup_timeout_sec\":130,") }
-        }
-        let transport = if provider == .Claude { "\"type\":\"stdio\"," } else { "" }
-        entries.push("\"$prefix${server.key}\":{$auth$transport\"command\":${std.json.encode(server.command)},\"args\":${std.json.encode(server.args)}}")
+        entries.push("\"$prefix${server.key}\":${object(fields)}")
     }
     if entries.is_empty() { return "" }
-    let field = if provider == .Codex { "config" } else { "mcpServers" }
-    ",\"$field\":{$entries}"
+    ",\"${if codex { "config" } else { "mcpServers" }}\":${object(entries)}"
 }

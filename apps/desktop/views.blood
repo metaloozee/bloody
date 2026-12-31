@@ -158,6 +158,7 @@ fn sidebar_body(mut v: ui.View<Msg>, s: State) {
     close_area(mut v, s, .Bots, move area)
     v.col("links", ui.Box { w: .Fill, align: .Center, gap: 4.0, pad: insets(0.0, 8.0, 0.0, 12.0) }) { mut v =>
         icon_button(mut v, s, "new", "New bot", .Add, .Plain, s.ready, .Show(.NewBot))
+        icon_button(mut v, s, "tools", "Tools", .Tool, .Plain, s.ready, .Show(.Servers))
         icon_button(mut v, s, "usage", "Usage", .Usage, .Plain, s.ready, .Show(.Usage))
         icon_button(mut v, s, "appearance", "Appearance", .Appearance, .Plain, true, .Menu(!s.menu))
     }
@@ -352,6 +353,7 @@ fn dock(mut v: ui.View<Msg>, s: State, side: bool, index: u64, f: Facts, room: f
         }
         if t.fresh_required { button(mut v, s, "recover", "Continue with a fresh session", .Primary, f.can_recover && !s.recovering, .Recover(index)) }
         if f.way != .Clear { button(mut v, s, "unblock", if f.way == .Reconnect { "Reconnect" } else { "Choose model" }, .Primary, s.ready, .Unblock(side)) }
+        missing_servers(mut v, s, index, width)
         if !t.approval.is_empty() { approval(mut v, s, side, t, f, width) }
         composer(mut v, s, side, index, t)
     }

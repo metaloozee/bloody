@@ -261,7 +261,7 @@ fn run() -> u8 needs { ui.WindowHost, Host, std.sys.Env, std.sys.Fs, std.sys.Net
                     }
                     .Paste(field) => if window.clipboard_read() is .Some(text) {
                         s.learn(window, text)
-                        s.field(field, .Insert(if field == .Name { one_line(text) } else { text.clone() }))
+                        s.field(field, .Insert(if field.one_line() { one_line(text) } else { text.clone() }))
                     }
                     .Raise => {
                         window.set_visible(false)

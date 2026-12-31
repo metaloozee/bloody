@@ -138,7 +138,7 @@ priv fn hub_ended(mut w: bots.Workspace, mut runtime: Runtime, code: str) {
 /// Starts a turn's process. The message follows once the process has shown its account.
 priv fn begin_claude(mut w: bots.Workspace, mut runtime: Runtime, i: u64) {
     runtime.runs[i].bind_id = request_id(mut runtime)
-    let config = bots.mcp_config(w,w.threads[i].bound_servers,.Claude,runtime.browser_env)
+    let config = bots.mcp_config(w,w.threads[i].bound_servers,.Claude,runtime.browser_env,runtime.values)
     let args = claude.turn(w.threads[i])
     if !config.is_empty() { args.push("\n--await-initialize") }
     order(mut runtime,i,"start",args)
@@ -174,7 +174,7 @@ priv fn claude_ready(mut w: bots.Workspace, mut runtime: Runtime, i: u64, respon
     }
     if runtime.runs[i].discovery.active {
         if !(reply.bool_or("mcp_servers_applied",false) ?? false) {
-            fail_discovery(mut w,mut runtime,i,"Update Claude Code to load the configured MCP servers.")
+            fail_discovery(mut w,mut runtime,i,"Update Claude Code to use MCP servers.")
             return
         }
         let _ = verify_servers(mut w,mut runtime,i)
@@ -240,7 +240,8 @@ priv fn claude_permission(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c
     }
     let title = val(request,"display_name")
     let name = val(request,"tool_name")
-    let tool = if title.is_empty() || name.starts_with("mcp__ext_") { name } else { title }
+    let external = external_label(w,name)
+    let tool = if !external.is_empty() { external } else if title.is_empty() { name } else { title }
     let action = claude_action(request)
     let input = raw(request.field("input") ?? std.json.Cursor.new("{}"))
     let asks_user = request.bool_or("requires_user_interaction",false) ?? true
@@ -318,7 +319,7 @@ priv fn claude_text(mut content: std.json.Cursor) -> str {
     out
 }
 
-priv fn claude_step(id: str, tool: str, input: std.json.Cursor) -> bots.Step {
+priv fn claude_step(id: str, tool: str, external: str, input: std.json.Cursor) -> bots.Step {
     let path = val(input,"file_path")
     if path.is_empty() { path = val(input,"notebook_path") }
     if tool == "Bash" { return bots.Step { id: id.clone(), line: val(input,"command") } }
@@ -327,35 +328,36 @@ priv fn claude_step(id: str, tool: str, input: std.json.Cursor) -> bots.Step {
     if tool == "Write" || tool == "Edit" || tool == "NotebookEdit" { return bots.Step { id: id.clone(), kind: .Edit, line: path } }
     if tool == "WebFetch" { return bots.Step { id: id.clone(), kind: .Web, line: val(input,"url") } }
     if tool == "WebSearch" { return bots.Step { id: id.clone(), kind: .Web, line: val(input,"query") } }
-    bots.Step { id: id.clone(), kind: .Tool, line: tool.replace("mcp__bloody__","") }
+    bots.Step { id: id.clone(), kind: .Tool, line: if external.is_empty() { tool.replace("mcp__bloody__","") } else { external.clone() } }
 }
 
 /// Claude said something or used a tool. Words before a tool are progress, not the reply.
-priv fn claude_spoke(mut t: bots.Thread, mut run: Run, message: std.json.Cursor) {
+priv fn claude_spoke(mut w: bots.Workspace, mut run: Run, i: u64, message: std.json.Cursor) {
     let content = message.field("content") ?? { return }
     while (content.next_elem() ?? .None) is .Some(block) {
         if val(block,"type") != "tool_use" { continue }
         let id = val(block,"id")
         let tool = val(block,"name")
+        let external = external_label(w,tool)
         let input = block.field("input") ?? std.json.Cursor.new("{}")
-        bots.note(mut t,t.draft.clone())
-        t.draft = ""
-        let step = claude_step(id,tool,input)
-        if !id.is_empty() && !step.line.is_empty() { bots.record_step(mut t,step) }
+        bots.note(mut w.threads[i],w.threads[i].draft.clone())
+        w.threads[i].draft = ""
+        let step = claude_step(id,tool,external,input)
+        if !id.is_empty() && !step.line.is_empty() { bots.record_step(mut w.threads[i],step) }
         if tool != "Read" && tool != "Glob" && tool != "Grep" && !tool.starts_with("mcp__bloody__") { run.acted = true }
-        if tool.starts_with("mcp__ext_") {
-            t.activity = tool.clone()
+        if !external.is_empty() {
+            w.threads[i].activity = external.clone()
             continue
         }
         if tool == "Bash" {
             let line = val(input,"command")
-            t.activity = move line
+            w.threads[i].activity = move line
             continue
         }
         let path = val(input,"file_path")
         if path.is_empty() { path = val(input,"notebook_path") }
         if !path.is_empty() && !id.is_empty() && (tool == "Write" || tool == "Edit" || tool == "NotebookEdit") { run.proposals.insert(id,path.clone()) }
-        t.activity = if path.is_empty() { tool.replace("mcp__bloody__","") } else { "$tool · $path" }
+        w.threads[i].activity = if path.is_empty() { tool.replace("mcp__bloody__","") } else { "$tool · $path" }
     }
 }
 
@@ -386,8 +388,8 @@ priv fn claude_results(mut t: bots.Thread, mut run: Run, c: std.json.Cursor) {
         // It says this instead of leaving the output empty.
         if refused || output == "(Bash completed with no output)" { output = "" }
         // Server diagnostics may echo sensitive arguments. Keep only a local explanation.
-        if step.line.starts_with("mcp__ext_") && failed && !refused {
-            output = "The MCP tool reported an error. Check the arguments and test the server in Settings."
+        if step.line.starts_with(bots.EXTERNAL_TOOL) && failed && !refused {
+            output = "The MCP tool reported an error. Check the server in Tools."
         }
         let shows_only_why_it_failed = step.kind != .Command
         if shows_only_why_it_failed && !failed { output = "" }
@@ -540,7 +542,7 @@ priv fn claude_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std
     } else if kind == "assistant" {
         let error = val(c,"error")
         if !error.is_empty() { runtime.runs[i].error = error }
-        claude_spoke(mut w.threads[i],mut runtime.runs[i],c.field("message") ?? std.json.Cursor.new("{}"))
+        claude_spoke(mut w,mut runtime.runs[i],i,c.field("message") ?? std.json.Cursor.new("{}"))
     } else if kind == "user" {
         claude_results(mut w.threads[i],mut runtime.runs[i],c)
     }

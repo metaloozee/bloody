@@ -77,6 +77,21 @@ priv fn allows_accept(p: std.json.Cursor) -> bool fails { std.json.Bad } {
     false
 }
 
+priv fn proposed_tool(w: bots.Workspace, p: std.json.Cursor, token: str) -> Proposal {
+    let details = p.field("_meta") ?? { return Proposal {} }
+    let schema = p.field("requestedSchema") ?? std.json.Cursor.new("{}")
+    let asked = raw(schema.field("properties") ?? std.json.Cursor.new("{}"))
+    if val(p,"mode") != "form" || val(details,"codex_approval_kind") != "mcp_tool_call" || asked != "{}" { return Proposal {} }
+    let arguments = raw(details.field("tool_params") ?? std.json.Cursor.new("{}"))
+    let message = val(p,"message")
+    Proposal {
+        tool: server_tool(w,val(p,"serverName"),val(details,"tool_name")),
+        action: if arguments == "{}" || arguments == "null" { message } else { "$message\n$arguments" },
+        accept: decision(token,"{\"action\":\"accept\",\"content\":{}}"),
+        decline: deny_request("mcpServer/elicitation/request",token),
+    }
+}
+
 priv fn proposed(p: std.json.Cursor, method: str, token: str, item: str) -> Proposal {
     let reason = val(p,"reason")
     let details = if reason.is_empty() { "" } else { "\n$reason" }
@@ -125,7 +140,7 @@ priv fn approval(mut w: bots.Workspace, mut runtime: Runtime, i: u64, p: std.jso
     if !runtime.runs[i].seen_requests.insert(token.clone()) { return "" }
     let item_id = val(p,"itemId")
     let item = runtime.runs[i].proposals.lookup(item_id) ?? ""
-    let proposal = proposed(p,method,token,item)
+    let proposal = if method == "mcpServer/elicitation/request" { proposed_tool(w,p,token) } else { proposed(p,method,token,item) }
     if !w.connected || w.threads[i].stopping || held(w,i) || !w.threads[i].approval.is_empty() || proposal.action.is_empty() || proposal.action.len() > 16384 {
         let tool = if proposal.tool.is_empty() { method.clone() } else { proposal.tool.clone() }
         bots.decide(mut w.threads[i],tool,"unavailable",proposal.action)
@@ -228,7 +243,7 @@ priv fn changed_paths(item: std.json.Cursor) -> str {
     bots.joined(paths,"\n")
 }
 
-priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, started: bool) {
+priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, external: str, started: bool) {
     let kind = val(item,"type")
     let id = val(item,"id")
     if kind == "commandExecution" || kind == "fileChange" || kind == "mcpToolCall" { run.acted = true }
@@ -276,8 +291,8 @@ priv fn activity(mut t: bots.Thread, mut run: Run, item: std.json.Cursor, starte
         if !id.is_empty() && !paths.is_empty() { bots.record_step(mut t,bots.Step { id: id.clone(), kind: .Edit, line: paths, state: item_state(item,started) }) }
         if !started && val(item,"status") == "completed" { changed_files(mut run,item) ?? {} }
     } else if kind == "mcpToolCall" {
-        t.activity = "${val(item,"server")} / ${val(item,"tool")} · ${val(item,"status")}"
-        bots.record_step(mut t,bots.Step { id: id, kind: .Tool, line: "${val(item,"server")} / ${val(item,"tool")}", state: item_state(item,started) })
+        t.activity = external.clone()
+        bots.record_step(mut t,bots.Step { id: id, kind: .Tool, line: external.clone(), state: item_state(item,started) })
     } else if kind == "webSearch" && !val(item,"query").is_empty() {
         bots.record_step(mut t,bots.Step { id: id, kind: .Web, line: val(item,"query"), state: item_state(item,started) })
     }
@@ -303,7 +318,8 @@ priv fn turn_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.j
         if val(result,"id") == w.threads[i].turn { return complete_turn(mut w,mut runtime,i,result)? }
         return ""
     }
-    if val(p,"turnId") != w.threads[i].turn { return if token.is_empty() { "" } else { deny_request(method,token) } }
+    let asks_outside_turn = method == "mcpServer/elicitation/request" && val(p,"turnId").is_empty()
+    if val(p,"turnId") != w.threads[i].turn && !asks_outside_turn { return if token.is_empty() { "" } else { deny_request(method,token) } }
     if method == "item/tool/call" { return tool_call(mut w,mut runtime,i,val(p,"tool"),p.field("arguments") ?? std.json.Cursor.new("{}"),token) }
     if !token.is_empty() {
         return approval(mut w,mut runtime,i,p,method,token)
@@ -323,7 +339,9 @@ priv fn turn_event(mut w: bots.Workspace, mut runtime: Runtime, i: u64, c: std.j
     } else if method == "item/commandExecution/outputDelta" {
         bots.add_output(mut w.threads[i],val(p,"itemId"),val(p,"delta"))
     } else if method == "item/started" || method == "item/completed" {
-        activity(mut w.threads[i],mut runtime.runs[i],p.field("item")?,method == "item/started")
+        let item = p.field("item")?
+        let external = server_tool(w,val(item,"server"),val(item,"tool"))
+        activity(mut w.threads[i],mut runtime.runs[i],item,external,method == "item/started")
     }
     ""
 }

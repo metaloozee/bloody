@@ -28,13 +28,13 @@ fn Area.slot(a: Area) -> u64 {
 }
 
 @derive(Copy, Eq)
-enum Field { Composer(u64), Name, About, Memory }
+enum Field { Composer(u64), Name, About, Memory, VariableName(u64), VariableValue(u64) }
 
 @derive(Copy, Eq)
-enum Ask { EnableServer, DisableServer, RemoveServer, TestServer, Forget(u64), StopSchedule(u64), Reconnect, FullAccess, StopAndChange, Change, Fresh(u64) }
+enum Ask { RemoveServer, Forget(u64), StopSchedule(u64), Reconnect, FullAccess, StopAndChange, Change, Fresh(u64) }
 
 @derive(Eq)
-enum Sheet { Servers, Server(u64), EditServer, NewBot, Settings, Model, Portrait, Memory, Remember, Schedules, Schedule(u64), Usage, Files(Vec<str>), Confirm(Ask) }
+enum Sheet { Servers, Server(str), EditServer, NewBot, Settings, Model, Portrait, Memory, Remember, Schedules, Schedule(u64), Usage, Files(Vec<str>), Confirm(Ask) }
 
 @derive(Copy)
 enum Touch { Hover { x: f32, y: f32 }, Grab { x: f32, y: f32 }, Pull { x: f32, y: f32 }, Release, Leave }
@@ -76,7 +76,11 @@ enum Msg {
     PickModel { provider: bots.Provider, id: str }
     PickFace(u64)
     Always
-    ServerAuth
+    ServerDo { key: str, action: str, bot: u64 }
+    Import(u64)
+    AddVariable
+    DropVariable(u64)
+    Hide(u64)
     Reconnect(bots.Provider)
     ScheduleDo { id: u64, action: str }
     Portrait { id: ui.Id, face: u64, size: u64, touch: Touch }
@@ -106,8 +110,7 @@ struct Request {
     @std.Json(omit_empty)
     command: str = ""
     @std.Json(omit_empty)
-    arguments: str = ""
-    oauth: bool = false
+    variables: Vec<bots.McpVariable> = []
     op: str
     index: u64
     text: str = ""
@@ -227,13 +230,14 @@ struct Chat {
     follows: bool = true
 }
 
+struct Variable { name: Edit = Edit { limit: 128 }, value: Edit = Edit { limit: 16384 }, secret: bool = true, saved: bool = false, again: bool = false }
+
 struct Form {
     server_key: str = ""
-    server_revision: u64 = 0
-    server_preview: str = ""
-    server_oauth: bool = false
-    server_waiting: bool = false
-    server_saving: bool = false
+    server_remote: bool = false
+    server_problem: str = ""
+    server_attempt: u64 = 0
+    variables: Vec<Variable> = []
     name: Edit = Edit { limit: 48 }
     about: Edit = Edit {}
     memory: Edit = Edit { limit: 2000 }
@@ -569,6 +573,8 @@ fn State.edit(s: State, field: Field) -> view Edit from { s } {
         .Name => s.form.name
         .About => s.form.about
         .Memory => s.form.memory
+        .VariableName(i) => s.form.variables[i].name
+        .VariableValue(i) => s.form.variables[i].value
     }
 }
 
@@ -603,7 +609,7 @@ fn State.can_agree(s: State) -> bool {
     match s.sheets[s.sheets.len() - 1] {
         .NewBot => !s.form.name.text.trim().is_empty()
         .Settings => s.execution_changed() || s.form.face != s.face_of(s.selected)
-        .EditServer => !s.form.about.text.trim().is_empty() && !s.form.server_waiting && !s.form.server_saving
+        .EditServer => !s.form.about.text.trim().is_empty() && !s.form.name.text.trim().is_empty() && s.form.server_attempt == 0
         .Remember => !s.form.memory.text.trim().is_empty()
         _ => true
     }

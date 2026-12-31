@@ -125,7 +125,7 @@ pub fn note(mut t: Thread, text: str) {
 
 pub fn decide(mut t: Thread, tool: str, outcome: str, action: str) {
     t.decisions.push(ApprovalRecord { tool: tool.clone(), outcome: outcome.clone() })
-    let detail = if tool.starts_with("mcp__ext_") { "" } else { action.clone() }
+    let detail = if tool.starts_with(EXTERNAL_TOOL) { "" } else { action.clone() }
     record_step(mut t,Step { id: "", kind: .Decision, line: "$tool $outcome", ran: detail, state: "completed" })
 }
 

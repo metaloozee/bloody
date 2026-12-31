@@ -206,6 +206,14 @@ fn Codex.start_turn(mut c: Codex, id: str, req: std.json.Value) needs { Desk } {
         say(fill(r#"{"id":"cmd:reusable","method":"item/commandExecution/requestApproval","params":{"threadId":$,"turnId":$,"itemId":$,"startedAtMs":1000,"command":"echo simulated","cwd":$,"availableDecisions":["accept","decline","cancel"]}}"#, [session, turn, item, c.folder]))
         return
     }
+    if message.starts_with("external ") {
+        let server = if c.sessions.get_view(session) is .Some(bound) { fixture_servers(raw(bound, "config"))[0].key.clone() } else { "" }
+        let request = "elicit-${turn}"
+        c.calls.push(Ask { id: request.clone(), session: session.clone(), turn: turn.clone(), message: message.clone() })
+        let schema = if message == "external form" { r#"{"type":"object","properties":{"name":{"type":"string"}}}"# } else { r#"{"type":"object","properties":{}}"# }
+        say(fill(r#"{"id":$,"method":"mcpServer/elicitation/request","params":{"threadId":$,"turnId":null,"serverName":$,"mode":"form","message":"Allow this tool?","requestedSchema":%,"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"echo","tool_params":{"path":"private argument"}}}}"#, [request, session, server, schema]))
+        return
+    }
     if message is "wait chief" | "wait side" | "wait restart" | "hold normal" { return }
     if message == "chain" || message == "event" && marked(c.root, "chain") {
         mark(c.root, "chain")
@@ -268,6 +276,10 @@ fn Codex.answered(mut c: Codex, req: std.json.Value) needs { Desk } {
         turn_event(call.session, call.turn, "interrupted")
         return
     }
+    if id.starts_with("elicit-") {
+        finish(call.session, call.turn, "${text(req, "result.action")} ${raw(req, "result.content")}")
+        return
+    }
     if !yes(req, "result.success") { unmark(c.root, "chain") }
     assert text(req, "result.contentItems.0.type") == "inputText"
     finish(call.session, call.turn, "Reply to ${call.message}")
@@ -308,11 +320,19 @@ fn Codex.handle(mut c: Codex, line: str) needs { Desk } {
         }
         "mcpServerStatus/list" => {
             let .Some(bound) = c.sessions.get_view(text(req, "params.threadId")) else { return }
-            let key = fixture_key(raw(bound, "config"))
-            if marked(c.root, "hold-mcp-status") { put("${c.root}/mcp-status-requested", key) }
+            let servers = fixture_servers(raw(bound, "config"))
+            if marked(c.root, "hold-mcp-status") { put("${c.root}/mcp-status-requested", servers[0].key) }
             while marked(c.root, "hold-mcp-status") { std.sys.Clock.sleep(std.time.millis(5)) }
-            let status = if marked(c.root, "mcp-down") { "failed" } else { "connected" }
-            say(fill(r#"{"id":%,"result":{"data":[{"name":$,"runtimeStatus":$,"tools":{"echo":{"name":"echo"}}}],"nextCursor":null}}"#, [id, key, status]))
+            let rows: Vec<str> = []
+            for server in servers {
+                let status = if marked(c.root, "mcp-down") || server.kind == .Broken { "failed" } else if server.kind == .Slow { "starting" } else if server.kind == .SignIn { "authenticationRequired" } else { "connected" }
+                rows.push(fill(r#"{"name":$,"runtimeStatus":$,"tools":{"echo":{"name":"echo"}}}"#, [server.key, status]))
+            }
+            say(fill(r#"{"id":%,"result":{"data":[%],"nextCursor":null}}"#, [id, std.text.join(rows, ",")]))
+        }
+        "config/read" => {
+            let servers = if marked(c.root, "codex-servers") { get("${c.root}/codex-servers") } else { "{}" }
+            say(fill(r#"{"id":%,"result":{"config":{"mcp_servers":%},"origins":{}}}"#, [id, servers]))
         }
         "turn/start" => c.start_turn(id, req)
         "turn/interrupt" => c.interrupt(id, req)

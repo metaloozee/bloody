@@ -1,0 +1,147 @@
+namespace bots
+
+@derive(std.Json, Eq)
+pub struct FoundServer {
+    pub name: str
+    pub from: str = ""
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    @std.Json(omit_empty)
+    pub variables: Vec<McpVariable> = []
+    pub problem: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Literals { Keep, LeaveOut }
+
+priv fn is_name(text: str) -> bool {
+    if text.is_empty() || (text.byte(0) >= '0' && text.byte(0) <= '9') { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false }
+    }
+    true
+}
+
+pub fn is_variable_name(text: str) -> bool { is_name(text) }
+
+pub fn is_header_name(text: str) -> bool {
+    if text.is_empty() { return false }
+    let signs = "!#$$%&'*+-.^_`|~"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !plain && (b >= 128 || !signs.contains(text[i..i + 1])) { return false }
+    }
+    true
+}
+
+priv fn is_reference(value: str) -> bool {
+    let rest = value.trim()
+    for scheme in ["Bearer ", "Basic ", "Token "] { if rest.starts_with(scheme) { rest = rest[scheme.len()..rest.len()].clone() } }
+    if !rest.starts_with("$${") || !rest.ends_with("}") { return false }
+    let name = rest[2..rest.len() - 1].clone()
+    is_name(if name.starts_with("env:") { name[4..name.len()].clone() } else { name })
+}
+
+pub struct Expanded { pub text: str = "", pub unset: str = "" }
+
+pub fn expand(value: str, environment: Map<str,str>) -> Expanded {
+    let out = Expanded {}
+    let at: u64 = 0
+    loop {
+        let start = value.find_from("$${",at) ?? { break }
+        let end = value.find_from("}",start) ?? { break }
+        let inside = value[start + 2..end].clone()
+        if inside.starts_with("env:") { inside = inside[4..inside.len()].clone() }
+        let cut = inside.find(":-") ?? inside.len()
+        let name = inside[0..cut].clone()
+        out.text.push(value[at..start])
+        at = end + 1
+        if !is_name(name) {
+            out.text.push(value[start..at])
+            continue
+        }
+        let set = environment.lookup(name) ?? ""
+        if !set.is_empty() { out.text.push(set) } else if cut < inside.len() { out.text.push(inside[cut + 2..inside.len()]) } else if out.unset.is_empty() { out.unset = name }
+    }
+    out.text.push(value[at..value.len()])
+    out
+}
+
+priv fn field_name(field: std.json.Field) -> str { field.key_str() ?? "" }
+
+priv fn text_of(c: std.json.Cursor, key: str) -> str {
+    let field = c.field(key) ?? { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn add_variable(mut all: Vec<McpVariable>, name: str, value: str, literals: Literals) {
+    if name.trim().is_empty() || all.any({ v => v.name.lower() == name.trim().lower() }) { return }
+    let secret = !value.is_empty() && !is_reference(value)
+    all.push(McpVariable { name: name.trim(), value: if secret && literals == .LeaveOut { "" } else { value.clone() }, secret })
+}
+
+priv fn read_entry(name: str, entry: std.json.Cursor, literals: Literals) -> FoundServer {
+    let found = FoundServer { name: name.clone(), command: text_of(entry,"command"), url: text_of(entry,"url") }
+    if found.url.is_empty() { found.url = text_of(entry,"serverUrl") }
+    let args = entry.field("args") ?? std.json.Cursor.new("[]")
+    while (args.next_elem() ?? .None) is .Some(arg) { found.args.push(arg.as_str() ?? "") }
+    for group in if found.url.is_empty() { ["env", ""] } else { ["headers", "http_headers"] } {
+        let values = entry.field(group) ?? { continue }
+        while (values.next_field() ?? .None) is .Some(field) { add_variable(mut found.variables,field_name(field),field.value.as_str() ?? "",literals) }
+    }
+    let passed = entry.field("env_vars") ?? std.json.Cursor.new("[]")
+    while (passed.next_elem() ?? .None) is .Some(item) {
+        let variable = item.as_str() ?? text_of(item,"name")
+        add_variable(mut found.variables,variable,"$${$variable}",literals)
+    }
+    let borrowed = entry.field("env_http_headers") ?? std.json.Cursor.new("{}")
+    while (borrowed.next_field() ?? .None) is .Some(field) { add_variable(mut found.variables,field_name(field),"$${${field.value.as_str() ?? ""}}",literals) }
+    let bearer = text_of(entry,"bearer_token_env_var")
+    if !bearer.is_empty() { add_variable(mut found.variables,"Authorization","Bearer $${$bearer}",literals) }
+    let kind = text_of(entry,"type")
+    if kind == "sse" || kind == "ws" || kind == "sdk" {
+        found.problem = "${kind.upper()} isn’t supported"
+    } else if found.url.is_empty() && found.command.is_empty() { found.problem = "No command or address" }
+    found
+}
+
+pub fn found_servers(servers: std.json.Cursor, from: str, literals: Literals) -> Vec<FoundServer> {
+    let all: Vec<FoundServer> = []
+    let rest = std.json.Cursor.new(std.text.from_utf8_slice(servers.raw() ?? { return all }) ?? "{}")
+    while (rest.next_field() ?? .None) is .Some(field) {
+        let found = read_entry(field_name(field),field.value,literals)
+        found.from = from.clone()
+        all.push(move found)
+    }
+    all
+}
+
+pub fn pasted_server(text: str) -> Option<FoundServer> {
+    let whole = std.json.Cursor.new(text)
+    for group in ["mcpServers", "servers", "mcp_servers"] {
+        let servers = whole.field(group) ?? { continue }
+        let all = found_servers(servers,"",.Keep)
+        return if all.is_empty() { .None } else { .Some(all[0].clone()) }
+    }
+    let found = read_entry("",whole,.Keep)
+    if found.command.is_empty() && found.url.is_empty() {
+        let all = found_servers(whole,"",.Keep)
+        return if all.len() == 1 && all[0].problem.is_empty() { .Some(all[0].clone()) } else { .None }
+    }
+    .Some(found)
+}
+
+pub fn merge_found(mut all: Vec<FoundServer>, more: Vec<FoundServer>) {
+    for item in more {
+        let known = false
+        for i in 0..all.len() {
+            if all[i].name != item.name || all[i].command != item.command || all[i].args != item.args || all[i].url != item.url { continue }
+            if !all[i].from.contains(item.from) { all[i].from = "${all[i].from} and ${item.from}" }
+            known = true
+        }
+        if !known { all.push(item.clone()) }
+    }
+}

@@ -66,8 +66,18 @@ fn next_line(mut from: std.bytes.Bytes) -> Option<str> {
     .Some(line)
 }
 
-fn fixture_key(config: str) -> str {
-    let (_, suffix) = cut(config, "ext_")
-    let (id, _) = cut(suffix, r#"""#)
-    "ext_${id}"
+@derive(Copy, Eq)
+enum Fixture { Works, Broken, Slow, SignIn }
+
+struct FixtureServer { key: str, kind: Fixture }
+
+fn fixture_servers(config: str) -> Vec<FixtureServer> {
+    let all: Vec<FixtureServer> = []
+    let entries = std.json.Cursor.new(config)
+    while (entries.next_field() ?? .None) is .Some(field) {
+        let entry = std.text.from_utf8_slice(field.value.raw() ?? "") ?? ""
+        let kind = if entry.contains("broken") { Fixture.Broken } else if entry.contains("slow") { Fixture.Slow } else if entry.contains("private.example") && !entry.contains("mcp-remote") { Fixture.SignIn } else { Fixture.Works }
+        all.push(FixtureServer { key: (field.key_str() ?? "").replace("mcp_servers.", ""), kind })
+    }
+    all
 }

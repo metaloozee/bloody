@@ -227,6 +227,10 @@ priv fn response(mut w: bots.Workspace, mut runtime: Runtime, c: std.json.Cursor
     if id == runtime.probe.request && runtime.probe.provider == .Codex {
         return test_result(mut w,mut runtime,c.field("result") ?? std.json.Cursor.new("{}"))
     }
+    if id == runtime.scan_id {
+        scanned_codex(mut w,mut runtime,c.field("result") ?? std.json.Cursor.new("{}"))
+        return ""
+    }
     if id == runtime.usage_id {
         usage_response(mut w,mut runtime,c)
         return ""

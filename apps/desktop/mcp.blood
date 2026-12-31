@@ -1,102 +1,319 @@
 namespace desktop
 
-fn shell_word(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
+const VARIABLE_NAME: f32 = 136.0
+const SERVER_ROW: f32 = 52.0
 
-fn remote_input(value: str) -> bool {
-    let line = value.trim()
-    line.starts_with("https://") || line.starts_with("http://") || (line.starts_with("{") && line.contains(r#""url""#))
+fn variable_id(at: u64) -> ui.Id { place("app/sheet/middle/card/upper/view/all").child("variables").child("variable").index(at).child("pair") }
+
+fn shell_word(value: str) -> str {
+    let plain = !value.is_empty()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let safe = b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || "-_./:=@,+%".contains(value[i..i + 1])
+        if !safe { plain = false }
+    }
+    if plain { value.clone() } else { "'${value.replace("'", "'\\''")}'" }
 }
 
-fn State.server_request(mut s: State, action: str, mut cmds: ui.Cmds<Msg>) {
-    let request = Request { op: "mcp", index: s.selected, text: action.clone(), id: s.form.server_revision, token: s.form.server_key.clone() }
-    if action == "save" || action == "preview" {
-        request.oauth = s.form.server_oauth
-        request.role = s.form.name.text.clone()
-        request.command = s.form.about.text.clone()
-        request.model = s.form.server_preview.clone()
+fn shell_line(command: str, args: Vec<str>) -> str {
+    let words = [shell_word(command)]
+    let line = words[0].clone()
+    for arg in args { line.push(" ${shell_word(arg)}") }
+    line
+}
+
+fn State.server(s: State, key: str) -> Option<bots.McpServer> {
+    for server in s.w.servers { if server.key == key { return .Some(server.clone()) } }
+    .None
+}
+
+fn is_address(text: str) -> bool { text.trim().starts_with("https://") || text.trim().starts_with("http://") }
+
+fn State.start_server_form(mut s: State) {
+    s.form.name = Edit { limit: 128 }
+    s.form.about = Edit { limit: 32768 }
+    s.form.variables.clear()
+    s.form.server_problem = ""
+    s.form.server_attempt = 0
+    s.form.server_remote = false
+    let editing: Option<bots.McpServer> = if s.top() is .Some(.Server(key)) { s.server(key) } else { .None }
+    let .Some(server) = editing else {
+        s.form.server_key = ""
+        return
     }
-    if action == "preview" { s.form.server_waiting = true }
-    if action == "save" { s.form.server_saving = true }
-    s.ask(move request)
-    if action != "preview" && action != "save" && s.top() is .Some(.Server(_)) { s.dismiss(mut cmds) }
+    s.form.name.set(server.name)
+    s.form.server_remote = !server.url.is_empty()
+    s.form.about.set(if s.form.server_remote { server.url.clone() } else { shell_line(server.command, server.args) })
+    s.fill_variables(server.variables)
+}
+
+fn State.fill_variables(mut s: State, variables: Vec<bots.McpVariable>) {
+    s.form.variables.clear()
+    for v in variables {
+        let row = Variable { secret: v.secret, saved: v.saved, again: v.secret && !v.saved && v.value.is_empty() }
+        row.name.set(v.name)
+        row.value.set(v.value)
+        row.value.hidden = v.secret
+        s.form.variables.push(move row)
+    }
+    s.rearranged = true
+}
+
+fn State.fill_server(mut s: State, found: bots.FoundServer) {
+    if s.form.name.text.trim().is_empty() { s.form.name.set(found.name) }
+    s.form.server_remote = !found.url.is_empty()
+    s.form.about.set(if s.form.server_remote { found.url.clone() } else { shell_line(found.command, found.args) })
+    s.form.server_problem = found.problem.clone()
+    s.fill_variables(found.variables)
+}
+
+fn State.read_server_line(mut s: State) {
+    s.form.server_problem = ""
+    let text = s.form.about.text.trim()
+    if text.starts_with("{") {
+        if bots.pasted_server(text) is .Some(found) { s.fill_server(found) }
+    } else { s.form.server_remote = is_address(text) }
+}
+
+fn State.save_server(mut s: State) {
+    let line = s.form.about.text.trim()
+    s.form.server_problem = if line.starts_with("{") { "This JSON doesn’t describe one MCP server. Paste it again, or enter its command or URL." } else { "" }
+    if !s.form.server_problem.is_empty() { return }
+    s.form.server_attempt = s.w.server_reply + 1
+    let variables = [bots.McpVariable { name: v.name.text.trim(), value: v.value.text.clone(), secret: v.secret, saved: v.saved } for v in s.form.variables]
+    s.ask(Request { op: "mcp", index: 0, text: "save", id: s.form.server_attempt, token: s.form.server_key.clone(), role: s.form.name.text.trim(), command: line.clone(), variables: move variables })
+}
+
+fn off_for(s: State, server: bots.McpServer) -> str {
+    let off = [bot for bot in server.off if bot < s.w.threads.len()]
+    if off.is_empty() { "" } else if off.len() == 1 { "off for ${s.w.threads[off[0]].name}" } else { "off for ${off.len()} bots" }
+}
+
+fn server_state(server: bots.McpServer) -> str {
+    match server.state {
+        .Unchecked => "Not checked",
+        .Checking => "Checking…",
+        .Connected => if server.tools == 1 { "Connected · 1 tool" } else { "Connected · ${server.tools} tools" },
+        .SignIn => "Needs sign-in",
+        .SigningIn => "Waiting for sign-in",
+        .Failed => "Not working",
+    }
+}
+
+fn is_added(s: State, found: bots.FoundServer) -> bool {
+    s.w.servers.any({ server => server.name.lower() == found.name.lower() || (!found.url.is_empty() && server.url == found.url) })
+}
+
+fn section(mut v: ui.View<Msg>, s: State, key: str, text: str) {
+    v.row(key, ui.Box { w: .Fill, h: pt(28.0), align: .Center, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v => say(mut v, "words", text, .Strong, s.colors.ink) }
+}
+
+fn State.button_width(s: State, label: str) -> f32 { std.f32.ceil(s.ruler.width(label, .Body)) + 25.0 }
+
+fn two_lines(mut v: ui.View<Msg>, s: State, name: str, under: str, width: f32, open: Option<Msg>) {
+    let look = v.style(s.skin(v.scope_id().child("it"), .Raised, open is .Some(_)))
+    v.col("it", ui.Box { w: pt(width), h: pt(SERVER_ROW), justify: .Center, pad: ui.Insets.xy(INNER_PAD, 4.0), style: look }) { mut v =>
+        say(mut v, "name", s.ruler.elide(name, width - 16.0, .Body), .Body, s.colors.ink)
+        say(mut v, "under", s.ruler.elide(under, width - 16.0, .Body), .Body, s.colors.muted)
+    }
+    if open is .Some(msg) { v.on_click(msg.clone()) }
 }
 
 fn servers(mut v: ui.View<Msg>, s: State, width: f32) {
-    let bot = s.w.threads[s.selected]
-    heading(mut v, s, "MCP servers", width)
-    words(mut v, s, "scope", "Choose which servers ${bot.name} can use. Servers in your CLI settings are managed separately.", width, s.colors.muted)
-    if !s.w.server_notice.is_empty() { words(mut v, s, "error", s.w.server_notice, width, s.colors.ink) }
-    if s.w.servers.is_empty() { words(mut v, s, "empty", "No servers yet. Add one to give this bot more tools.", width, s.colors.muted) }
-    if !s.w.servers.is_empty() {
-        let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(300.0))
+    heading(mut v, s, "Tools", width)
+    if s.w.servers.is_empty() { words(mut v, s, "empty", "MCP servers give your bots more tools. Add one, and every bot can use it.", width, s.colors.muted) }
+    let found = [i for i in 0..s.w.found.len() if !is_added(s, s.w.found[i])]
+    if !s.w.servers.is_empty() || !found.is_empty() {
+        let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(440.0))
+        let action: f32 = most(s.button_width("Sign in"), s.button_width("Add"))
         for i in 0..s.w.servers.len() {
             let server = s.w.servers[i]
-            let enabled = server.enabled.contains(s.selected)
-            option(mut v, s, "server", i, server.name, if enabled { "Enabled" } else { "Disabled" }, width, enabled, true, .Show(.Server(i)))
+            let off = off_for(s, server)
+            let state = server_state(server)
+            let under = if off.is_empty() { state } else { "$state · $off" }
+            let asks = server.state == .SignIn
+            v.row_at("server", i, ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                two_lines(mut v, s, server.name, under, if asks { width - action - 4.0 } else { width }, .Some(.Show(.Server(server.key.clone()))))
+                if asks { v.row("side", ui.Box { w: pt(action), justify: .End }) { mut v => button(mut v, s, "do", "Sign in", .Raised, true, .ServerDo { key: server.key.clone(), action: "sign in", bot: 0 }) } }
+            }
+        }
+        if !found.is_empty() {
+            if !s.w.servers.is_empty() { v.spacer("gap", .Fill, pt(16.0)) }
+            section(mut v, s, "found", "Found in your agents")
+            for i in found {
+                let item = s.w.found[i]
+                let usable = item.problem.is_empty()
+                v.row_at("agent", i, ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                    two_lines(mut v, s, item.name, if usable { "From ${item.from}" } else { "From ${item.from} · ${item.problem}" }, if usable { width - action - 4.0 } else { width }, .None)
+                    if usable {
+                        v.row("side", ui.Box { w: pt(action), justify: .End }) { mut v =>
+                            button(mut v, s, "do", "Add", .Raised, s.w.servers.len() < 32, .Import(i))
+                            v.describe(0u8, "Add ${item.name}")
+                        }
+                    }
+                }
+            }
         }
         close_area(mut v, s, .Upper, move g)
     }
     actions(mut v, s, false, "Done", { mut v => button(mut v, s, "add", "Add server", .Raised, s.w.servers.len() < 32, .Show(.EditServer)) })
 }
 
-fn server_detail(mut v: ui.View<Msg>, s: State, at: u64, width: f32) {
-    if at >= s.w.servers.len() || s.w.servers[at].key != s.form.server_key {
-        actions(mut v, s, false, "Done", { mut _v => () })
-        return
-    }
-    let server = s.w.servers[at]
-    let bot = s.w.threads[s.selected]
-    let enabled = server.enabled.contains(s.selected)
+fn server_detail(mut v: ui.View<Msg>, s: State, key: str, width: f32) {
+    let .Some(server) = s.server(key) else { return }
     heading(mut v, s, server.name, width)
-    if !s.w.server_notice.is_empty() { words(mut v, s, "result", s.w.server_notice, width, s.colors.ink) }
-    let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(200.0))
-    if !server.url.is_empty() {
-        words(mut v, s, "endpoint", server.url, width, s.colors.ink)
-        words(mut v, s, "transport", if server.auth_root.is_empty() { "Streamable HTTP" } else { "Browser sign-in via mcp-remote" }, width, s.colors.muted)
+    let (label, action) = match server.state {
+        .SignIn => ("Sign in", "sign in"),
+        .SigningIn => ("Open again", "sign in"),
+        _ => ("Check again", "check"),
     }
-    if !server.command.is_empty() { words(mut v, s, "command", "Executable: ${server.command}", width, s.colors.ink)
+    let side = s.button_width(label)
+    let g = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(440.0))
+    v.row("state", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+        v.col("text", ui.Box { w: pt(width - side - 4.0) }) { mut v => words(mut v, s, "words", server_state(server), width - side - 4.0, s.colors.ink) }
+        button(mut v, s, "do", label, .Raised, server.state != .Checking, .ServerDo { key: key.clone(), action, bot: 0 })
     }
-    if server.url.is_empty() && !server.args.is_empty() {
-        words(mut v, s, "arguments", std.json.encode(server.args), width, s.colors.muted)
+    let note = if server.state == .SigningIn { "Finish signing in with your browser." } else { server.problem.clone() }
+    if !note.is_empty() { words(mut v, s, "note", note, width, s.colors.ink) }
+    let place = if server.url.is_empty() { shell_line(server.command, server.args) } else { server.url.clone() }
+    let rows = s.ruler.wrap(place, width - 16.0, .Mono)
+    v.col("place", ui.Box { w: .Fill, pad: ui.Insets.xy(INNER_PAD, 4.0) }) { mut v => paragraph(mut v, "words", place, rows, 0, rows.len(), .Mono, s.colors.muted, 0, 0, s.colors.muted, s.colors.muted) }
+    v.spacer("gap", .Fill, pt(16.0))
+    section(mut v, s, "bots", "Bots that can use it")
+    for i in 0..s.w.threads.len() {
+        if s.w.threads[i].parent != 0 { continue }
+        let on = !server.off.contains(i)
+        option(mut v, s, "bot", i, s.w.threads[i].name, if on { "" } else { "Off" }, width, on, true, .ServerDo { key: key.clone(), action: if on { "off" } else { "on" }, bot: i })
+        v.describe_switch(on)
     }
     close_area(mut v, s, .Upper, move g)
-    let names = ""
-    for i in server.enabled {
-        if !names.is_empty() { names.push(", ") }
-        names.push(s.w.threads[i].name)
-    }
-    if names.is_empty() {
-        option(mut v, s, "edit", 0, "Edit server", "", width, false, true, .Show(.EditServer))
-        option(mut v, s, "remove", 0, "Remove server", "", width, false, true, .Show(.Confirm(.RemoveServer)))
-    } else { words(mut v, s, "bots", "Enabled for $names. Disable for all bots to edit or remove.", width, s.colors.muted) }
-    option(mut v, s, "toggle", 0, if enabled { "Disable for ${bot.name}" } else { "Enable for ${bot.name}" }, "", width, false, !bot.pending_settings, .Show(.Confirm(if enabled { .DisableServer } else { .EnableServer })))
     actions(mut v, s, false, "Done", { mut v =>
-        button(mut v, s, "test", "Test with ${bots.provider_name(bot.provider)}", .Raised, bots.available(s.w,bot), .Show(.Confirm(.TestServer)))
+        button(mut v, s, "remove", "Remove", .Raised, true, .Show(.Confirm(.RemoveServer)))
+        button(mut v, s, "edit", "Edit", .Raised, true, .Show(.EditServer))
+        if server.signed_in { button(mut v, s, "sign", "Sign out", .Raised, true, .ServerDo { key: key.clone(), action: "sign out", bot: 0 }) } else if !server.url.is_empty() && (server.state == .Failed || server.state == .Unchecked) {
+            button(mut v, s, "sign", "Sign in", .Raised, true, .ServerDo { key: key.clone(), action: "sign in", bot: 0 })
+        }
     })
 }
 
+fn tick_box(mut v: ui.View<Msg>, s: State, key: str, text: str, on: bool, move msg: Msg) {
+    let c = s.colors
+    let look = v.style(s.skin(v.scope_id().child(key), .Raised, true))
+    let tick = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(if on { c.ink } else { c.muted }), bg: if on { .Some(c.ink) } else { .None } })
+    v.row(key, ui.Box { w: .Hug, h: pt(28.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: look }) { mut v =>
+        v.row("tick", ui.Box { w: pt(16.0), h: pt(16.0), align: .Center, justify: .Center, style: tick }) { mut v => if on { glyph(mut v, s, .Check, .Ground) } }
+        say(mut v, "words", text, .Body, c.ink)
+    }
+    v.on_click(move msg)
+    v.describe_switch(on)
+}
+
 fn server_form(mut v: ui.View<Msg>, s: State, width: f32) {
-    heading(mut v, s, if s.form.server_key.is_empty() { "Add MCP server" } else { "Edit MCP server" }, width)
-    words(mut v, s, "intro", "Paste a launch command, an HTTPS address or one MCP server as JSON.", width, s.colors.muted)
-    field(mut v, s, "command", .About, "npx -y @modelcontextprotocol/server-filesystem /home/me/projects", s.box_look(72.0))
-    if s.form.about.text.is_empty() {
-        option(mut v, s, "example", 0, "Filesystem example", "Use command", width, false, true, .Pasted { field: .About, text: "npx -y @modelcontextprotocol/server-filesystem /home/me/projects" })
-        option(mut v, s, "example", 1, "Remote server example", "Use URL", width, false, true, .Pasted { field: .About, text: "https://example.com/mcp" })
+    let remote = s.form.server_remote
+    let adding = s.form.server_key.is_empty()
+    heading(mut v, s, if adding { "Add an MCP server" } else { "Edit server" }, width)
+    let g = open_area(mut v, s, "upper", .Upper, .Hug, most(80.0, least(480.0, s.height - 272.0)))
+    v.col("place", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        label(mut v, s, "Command, URL or JSON")
+        field(mut v, s, "line", .About, "npx -y some-mcp-server", s.box_look(52.0))
     }
-    let remote = remote_input(s.form.about.text)
-    if remote {
-        option(mut v, s, "oauth", 0, "Browser sign-in (OAuth)", if s.form.server_oauth { "On" } else { "Off" }, width, s.form.server_oauth, !s.form.server_waiting && !s.form.server_saving, .ServerAuth)
+    v.col("title", ui.Box { w: .Fill, gap: 4.0, pad: insets(0.0, 12.0, 0.0, 12.0) }) { mut v =>
+        label(mut v, s, "Name")
+        field(mut v, s, "name", .Name, "", s.box_look(32.0))
     }
-    field(mut v, s, "name", .Name, "Name (optional)", s.box_look(32.0))
-    if !s.form.server_preview.is_empty() {
-        let preview = open_area(mut v, s, "upper", .Upper, .Hug, s.list_height(140.0))
-        words(mut v, s, "preview", s.form.server_preview, width, s.colors.ink)
-        close_area(mut v, s, .Upper, move preview)
+    v.col("variables", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.col("text", ui.Box { w: pt(width - s.button_width("Add")) }) { mut v => label(mut v, s, if remote { "Headers" } else { "Environment variables" }) }
+            button(mut v, s, "add", "Add", .Raised, s.form.variables.len() < 32, .AddVariable)
+            v.describe(0u8, if remote { "Add a header" } else { "Add an environment variable" })
+        }
+        for i in 0..s.form.variables.len() {
+            let row = s.form.variables[i]
+            v.col_at("variable", i, ui.Box { w: .Fill, pad: insets(0.0, if i > 0 { 8.0 } else { 0.0 }, 0.0, 0.0) }) { mut v =>
+                v.row("pair", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.col("left", ui.Box { w: pt(VARIABLE_NAME) }) { mut v => field(mut v, s, "name", .VariableName(i), "Name", s.box_look(32.0)) }
+                    v.col("right", ui.Box { w: pt(width - VARIABLE_NAME - CONTROL - 8.0) }) { mut v => field(mut v, s, "value", .VariableValue(i), if row.saved { "Saved. Type to replace it." } else if row.again { "Enter it again" } else { "Value" }, s.box_look(32.0)) }
+                    icon_button(mut v, s, "drop", "Remove ${row.name.text}", .Close, .Raised, true, .DropVariable(i))
+                }
+                v.row("under", ui.Box { w: .Fill, pad: insets(VARIABLE_NAME + 4.0, 0.0, 0.0, 0.0) }) { mut v => tick_box(mut v, s, "secret", "Secret", row.secret, .Hide(i)) }
+            }
+        }
     }
-    if !s.w.server_notice.is_empty() && !s.form.server_waiting { words(mut v, s, "error", s.w.server_notice, width, s.colors.ink) }
-    let note = if s.form.server_oauth { "Test to sign in. The installed mcp-remote program stores credentials for bots using this server." }
-        else if remote { "Saved disabled. Leave out passwords, tokens and private query parameters." }
-        else { "Saved disabled. Quotes group arguments. Shell variables stay literal. Leave out secrets." }
-    words(mut v, s, "note", note, width, s.colors.muted)
-    actions(mut v, s, true, if s.form.server_preview.is_empty() { if remote { "Review server" } else { "Review command" } } else { "Confirm & save" }, { mut _v => () })
+    close_area(mut v, s, .Upper, move g)
+    if !s.form.server_problem.is_empty() { words(mut v, s, "problem", s.form.server_problem, width, s.colors.ink) } else if adding {
+        words(mut v, s, "note", if remote { "Every bot can use it, on schedules too. You can turn it off for a bot later." } else { "It runs on this computer as you. Every bot can use it, on schedules too. You can turn it off for a bot later." }, width, s.colors.muted)
+    }
+    actions(mut v, s, true, if s.form.server_attempt != 0 { "Saving…" } else if adding { "Add server" } else { "Save" }, { mut _v => () })
+}
+
+fn names_of(names: Vec<str>) -> str {
+    if names.len() == 1 { names[0].clone() } else if names.len() == 2 { "${names[0]} and ${names[1]}" } else if names.len() == 3 { "${names[0]}, ${names[1]} and ${names[2]}" } else { "${names[0]}, ${names[1]} and ${names.len() - 2} more" }
+}
+
+fn missing_servers(mut v: ui.View<Msg>, s: State, index: u64, width: f32) {
+    let missing: Vec<bots.McpServer> = []
+    let allowed = bots.mcp_allowed(s.w, index)
+    for key in s.w.threads[index].missing_servers {
+        if s.server(key) is .Some(server) {
+            if allowed.contains(key) && (server.state == .SignIn || server.state == .SigningIn || server.state == .Failed) { missing.push(move server) }
+        }
+    }
+    if missing.is_empty() { return }
+    let server = missing[0].clone()
+    let sign_in = Msg.ServerDo { key: server.key.clone(), action: "sign in", bot: 0 }
+    let (text, label, does) = if missing.len() > 1 { ("${s.w.threads[index].name} went without ${names_of([m.name.clone() for m in missing])}.", "Open Tools", Msg.Show(.Servers)) } else {
+        match server.state {
+            .SignIn => ("${server.name} needs you to sign in before ${s.w.threads[index].name} can use it.", "Sign in", move sign_in),
+            .SigningIn => ("Finish signing in to ${server.name} with your browser.", "Open again", move sign_in),
+            _ => ("${server.name} isn’t working, so its tools were left out.", "Details", Msg.Show(.Server(server.key.clone()))),
+        }
+    }
+    if missing.len() == 1 && !server.problem.is_empty() && server.state == .SignIn { text = "$text ${server.problem}" }
+    let look = v.style(ui.Style { bg: .Some(s.colors.surface), radius: ROUND })
+    v.row("missing", ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: insets(12.0, 8.0, 8.0, 8.0), style: look }) { mut v =>
+        let room = width - s.button_width(label) - 28.0
+        let rows = s.ruler.wrap(text, room, .Body)
+        v.col("text", ui.Box { w: pt(room) }) { mut v => paragraph(mut v, "words", text, rows, 0, rows.len(), .Body, s.colors.ink, 0, 0, s.colors.ink, s.colors.ink) }
+        button(mut v, s, "do", label, .Raised, true, move does)
+    }
+}
+
+test "a pasted server fills in the form and hides its secrets" {
+    let s = State { sheets: [.Servers, .EditServer] }
+    s.start_server_form()
+    s.field(.About, .Insert(r#"{"mcpServers":{"Files":{"command":"npx","args":["-y","my files"],"env":{"KEY":"hush","PLACE":"${HOME}"}}}}"#))
+    assert s.form.name.text == "Files" && s.form.about.text == "npx -y 'my files'" && !s.form.server_remote
+    assert s.form.variables[0].secret && s.form.variables[0].value.shown() == "****" && s.form.variables[0].value.text == "hush"
+    assert !s.form.variables[1].secret && s.form.variables[1].value.shown() == "$${HOME}"
+}
+
+test "an address asks for headers and a command for variables" {
+    let s = State { sheets: [.Servers, .EditServer] }
+    s.start_server_form()
+    s.field(.About, .Insert("https://example.org/mcp"))
+    assert s.form.server_remote
+    s.field(.About, .Select { from: 0, to: s.form.about.text.len() })
+    s.field(.About, .Insert("npx docs"))
+    assert !s.form.server_remote
+}
+
+test "JSON that isn’t a server is refused with a way forward" {
+    let s = State { sheets: [.Servers, .EditServer] }
+    s.start_server_form()
+    s.field(.About, .Insert("{}"))
+    s.save_server()
+    assert s.form.server_attempt == 0 && s.form.server_problem.contains("Paste it again")
+    s.field(.About, .Select { from: 0, to: s.form.about.text.len() })
+    s.field(.About, .Insert("npx docs"))
+    s.save_server()
+    assert s.form.server_attempt == 1 && s.form.server_problem.is_empty()
+}
+
+test "servers a bot went without are named in one line" {
+    assert names_of(["A"]) == "A" && names_of(["A", "B"]) == "A and B" && names_of(["A", "B", "C"]) == "A, B and C"
+    assert names_of(["A", "B", "C", "D"]) == "A, B and 2 more"
+}
+
+test "a command line survives being shown and read again" {
+    assert shell_line("/bin/x", ["-y", "a b", "it's", "", "$$HOME"]) == "/bin/x -y 'a b' 'it'\\''s' '' '$$HOME'"
 }

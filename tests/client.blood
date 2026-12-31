@@ -17,8 +17,7 @@ struct Fields {
     @std.Json(omit_empty)
     command: str = ""
     @std.Json(omit_empty)
-    arguments: str = ""
-    oauth: bool = false
+    variables: Vec<bots.McpVariable> = []
     face: u64 = 0
     id: u64 = 0
     always: bool = false

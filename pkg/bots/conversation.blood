@@ -68,6 +68,8 @@ pub struct Thread {
     /// The tool set its current session was opened with.
     @std.Json(omit_empty)
     pub bound_servers: Vec<str> = []
+    @std.Json(omit_empty)
+    pub missing_servers: Vec<str> = []
     pub tools: u64 = 0
     /// Earlier messages stay out of a fresh session.
     pub context_from: u64 = 0
@@ -111,7 +113,10 @@ pub struct Workspace {
     pub threads: Vec<Thread>
     @std.Json(omit_empty)
     pub servers: Vec<McpServer> = []
-    pub server_revision: u64 = 0
+    pub server_format: u64 = 0
+    pub server_reply: u64 = 0
+    @std.Json(omit_empty)
+    pub found: Vec<FoundServer> = []
     pub server_notice: str = ""
     pub protocol: u64 = 0
     pub onboarding: u8 = 0

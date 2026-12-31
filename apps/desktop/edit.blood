@@ -16,6 +16,7 @@ struct Edit {
     width: f32 = 0.0
     scroll: f32 = 0.0
     fitted: bool = false
+    hidden: bool = false
 }
 
 enum Change {
@@ -39,6 +40,8 @@ fn Edit.selected(e: Edit) -> str {
     let (a, b) = e.range()
     e.text[a..b].clone()
 }
+
+fn Edit.shown(e: Edit) -> str { if e.hidden { std.text.repeat("*",e.text.len()) } else { e.text.clone() } }
 
 fn Edit.set(mut e: Edit, text: str) {
     e.text = text.clone()
@@ -101,7 +104,7 @@ fn Edit.apply(mut e: Edit, change: Change) -> bool {
         }
         .Place { at, extend, goal } => {
             e.typing = false
-            e.caret = if at < e.text.len() { at } else { e.text.len() }
+            e.caret = e.text.floor_char_boundary(if at < e.text.len() { at } else { e.text.len() })
             if !extend { e.from = e.caret }
             e.goal = goal
             false
