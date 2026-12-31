@@ -73,7 +73,7 @@ fn words(mut v: ui.View<Msg>, s: State, key: str, text: str, width: f32, color: 
 }
 
 fn actions(mut v: ui.View<Msg>, s: State, cancel: bool, ok: str, extra: |mut ui.View<Msg>| -> ()) {
-    v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+    v.row("actions", ui.Box { w: .Fill, gap: if s.width < 352.0 { 0.0 } else { 8.0 } }) { mut v =>
         extra(mut v)
         v.space()
         if cancel { button(mut v, s, "cancel", "Cancel", .Raised, true, .Dismiss) }

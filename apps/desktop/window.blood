@@ -11,6 +11,7 @@ struct Seen {
     hovered: ui.Id = ui.Id.none()
     hovered_rect: Option<ui.Rect> = .None
     focused: ui.Id = ui.Id.none()
+    held_in: Option<(Area, ui.Rect, ui.Rect)> = .None
     keys: bool = false
     pressed: ui.Id = ui.Id.none()
     x: f32 = -1.0
@@ -30,7 +31,26 @@ fn seen_in(scene: ui.Scene<Msg>) -> Seen {
         seen.area.push(scene.rect_of(area.id()))
         seen.all.push(scene.rect_of(area.id().child("view").child("all")))
     }
+    seen.held_in = sheet_area_of(scene, seen.focused)
     seen
+}
+
+fn sheet_area_of(scene: ui.Scene<Msg>, id: ui.Id) -> Option<(Area, ui.Rect, ui.Rect)> {
+    if id.is_none() { return .None }
+    let decl = scene.slab.v.decl
+    let .Some(at) = decl.find(id) else { return .None }
+    for area in [Area.Upper, Area.Lower] {
+        let .Some(top) = decl.find(area.id().child("view").child("all")) else { continue }
+        if at <= top || at >= decl.end[top.to_u64()] { continue }
+        if scene.rect_of(id) is .Some(rect) { if scene.rect_of(area.id()) is .Some(view) { return .Some((area, rect, view)) } }
+    }
+    .None
+}
+
+fn way_into_view(rect: ui.Rect, view: ui.Rect) -> f32 {
+    let above = rect.y - view.y
+    let below = rect.y + rect.h - view.y - view.h
+    if above < 0.0 { above - 8.0 } else if below > 0.0 { below + 8.0 } else { 0.0 }
 }
 
 const EVERY_AREA: [Area; 9] = [.Bots, .Talk(false), .Talk(true), .Activity, .Viewer, .Action(false), .Action(true), .Upper, .Lower]
@@ -306,6 +326,13 @@ fn State.absorb(mut s: State, seen: Seen) -> bool {
     if seen.card is .Some(card) { s.card = card }
     if seen.focused != s.focus && seen.focused != s.aimed && !seen.focused.is_none() { s.keys = seen.keys }
     if !seen.pressed.is_none() { s.keys = false }
+    if seen.focused != s.focus && s.keys && seen.held_in is .Some((area, rect, view)) {
+        let by = way_into_view(rect, view)
+        if by != 0.0 {
+            s.scroll(area, by, false)
+            changed = true
+        }
+    }
     if seen.focused == s.aimed { s.aimed = ui.Id.none() }
     let ring = if s.keys { seen.focused } else { ui.Id.none() }
     if seen.focused != s.focus || ring != s.ring || seen.pressed != s.pressed { changed = true }
@@ -447,6 +474,13 @@ priv fn scrolled_state() -> State {
 }
 
 priv fn long_track() -> Track { Track { offset: 1000.0, view: 500.0, content: 1500.0, follows: true } }
+
+test "a control reached with the keyboard is scrolled fully into its list" {
+    let view = ui.Rect { x: 0.0, y: 100.0, w: 384.0, h: 200.0 }
+    assert way_into_view(ui.Rect { x: 0.0, y: 280.0, w: 384.0, h: 52.0 }, view) == 40.0
+    assert way_into_view(ui.Rect { x: 0.0, y: 60.0, w: 384.0, h: 52.0 }, view) == -48.0
+    assert way_into_view(ui.Rect { x: 0.0, y: 150.0, w: 384.0, h: 52.0 }, view) == 0.0
+}
 
 test "a stream of wheel events keeps moving on every frame and never jumps" {
     let s = scrolled_state()

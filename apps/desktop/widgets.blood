@@ -300,8 +300,8 @@ fn close_area(mut v: ui.View<Msg>, s: State, area: Area, move groups: (ui.Group,
         faded_edge(mut v, "above", ring, ring, t.offset, true, behind)
         faded_edge(mut v, "below", t.view - EDGE_FADE - ring, ring, t.content - t.view - t.offset, false, behind)
     }
-    let hovered = v.hover_within(area.id()) || t.since > 0
-    if hovered && t.overflows() {
+    let shows_bar = area == .Upper || area == .Lower || v.hover_within(area.id()) || t.since > 0
+    if shows_bar && t.overflows() {
         let tall = most(24.0, (t.view - 8.0) * t.view / t.content)
         let down = 4.0 + (t.view - 8.0 - tall) * least(1.0, t.offset / (t.content - t.view))
         let look = v.style(ui.Style { bg: .Some(s.colors.muted), radius: 2.0, opacity: 0.6 })
